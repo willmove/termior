@@ -23,6 +23,7 @@ fetch https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz \
   "$sources/squashfuse-0.5.2.tar.gz" db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3
 tar -xf "$sources/type2-runtime.tar.gz" -C "$work" --strip-components=1
 cp "$work/LICENSE" "$output/notices/type2-runtime.LICENSE"
+printf '%s\n' "$revision" > "$work/src/runtime/version"
 (
   cd "$work"
   bash scripts/common/install-dependencies.sh
@@ -73,11 +74,19 @@ for apk in musl-dev zlib-static zstd-static mimalloc2-dev gcc; do
     set -u
     for item in $source; do
       case "$item" in
-        *::http*) curl -fLsS --retry 3 "${item#*::}" -o "${item%%::*}" ;;
-        http*) curl -fLsS --retry 3 "$item" -o "${item##*/}" ;;
+        *::http*) name=${item%%::*}; url=${item#*::} ;;
+        http*) name=${item##*/}; url=$item ;;
+        *)
+          # Local patches are already authenticated by the APK's aports Git
+          # revision; compare the archived bytes with the exact Git blob.
+          git -C "$ports" show "$commit:$recipe/$item" | cmp - "$item"
+          continue
+          ;;
       esac
+      curl -fLsS --retry 3 "$url" -o "$name"
+      checksum=$(awk -v file="$name" '$2 == file { print $1 }' <<< "$sha512sums")
+      printf '%s  %s\n' "$checksum" "$name" | sha512sum -c -
     done
-    printf '%s\n' "$sha512sums" | sha512sum -c -
   )
   printf '%s\t%s\t%s\t%s\n' "$apk" "$version" "$origin" "$commit" \
     >> "$output/notices/alpine-runtime.tsv"
