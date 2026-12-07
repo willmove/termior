@@ -88,9 +88,9 @@ switch ($Platform) {
         if (-not $iscc) {
             throw "Inno Setup 6 (ISCC.exe) not found; install it or add it to PATH (winget install JRSoftware.InnoSetup)"
         }
-        $innoVersion = (Get-Item -LiteralPath $iscc).VersionInfo.ProductVersion
-        if ($innoVersion -notmatch '^6\.7\.1(?:\.0)?$') {
-            throw "Inno Setup $innoVersion does not match the audited release compiler (6.7.1)"
+        $inno = (Get-Item -LiteralPath $iscc).VersionInfo
+        if ($inno.ProductMajorPart -ne 6 -or $inno.ProductMinorPart -ne 7 -or $inno.ProductBuildPart -ne 1) {
+            throw "Inno Setup $($inno.ProductVersion) does not match the audited release compiler (6.7.1)"
         }
         & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

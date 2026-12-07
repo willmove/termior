@@ -40,7 +40,7 @@ COPYRIGHT = re.compile(r"^\s*(?://!?|/\*+|\*|#)?\s*Copyright\s+.*$", re.IGNORECA
 
 
 def run(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True)
+    return subprocess.check_output(args, cwd=ROOT, encoding="utf-8")
 
 
 def download(url, path, sha256):
@@ -104,7 +104,8 @@ def crate_attributions(package):
 
 def generate(target, collect_sources):
     subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT, check=True)
-    with tempfile.TemporaryDirectory() as temp:
+    # Windows scanners can retain a handle to the tool after it has exited.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=os.name == "nt") as temp:
         tool = cargo_about(Path(temp))
         report = json.loads(run(
             str(tool), "about", "generate", "--locked", "--offline", "--fail", "--target", target,
@@ -165,10 +166,12 @@ def generate(target, collect_sources):
                 sections.extend([f'{package["name"]} {package["version"]}: {name}',
                                  text])
 
-    rust_docs = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
+    rust_notices = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust/COPYRIGHT-library.html"
+    if not rust_notices.is_file():
+        subprocess.run(["rustup", "component", "add", "rust-docs"], cwd=ROOT, check=True)
     output = ROOT / "target/release"
     output.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(rust_docs / "COPYRIGHT-library.html", output / "RUST-STDLIB-COPYRIGHT.html")
+    shutil.copyfile(rust_notices, output / "RUST-STDLIB-COPYRIGHT.html")
     sections.extend(["Matching sources for this target:", *(
         f"{archive}  SHA-256 {sha256}  {url}"
         for archive, (url, sha256) in sorted(sources.items())
