@@ -47,6 +47,10 @@ printf '%s  %s\n' "$hash" "$(basename "$deb")" >"$deb.sha256"
 
 bash packaging/linux/build-appimage.sh target/release/termior "$arch"
 
+source_archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
+tar -czf "dist/$source_archive" -C target third-party-sources
+(cd dist && sha256sum "$source_archive" > "$source_archive.sha256")
+
 bash packaging/linux/check-glibc-baseline.sh target/release/termior "$deb"
 
 if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then

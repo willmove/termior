@@ -38,6 +38,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
 Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\RUST-STDLIB-COPYRIGHT.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\termior.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\termior-{#AppVersion}-windows-x86_64\termior.ico"; DestDir: "{app}"; Flags: ignoreversion
 

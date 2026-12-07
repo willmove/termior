@@ -43,8 +43,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 The user-interface icons in assets/icons/ui/ are a subset of Lucide
-(https://lucide.dev), embedded in the binary and used under the ISC License.
-The full text is kept alongside them in assets/icons/ui/LICENSE.lucide:
+(https://lucide.dev), embedded in the binary. Lucide uses the ISC License.
+The Feather-derived icons retain the MIT License and Copyright (c)
+2013-present Cole Bemis. Both license texts are kept in
+assets/icons/ui/LICENSE.lucide and in the release's THIRD-PARTY-NOTICES.txt.
+
+The release also includes RUST-STDLIB-COPYRIGHT.html and publishes
+termior-<version>-third-party-sources.tar.gz alongside the binaries.
 
 ISC License
 

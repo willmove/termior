@@ -71,7 +71,8 @@ if (Test-Path -LiteralPath $stage) {
 }
 New-Item -ItemType Directory -Path $stage | Out-Null
 
-$licenseSources = "LICENSE", "LICENSE-APACHE", "NOTICE" | ForEach-Object { Join-Path $repoRoot $_ }
+$licenseSources = "LICENSE", "LICENSE-APACHE", "NOTICE", "target/release/THIRD-PARTY-NOTICES.txt", "target/release/RUST-STDLIB-COPYRIGHT.html" |
+    ForEach-Object { Join-Path $repoRoot $_ }
 Copy-Item -LiteralPath $licenseSources -Destination $stage
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stage
 
@@ -86,6 +87,10 @@ switch ($Platform) {
         $iscc = Find-Iscc
         if (-not $iscc) {
             throw "Inno Setup 6 (ISCC.exe) not found; install it or add it to PATH (winget install JRSoftware.InnoSetup)"
+        }
+        $innoVersion = (Get-Item -LiteralPath $iscc).VersionInfo.ProductVersion
+        if ($innoVersion -notmatch '^6\.7\.1(?:\.0)?$') {
+            throw "Inno Setup $innoVersion does not match the audited release compiler (6.7.1)"
         }
         & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
