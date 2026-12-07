@@ -6,6 +6,27 @@
 
 Rust 固定在 `rust-toolchain.toml` 的 1.98.1；升级时同时更新 `clippy.toml` 的 `msrv`、CI 与贡献说明，不使用浮动 stable。GPUI 的所有引用和 vendored crate 必须来自同一 revision，遵循 ADR 0003。
 
+## 2026 年 12 月 7 日 GPL 发行阻塞处理
+
+在 Termior 固定的 Zed `3565c49` 上，三个 GPL crate 只有一条桌面依赖路径进入：
+`gpui → sum_tree → ztracing → {zlog, ztracing_macro}`。Zed 已通过 [#63573](https://github.com/zed-industries/zed/pull/63573)
+在 `ac5af8b` 将三者改授 Apache-2.0，随后通过 [#64237](https://github.com/zed-industries/zed/pull/64237)
+移除了当时 GPUI 对 `ztracing` 的直接依赖。Termior 当前固定点早于这两次变更。
+
+| 方案 | 对 Termior 的影响 |
+|---|---|
+| 升级到上游改授版本 | 可直接采用上游授权。最早改授版本已比固定点多 756 个提交，涉及窗口、字体、渲染和依赖变更，需要重放 Windows 与 wgpu 补丁及三平台回归。 |
+| 只引入上游改授后的三个 crate | 保留 Zed profiling，但新版本还带来 Web tracing 与日志过滤变化，需要管理并验证另一份上游依赖。 |
+| 从同一固定点 vendoring `sum_tree` | 删去七处默认空操作的 profiling 属性和测试 logger 初始化，保留算法、API、测试及现有平台补丁。采用此方案。 |
+
+Cargo 的 Zed source patch 将 GPUI 的 `sum_tree` 解析到 `vendor/sum_tree`，锁文件因此删去三个 GPL crate 及其独占传递依赖。新副本保留 Zed 的 Apache-2.0 正文，标注修改并更新 `NOTICE`。若自行启用 Zed profiler，这七处 `sum_tree` span 今后不会出现。
+
+`cargo-deny 0.20.2` 对三个实际发行目标分别检查完整 workspace。`licenses`、`bans`、`sources` 均通过，开启全部 workspace features 后许可证检查也通过。Windows 目标另用文本文件模拟 Git 符号链接通过许可检查。完整 `check` 仍在 `advisories` 失败，使用 RustSec `7720381ba9643c278c87f0a39c94c5e129d1522d` 与基线 `5caef2c` 比较，各目标报告的公告 ID 一致。Audit 工作流已覆盖三个发行目标的完整依赖图。
+
+`sum_tree` 的 10 项上游测试通过，macOS 桌面 226 项测试及启动、分屏 smoke 通过。三份许可证和通知文件已在本机生成的 macOS DMG 与 tar.gz 中逐字节核对，Linux 与 Windows 打包路径完成静态核对。
+
+GPUI 升级时先尝试移除 `sum_tree` 补丁，按[发行流程](release-process.md#4-validate-before-publication)复查三平台完整依赖图，并重跑桌面 smoke。完整资产审计继续在 [#64](https://github.com/willmove/termior/issues/64) 跟踪。
+
 ## 2026 年 10 月 26 日核对
 
 直接依赖 `thiserror` 从 1 升到 2，`dirs` 从 5 升到 6；版本复用锁文件内已有的 2.0.18 与 6.0.0，移除旧 dirs 及其不再使用的 Windows 0.48 依赖。上游仍可能间接依赖 thiserror 1。`sysinfo` 0.31 的升级留在独立 NFR 窗口，需对照进程、RSS、启动测量结果；不把版本变化当作性能改善证据。

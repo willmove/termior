@@ -1,5 +1,19 @@
 # Vendored GPUI patches
 
+## `sum_tree` (zed rev `3565c49`)
+
+The workspace patch for `https://github.com/zed-industries/zed` uses the
+[Apache-2.0 sum_tree from the pinned revision](https://github.com/zed-industries/zed/tree/3565c49dad884e8437b86a1b1beaa76bfac67fc3/crates/sum_tree).
+The local crate retains the upstream API, algorithms, and tests. It removes
+seven profiling attributes that were no-ops in Termior's desktop builds and
+the upstream test logger initializer. This removes the path to `ztracing`,
+`zlog`, and `ztracing_macro` in the pinned dependency graph. The local copy
+includes Zed's Apache license text and marks the two modified Rust files.
+
+On a GPUI upgrade, try removing this patch and rerun the full desktop license
+check. [Zed #63573](https://github.com/zed-industries/zed/pull/63573) relicensed
+all three tracing crates for later revisions.
+
 ## `gpui_windows` (zed rev `3565c49`)
 
 Termior depends on GPUI from Zed. Closing a secondary OS window on Windows

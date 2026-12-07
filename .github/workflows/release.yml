@@ -9,6 +9,10 @@ on:
         description: "Version without the v prefix (must match Cargo.toml)"
         required: true
         type: string
+      linux_windows_only:
+        description: "Verify Linux and Windows packages only"
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -27,14 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
+        platform: ${{ fromJSON(inputs.linux_windows_only && '["linux","windows"]' || '["linux","macos","windows"]') }}
+    runs-on: ${{ matrix.platform == 'linux' && 'ubuntu-latest' || format('{0}-latest', matrix.platform) }}
     # Linux links inside an Ubuntu 20.04 image (glibc 2.31). Cold image builds
     # plus a thin-LTO release need more than the previous 75 minute budget.
     timeout-minutes: 120
@@ -156,6 +154,59 @@ jobs:
           bash packaging/linux/check-glibc-baseline.sh --self-test
           deb=$(ls dist/termior-*-linux-*.deb)
           bash packaging/linux/check-glibc-baseline.sh target/release/termior "$deb"
+      - name: Verify licenses in Linux release packages
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          TERMIOR_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          package="termior-${TERMIOR_VERSION}-linux-x86_64"
+          review_dir=$(mktemp -d)
+          trap 'rm -rf "$review_dir"' EXIT
+          mkdir "$review_dir/tar" "$review_dir/deb"
+          tar -xzf "dist/$package.tar.gz" -C "$review_dir/tar"
+          dpkg-deb --extract "dist/$package.deb" "$review_dir/deb"
+          appimage=$(realpath "dist/$package.AppImage")
+          (cd "$review_dir" && "$appimage" --appimage-extract >/dev/null)
+          for package_dir in "$review_dir/tar/$package" \
+            "$review_dir/deb/usr/share/doc/termior" \
+            "$review_dir/squashfs-root/usr/share/doc/termior"; do
+            for license in LICENSE LICENSE-APACHE NOTICE; do
+              cmp "$license" "$package_dir/$license"
+              echo "Verified $package_dir/$license"
+            done
+          done
+      - name: Verify licenses in Windows release packages
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          TERMIOR_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $package = "termior-$env:TERMIOR_VERSION-windows-x86_64"
+          $reviewDir = Join-Path $env:RUNNER_TEMP "termior-release-check"
+          $archiveDir = Join-Path $reviewDir "zip"
+          $installDir = Join-Path $reviewDir "installed"
+          $setupLog = Join-Path $reviewDir "setup.log"
+          Expand-Archive -LiteralPath "dist/$package.zip" -DestinationPath $archiveDir
+          $installer = (Resolve-Path -LiteralPath "dist/$package-setup.exe").Path
+          $setup = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
+            '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+            "/DIR=`"$installDir`"", "/LOG=`"$setupLog`""
+          )
+          if ($setup.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog }
+            throw "Installer exited with code $($setup.ExitCode)"
+          }
+          foreach ($packageDir in @((Join-Path $archiveDir $package), $installDir)) {
+            foreach ($license in @('LICENSE', 'LICENSE-APACHE', 'NOTICE')) {
+              $installed = Join-Path $packageDir $license
+              if ((Get-FileHash -LiteralPath $license).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+                throw "License file differs from the repository copy: $installed"
+              }
+              Write-Output "Verified $installed"
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}

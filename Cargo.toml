@@ -26,6 +26,7 @@ members = [
     "crates/termior-bench",
     "crates/termior",
 ]
+exclude = ["vendor/sum_tree"]
 
 [workspace.package]
 version = "0.3.2"
@@ -130,3 +131,5 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 gpui_windows = { path = "vendor/gpui_windows" }
 # Software OpenGL backend selection and path-rendering compatibility.
 gpui_wgpu = { path = "vendor/gpui_wgpu" }
+# Keep the pinned GPUI's sum tree without its Zed profiling dependencies.
+sum_tree = { path = "vendor/sum_tree" }
