@@ -22,6 +22,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # baseline, not a runtime.
 RUN printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99no-check-valid-until \
     && sed -i 's/^\(deb\(-\(src\|security\)\)\? [^ ]* [^ ]*\) main restricted$/\1 main restricted universe/' /etc/apt/sources.list \
+    && sed -n 's/^deb /deb-src /p' /etc/apt/sources.list > /etc/apt/sources.list.d/termior-source.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         binutils \

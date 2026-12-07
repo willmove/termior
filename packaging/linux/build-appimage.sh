@@ -13,15 +13,13 @@
 # always come from the host. Libraries the binary dlopens at runtime (Wayland,
 # EGL) are not bundled: any desktop that can use them already ships them.
 #
-# appimagetool and the type-2 runtime are pinned release downloads verified by
-# SHA-256. The runtime pin replaces appimagetool's default of fetching whatever
-# runtime release is newest. Refresh both pins together when upgrading.
+# appimagetool is a pinned, checksum-verified build tool. The runtime comes
+# from the Alpine source build so its exact corresponding sources can ship.
 set -euo pipefail
 
 appimagetool_url="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
 appimagetool_sha256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-runtime_url="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
-runtime_sha256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+runtime="$PWD/target/appimage-runtime/runtime-x86_64"
 # Same ceiling as the other release archives (scripts/package-release.ps1).
 max_appimage_mib=100
 
@@ -56,10 +54,19 @@ rm -f "$output" "$output.sha256"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 appdir="$work/AppDir"
+notice_dir="$appdir/usr/share/doc/termior"
+native_notices="$notice_dir/appimage-licenses"
+native_sources="$PWD/target/third-party-sources/ubuntu"
+mkdir -p "$native_notices" "$native_sources"
+cp -R target/appimage-runtime/notices "$native_notices/runtime"
+cp -RL /usr/share/common-licenses "$native_notices/ubuntu-common-licenses"
 
 install -D -m 0755 "$binary" "$appdir/usr/bin/termior"
 for license_file in LICENSE LICENSE-APACHE NOTICE; do
-  install -D -m 0644 "$root/$license_file" "$appdir/usr/share/doc/termior/$license_file"
+  install -m 0644 "$root/$license_file" "$notice_dir/$license_file"
+done
+for license_file in THIRD-PARTY-NOTICES.txt RUST-STDLIB-COPYRIGHT.html; do
+  install -m 0644 "target/release/$license_file" "$notice_dir/$license_file"
 done
 install -D -m 0644 "$root/packaging/linux/app.termior.Termior.desktop" \
   "$appdir/app.termior.Termior.desktop"
@@ -93,6 +100,8 @@ case "$deps" in
     ;;
 esac
 bundled=0
+printf 'file\tbinary package\tbinary version\tsource package\tsource version\tSHA-256\n' \
+  > "$native_notices/ubuntu-libraries.tsv"
 while IFS=$'\t' read -r name path; do
   [ -n "$name" ] || continue
   case "$name" in
@@ -106,6 +115,18 @@ while IFS=$'\t' read -r name path; do
       ;;
   esac
   install -D -m 0644 "$path" "$appdir/usr/lib/$name"
+  package=$(dpkg-query -S "$path" 2>/dev/null ||
+    dpkg-query -S "$(realpath "$path")" 2>/dev/null ||
+    dpkg-query -S "/usr$path")
+  package=${package%%: *}
+  dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' "$package" |
+    while IFS=$'\t' read -r binary_package binary_version source_package source_version; do
+      copyright="/usr/share/doc/${binary_package%%:*}/copyright"
+      install -m 0644 "$copyright" "$native_notices/${binary_package%%:*}.copyright"
+      digest=$(sha256sum "$path" | cut -d ' ' -f 1)
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$binary_package" "$binary_version" \
+        "$source_package" "$source_version" "$digest" >> "$native_notices/ubuntu-libraries.tsv"
+    done
   bundled=$((bundled + 1))
   echo "bundled $name"
 done <<EOF
@@ -115,6 +136,18 @@ $(printf '%s\n' "$deps" | awk '
 ')
 EOF
 echo "bundled $bundled shared libraries"
+
+# Ship the same versions of the Debian source packages that produced the
+# copied .so files. The release publishes this source archive alongside AppImage.
+apt-get update -qq
+tail -n +2 "$native_notices/ubuntu-libraries.tsv" | cut -f 4,5 | sort -u |
+  while IFS=$'\t' read -r source_package source_version; do
+    source_dir="$native_sources/$source_package"
+    mkdir -p "$source_dir"
+    (cd "$source_dir" && apt-get source --download-only "$source_package=$source_version")
+    find "$source_dir" -maxdepth 1 -name '*.dsc' -print | grep -q .
+  done
+cp "$native_notices/ubuntu-libraries.tsv" "$native_sources/"
 
 fetch() {
   # url sha256 dest — GitHub downloads flake occasionally; retry before failing.
@@ -137,14 +170,13 @@ fetch() {
 }
 
 fetch "$appimagetool_url" "$appimagetool_sha256" "$work/appimagetool.AppImage"
-fetch "$runtime_url" "$runtime_sha256" "$work/runtime-x86_64"
 # Extract instead of running the tool's own AppImage: the builder container has
 # no FUSE, and extraction works with every type-2 runtime.
 chmod +x "$work/appimagetool.AppImage"
 ( cd "$work" && ./appimagetool.AppImage --appimage-extract >/dev/null )
 
 ARCH="$arch" VERSION="$TERMIOR_VERSION" "$work/squashfs-root/AppRun" \
-  --no-appstream --runtime-file "$work/runtime-x86_64" \
+  --no-appstream --runtime-file "$runtime" \
   "$appdir" "$output"
 
 size_mib=$(( $(stat -c %s "$output") / 1048576 ))

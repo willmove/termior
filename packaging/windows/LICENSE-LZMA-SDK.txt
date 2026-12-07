@@ -1,0 +1,5 @@
+LZMA SDK decoder, included in Inno Setup 6.7.1
+Written and put in the public domain by Igor Pavlov.
+
+Source and original public-domain notice:
+https://github.com/jrsoftware/issrc/blob/is-6_7_1/Components/Lzma2/LzmaDec.c

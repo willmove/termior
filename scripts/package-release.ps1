@@ -71,7 +71,8 @@ if (Test-Path -LiteralPath $stage) {
 }
 New-Item -ItemType Directory -Path $stage | Out-Null
 
-$licenseSources = "LICENSE", "LICENSE-APACHE", "NOTICE" | ForEach-Object { Join-Path $repoRoot $_ }
+$licenseSources = "LICENSE", "LICENSE-APACHE", "NOTICE", "target/release/THIRD-PARTY-NOTICES.txt", "target/release/RUST-STDLIB-COPYRIGHT.html" |
+    ForEach-Object { Join-Path $repoRoot $_ }
 Copy-Item -LiteralPath $licenseSources -Destination $stage
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stage
 
@@ -87,8 +88,15 @@ switch ($Platform) {
         if (-not $iscc) {
             throw "Inno Setup 6 (ISCC.exe) not found; install it or add it to PATH (winget install JRSoftware.InnoSetup)"
         }
-        & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
-        if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+        $installerBuild = & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
+        $installerExit = $LASTEXITCODE
+        $installerBuild | Write-Output
+        if ($installerExit -ne 0) { throw "ISCC failed with exit code $installerExit" }
+        # The executable on PATH can be a Chocolatey shim. The compiler's
+        # own version banner identifies the engine that built the installer.
+        if (-not ($installerBuild -match 'Compiler engine version: Inno Setup 6\.7\.1(?:\s|$)')) {
+            throw "The Inno Setup compiler does not match the audited release compiler (6.7.1)"
+        }
         Assert-SizeAndChecksum -Path (Join-Path $distRoot "$artifactName-setup.exe") -MaxMiB $MaxArchiveMiB
     }
     "macos" {

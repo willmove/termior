@@ -29,6 +29,13 @@ image="termior-linux-focal:${channel}"
 cache=${TERMIOR_CARGO_CACHE:-"$root/.cache/termior-focal"}
 mkdir -p "$cache/registry" "$cache/git"
 
+docker run --rm --platform linux/amd64 -v "$root:/src" -w /src alpine:3.21 sh -ec '
+  apk add --no-cache bash alpine-sdk util-linux strace file autoconf automake libtool xz \
+    eudev-dev gettext-dev linux-headers meson zstd-dev zstd-static zlib-dev zlib-static \
+    clang musl-dev mimalloc2-dev curl tar
+  bash packaging/linux/build-appimage-runtime.sh
+'
+
 docker build \
   --build-arg "RUST_CHANNEL=${channel}" \
   -f packaging/linux/Dockerfile \

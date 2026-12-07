@@ -63,4 +63,6 @@ assets = [
     ["../../LICENSE", "usr/share/doc/termior/", "644"],
     ["../../LICENSE-APACHE", "usr/share/doc/termior/", "644"],
     ["../../NOTICE", "usr/share/doc/termior/", "644"],
+    ["../../target/release/THIRD-PARTY-NOTICES.txt", "usr/share/doc/termior/", "644"],
+    ["../../target/release/RUST-STDLIB-COPYRIGHT.html", "usr/share/doc/termior/", "644"],
 ]
