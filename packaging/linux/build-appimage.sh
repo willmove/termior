@@ -58,6 +58,9 @@ trap 'rm -rf "$work"' EXIT
 appdir="$work/AppDir"
 
 install -D -m 0755 "$binary" "$appdir/usr/bin/termior"
+for license_file in LICENSE LICENSE-APACHE NOTICE; do
+  install -D -m 0644 "$root/$license_file" "$appdir/usr/share/doc/termior/$license_file"
+done
 install -D -m 0644 "$root/packaging/linux/app.termior.Termior.desktop" \
   "$appdir/app.termior.Termior.desktop"
 install -D -m 0644 "$root/packaging/linux/app.termior.Termior.desktop" \

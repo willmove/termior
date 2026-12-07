@@ -131,6 +131,14 @@ git diff --check
 git diff -- Cargo.toml Cargo.lock
 ```
 
+Check the full dependency graph for each published desktop target with cargo-deny 0.20.2:
+
+```bash
+for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+  cargo deny --locked --target "$target" check licenses || exit 1
+done
+```
+
 Stop before tagging if the diff includes unintended edits or the target tag/Release collides.
 Treat red `main` CI jobs as blockers unless they are the documented pre-existing failures from
 §1 (or newly understood and recorded here).

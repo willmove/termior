@@ -71,9 +71,8 @@ if (Test-Path -LiteralPath $stage) {
 }
 New-Item -ItemType Directory -Path $stage | Out-Null
 
-Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination $stage
-Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE-APACHE") -Destination $stage
-Copy-Item -LiteralPath (Join-Path $repoRoot "NOTICE") -Destination $stage
+$licenseSources = "LICENSE", "LICENSE-APACHE", "NOTICE" | ForEach-Object { Join-Path $repoRoot $_ }
+Copy-Item -LiteralPath $licenseSources -Destination $stage
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stage
 
 switch ($Platform) {
@@ -101,6 +100,7 @@ switch ($Platform) {
         Copy-Item -LiteralPath $binary -Destination (Join-Path $macos "termior")
         & chmod +x (Join-Path $macos "termior")
         Copy-Item -LiteralPath (Join-Path $repoRoot "assets/icons/termior.icns") -Destination $resources
+        Copy-Item -LiteralPath $licenseSources -Destination $resources
         $plist = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

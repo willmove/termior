@@ -1,5 +1,7 @@
 # 桌面依赖许可专项核对（Issue #64）
 
+本页记录 2026-10-30 的检查。后续修复与三平台验证见[依赖与 GPUI 补丁维护](dependency-maintenance.md)。
+
 核对日期：2026-10-30。基线：Termior `6f95626c9f6429da4ed6ef4008fd511f529466f6`。
 固定 GPUI/Zed revision：`3565c49dad884e8437b86a1b1beaa76bfac67fc3`。
 可机器读取的版本、来源、manifest SHA256 与结果见

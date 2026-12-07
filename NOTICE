@@ -87,11 +87,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-GPUI gpui_shared_string 0.1.0 and gpui_util 0.1.0 from Zed revision
+GPUI gpui_shared_string 0.1.0, gpui_util 0.1.0, and sum_tree 0.1.0 from Zed revision
 3565c49dad884e8437b86a1b1beaa76bfac67fc3 are used under Apache-2.0.
 Copyright 2022 - 2025 Zed Industries, Inc.
-See LICENSE-APACHE for the license terms. This notice does not resolve
-the separate zlog/ztracing GPL distribution review in Issue #64.
+See LICENSE-APACHE for the license terms. The vendored sum_tree is modified
+by Termior to remove Zed profiling and test logger initialization.
 
 libbz2-rs-sys 0.2.5 (https://github.com/trifectatechfoundation/libbzip2-rs),
 used under the bzip2 and libbzip2 License v1.0.6:

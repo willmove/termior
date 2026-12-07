@@ -13,14 +13,15 @@ on:
 
 jobs:
   deny:
-    name: cargo-deny
+    name: cargo-deny (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc]
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          # 排除桌面 UI 栈：其 GPUI 依赖（zed 树）含 GPL-3.0 crate（zlog/ztracing），
-          # 属上游 zed 许可问题，不在本项目（MIT）纯逻辑层的许可范围内。
-          # GPUI 上游许可单独核验；CI 仍在三平台编译 termior 桌面产物。
-          arguments: --exclude termior --exclude termior-ui --exclude termior-ui-kit
+          arguments: --locked --target ${{ matrix.target }}
