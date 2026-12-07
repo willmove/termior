@@ -88,12 +88,15 @@ switch ($Platform) {
         if (-not $iscc) {
             throw "Inno Setup 6 (ISCC.exe) not found; install it or add it to PATH (winget install JRSoftware.InnoSetup)"
         }
-        $inno = (Get-Item -LiteralPath $iscc).VersionInfo
-        if ($inno.ProductMajorPart -ne 6 -or $inno.ProductMinorPart -ne 7 -or $inno.ProductBuildPart -ne 1) {
-            throw "Inno Setup $($inno.ProductVersion) does not match the audited release compiler (6.7.1)"
+        $installerBuild = & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
+        $installerExit = $LASTEXITCODE
+        $installerBuild | Write-Output
+        if ($installerExit -ne 0) { throw "ISCC failed with exit code $installerExit" }
+        # The executable on PATH can be a Chocolatey shim. The compiler's
+        # own version banner identifies the engine that built the installer.
+        if (-not ($installerBuild -match 'Compiler engine version: Inno Setup 6\.7\.1(?:\s|$)')) {
+            throw "The Inno Setup compiler does not match the audited release compiler (6.7.1)"
         }
-        & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
-        if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
         Assert-SizeAndChecksum -Path (Join-Path $distRoot "$artifactName-setup.exe") -MaxMiB $MaxArchiveMiB
     }
     "macos" {
