@@ -6,6 +6,19 @@
 
 Rust 固定在 `rust-toolchain.toml` 的 1.98.1；升级时同时更新 `clippy.toml` 的 `msrv`、CI 与贡献说明，不使用浮动 stable。GPUI 的所有引用和 vendored crate 必须来自同一 revision，遵循 ADR 0003。
 
+## 发行资产许可核对（#64）
+
+| 资产 | 许可核验与交付 |
+|---|---|
+| 三平台原生应用 | 从锁文件和实际桌面目标生成 `THIRD-PARTY-NOTICES.txt`，保留 Cargo 组件许可、版权及工具链的 Rust 标准库声明。补记 libgit2 内部的 C 组件，包含 GPL-2.0 链接例外及 LibXDiff 的 LGPL-2.1-or-later 声明。源码包提供 Termior、Cargo 依赖、MPL 组件和重新链接说明。 |
+| Linux AppImage | 审核实际捆绑的 ELF 共享库。包内记录 Ubuntu 包版本、版权文件和 SHA-256，发行旁挂同版本的 Ubuntu 源码包。Type 2 启动器从固定上游 revision 构建，附静态依赖的 Alpine 配方、补丁、源码和许可文本。 |
+| Linux DEB 与 tar.gz | 仅含应用二进制与资源。DEB 通过包依赖使用宿主机库。 |
+| macOS DMG 与 tar.gz | 应用依赖 macOS 系统框架，包内无独立第三方动态库。许可文件随 `.app` 的 Resources 安装。 |
+| Windows ZIP 与 Inno 安装包 | 应用使用 Windows 系统 DLL。安装包额外声明 Inno Setup 6.7.1 与 LZMA SDK 解码器，安装后的目录保留许可文件。 |
+| 图标与字体 | 项目生成的应用图标沿用 MIT。UI 图标嵌入二进制，保留 Lucide 的 ISC 及 Feather 衍生图标的 MIT 文本。终端及界面使用系统字体，发行包没有字体文件。 |
+
+Release workflow 解包 Linux、macOS 和 Windows 的实际产物并运行 Windows 安装器，核对许可证文件、内嵌 UI 图标、外置应用图标和 AppImage 的共享库及对应源码版本。源码交付与重建方式见[源码包说明](../../packaging/rebuild-distributed-sources.md)。
+
 ## 2026 年 12 月 7 日 GPL 发行阻塞处理
 
 在 Termior 固定的 Zed `3565c49` 上，三个 GPL crate 只有一条桌面依赖路径进入：

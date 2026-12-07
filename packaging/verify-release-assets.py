@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import re
 import sys
+import tarfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,14 +20,17 @@ def same_file(expected, packaged):
         raise ValueError(f"{packaged} differs from {expected}")
 
 
-def verify(package, documents, binary):
+def verify(package, documents, binary, source_archive=None):
     for filename in DOCUMENTS:
         original = ROOT / ("target/release" if filename not in DOCUMENTS[:3] else "")
         same_file(original / filename, documents / filename)
 
+    shared_libraries = set()
     for path in package.rglob("*"):
         if path.is_file() and path.suffix.lower() in FONT_EXTENSIONS:
             raise ValueError(f"Review the license of the packaged font: {path}")
+        if path.is_file() and re.search(r'\.(dll|dylib|so(?:\.\d+)*)$', path.name, re.IGNORECASE):
+            shared_libraries.add(path)
 
     icon_source = (ROOT / "crates/termior-ui-kit/src/icon.rs").read_text(encoding="utf-8")
     icons = re.findall(r'\w+\s*=>\s*"([a-z-]+)",', icon_source)
@@ -40,28 +44,44 @@ def verify(package, documents, binary):
             marker = icon.parts.index("hicolor")
             expected = ROOT / "assets/icons" / Path(*icon.parts[marker:])
             same_file(expected, icon)
-    for filename in ("termior.icns", "termior.ico"):
-        for icon in package.rglob(filename):
-            same_file(ROOT / "assets/icons" / filename, icon)
+    if binary.suffix == ".exe":
+        same_file(ROOT / "assets/icons/termior.ico", binary.with_name("termior.ico"))
+    elif binary.parent.name == "MacOS":
+        same_file(ROOT / "assets/icons/termior.icns", documents / "termior.icns")
+    else:
+        icon_path = Path("share/icons/hicolor/256x256/apps/app.termior.Termior.png")
+        bundled_icon = binary.parent.parent / icon_path
+        same_file(ROOT / "assets/icons/hicolor/256x256/apps/app.termior.Termior.png", bundled_icon)
+        if source_archive:
+            same_file(bundled_icon, package / bundled_icon.name)
     print(f"Verified {len(icons)} embedded icons and {len(DOCUMENTS)} notices in {package}")
 
     native = documents / "appimage-licenses"
-    if native.is_dir():
-        recorded = set()
+    recorded = set()
+    if source_archive:
+        expected_sources = set()
         for line in (native / "ubuntu-libraries.tsv").read_text().splitlines()[1:]:
-            filename, binary_package, _, source, _, sha256 = line.split("\t")
+            filename, binary_package, _, source, version, sha256 = line.split("\t")
             path = package / "usr/lib" / filename
             if hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
                 raise ValueError(f"{filename} differs from its audited Ubuntu file")
             if not (native / f"{binary_package.split(':')[0]}.copyright").stat().st_size:
                 raise ValueError(f"{filename} has an empty copyright file")
-            if not any((ROOT / "target/third-party-sources/ubuntu" / source).glob("*.dsc")):
-                raise ValueError(f"{filename} is missing its source package")
+            expected_sources.add((source, version))
             recorded.add(path)
-        libraries = set((package / "usr/lib").iterdir())
-        if libraries != recorded:
-            raise ValueError(f"AppImage library inventory differs: {libraries ^ recorded}")
+        with tarfile.open(source_archive) as archive:
+            sources = set()
+            for member in archive:
+                if member.name.startswith("third-party-sources/ubuntu/") and member.name.endswith(".dsc"):
+                    data = archive.extractfile(member).read().decode()
+                    source = re.search(r"^Source: ([^\s]+)$", data, re.MULTILINE).group(1)
+                    version = re.search(r"^Version: ([^\s]+)$", data, re.MULTILINE).group(1)
+                    sources.add((source, version))
+            if sources != expected_sources:
+                raise ValueError(f"Ubuntu corresponding source versions differ: {sources ^ expected_sources}")
         print(f"Verified {len(recorded)} AppImage shared libraries and source packages")
+    if shared_libraries != recorded:
+        raise ValueError(f"Review the package's shared library inventory: {shared_libraries ^ recorded}")
 
 
 if __name__ == "__main__":

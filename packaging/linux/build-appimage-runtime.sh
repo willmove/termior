@@ -91,7 +91,7 @@ while IFS= read -r archive; do
   while IFS= read -r entry; do
     tar -xOf "$archive" "$entry" > "$output/notices/$component.${entry##*/}"
   done < <(printf '%s\n' "$entries" |
-    grep -Ei '^[^/]+/(COPYING([.-][A-Za-z0-9]+)?|COPYRIGHT|LICENSE([.-][A-Za-z0-9]+)?|LGPL2\.txt)$' || true)
+    grep -Ei '^[^/]+/(COPYING[0-9]*([.-][A-Za-z0-9]+)?|COPYRIGHT|LICENSE([.-][A-Za-z0-9]+)?|LGPL2\.txt)$' || true)
 done < <(find "$sources" -type f \( -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.tar.bz2' \))
 cp "$output/notices/alpine-runtime.tsv" "$sources/"
 cp "$0" "$sources/rebuild-runtime.sh"

@@ -193,13 +193,13 @@ jobs:
           deb="$review_dir/deb"
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
           image="$review_dir/squashfs-root"
-          python packaging/verify-release-assets.py "$image" "$image/usr/share/doc/termior" "$image/usr/bin/termior"
+          archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
+          python packaging/verify-release-assets.py "$image" "$image/usr/share/doc/termior" "$image/usr/bin/termior" "dist/$archive"
           test -f "$image/usr/share/doc/termior/appimage-licenses/runtime/alpine-runtime.tsv"
           test -f "$image/usr/share/doc/termior/appimage-licenses/runtime/type2-runtime.LICENSE"
-          archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
           (cd dist && sha256sum -c "$archive.sha256")
           tar -tzf "dist/$archive" > "$review_dir/source-files"
-          for path in termior-source.tar.gz rust/cargo-config.toml appimage-runtime/type2-runtime.tar.gz; do
+          for path in termior-source.tar.gz rust/cargo-config.toml rust/vendor.tar.gz appimage-runtime/type2-runtime.tar.gz; do
             grep -Fx "third-party-sources/$path" "$review_dir/source-files"
           done
       - name: Verify licenses in macOS release packages

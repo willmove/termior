@@ -46,7 +46,7 @@ def run(*args):
 def download(url, path, sha256):
     subprocess.run(
         ["curl", "--fail", "--location", "--silent", "--show-error",
-         "--retry", "3", "--output", str(path), url],
+         "--retry", "3", "--max-time", "120", "--output", str(path), url],
         check=True,
     )
     if hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
@@ -103,10 +103,11 @@ def crate_attributions(package):
 
 
 def generate(target, collect_sources):
+    subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as temp:
         tool = cargo_about(Path(temp))
         report = json.loads(run(
-            str(tool), "about", "generate", "--locked", "--fail", "--target", target,
+            str(tool), "about", "generate", "--locked", "--offline", "--fail", "--target", target,
             "--manifest-path", "crates/termior/Cargo.toml",
             "--config", "packaging/about.toml", "--format", "json",
         ))
@@ -145,9 +146,13 @@ def generate(target, collect_sources):
                 sources[archive] = (url, sha256)
             if not grant.get("source_path") and package["source"]:
                 attributions = crate_attributions(package)
-                if attributions:
-                    sections.extend([f'{package["name"]} {package["version"]} attributions:',
-                                     *attributions])
+                origin = package.get("repository") or package["source"]
+                authors = ", ".join(package["authors"])
+                sections.extend([
+                    f'{package["name"]} {package["version"]} — {origin}',
+                    *(["Upstream authors: " + authors] if authors else []),
+                    *attributions,
+                ])
 
     for item in report["crates"]:
         package = item["package"]
