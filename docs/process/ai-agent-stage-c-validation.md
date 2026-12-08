@@ -10,11 +10,23 @@ Stage C 提供有来源的上下文计划、可重取的大输出、结构化压
 | ACP | 整数 `1`，见 `ACP_PROTOCOL_VERSION` | 初始化拒绝缺失、null、字符串及其他数值版本；fixture 覆盖 initialize/session/prompt 与双向回调 |
 | Agent Skills | [上游格式快照 217be548](https://github.com/agentskills/agentskills/blob/217be548739f21d6008915c29aefe320ea1a90af/docs/specification.mdx) 的实现子集 | 元数据、正文按需加载与资源路径约束；本地 allowed-tools 为逗号分隔，上游为空格分隔且 Experimental。不声明全规范兼容，不将此字段解释为自动批准 |
 
-协议版本不等于真实 Agent 产品版本。2026-10-26 已固定格式快照，并通过 OpenCode 1.19.4 的真实只读模型 Turn，完成 0.2 与 7.5；三个后端公共任务集 8.2 仍未完成。ACP 没声明的能力不当成已验证支持，实验方法不从版本号推导开启。快照校验值、能力差异与完整记录见 [自动验收](agent-acceptance-2026-10-26.md)。
+2026-10-26 已固定格式快照，并通过 OpenCode 1.19.4 的真实只读模型 Turn，完成 0.2 与 7.5。ACP 没声明的能力保持未知或不支持，实验方法按握手配置启用。快照校验值与历史结果见 [自动验收](agent-acceptance-2026-10-26.md)。
 
 使用说明见 [Agent 扩展、恢复与本地自动化](../user/agent-runtime.md)。
 
 2026-10-26，本机重装后的 OpenCode 1.19.4 已通过真实 ACP 初始化、会话创建及模型读取文件，返回未包含在提示词中的随机内容并正常 end_turn。握手可用 `opencode_smoke` 复验；模型测试使用 `installed_backend_acceptance`，启用方法见 [自动验收](agent-acceptance-2026-10-26.md)。Gemini CLI、批准写入/拒绝/取消及跨后端质量比较尚未由只读 smoke 覆盖。
+
+## 2026-12-08 公共任务集复验（8.2）
+
+在 macOS 运行 `backend_task_matrix` 的 `the_three_backends_share_one_capability_matrix`。每个后端完成随机文件读取与后续问答，零审批。内置后端用确定性 Provider 驱动真实运行时，两个外部适配器使用真实 CLI 和模型。
+
+| 后端 | 完成 | 已声明支持 | 不支持 | 未知 |
+|---|---:|---|---|---|
+| 内置 0.3.2 | 2/2 | 恢复、取消、审批、终端、diff、模型、隔离报告 | 分叉、Turn 中转向 | — |
+| Codex CLI 0.162.1，`gpt-6.1-terra` | 2/2 | 恢复、取消、审批、diff、模型、隔离报告 | 分叉、Turn 中转向 | 宿主管理终端 |
+| OpenCode 1.19.4，ACP 1，`opencode/deepseek-v4.1-flash-free` | 2/2 | 恢复、取消、审批、终端 | 分叉、Turn 中转向 | diff、模型切换、隔离报告 |
+
+设置 `TERMIOR_REAL_BACKEND_TESTS=1` 和两份 CLI 路径后，执行 `cargo test -p termior-agent-host --test backend_task_matrix the_three_backends_share_one_capability_matrix -- --ignored --nocapture`。两个 CLI 应选用当前账户可用的模型。能力列来自握手后的档案，本次任务只验证只读和后续问答。
 
 ## 自动化验证
 

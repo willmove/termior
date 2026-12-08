@@ -1,7 +1,9 @@
 # agent-context-ecosystem Specification
 
 ## Purpose
-TBD - created by archiving change agent-stage-c-context-ecosystem. Update Purpose after archive.
+
+让 Agent 使用有来源、可审查且受预算约束的上下文，并通过统一的权限和能力契约接入 Skills、MCP、Hooks 和外部 ACP 后端。
+
 ## Requirements
 ### Requirement: 上下文项可追溯
 

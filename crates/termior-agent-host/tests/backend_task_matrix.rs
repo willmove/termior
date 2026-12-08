@@ -375,19 +375,6 @@ fn the_three_backends_share_one_capability_matrix() {
         }),
     }
 
-    // The read-only set must not have produced any approval request.
-    for cell in &cells {
-        assert_eq!(
-            cell.approvals_requested, 0,
-            "a read-only task must not need approval: {cell:?}"
-        );
-    }
-    let builtin = cells
-        .iter()
-        .find(|cell| cell.backend == "termior-built-in")
-        .unwrap();
-    assert_eq!(builtin.completed_tasks, 2, "{builtin:?}");
-
     // Print the matrix so the run leaves a reviewable record.
     for cell in &cells {
         println!(
@@ -410,5 +397,18 @@ fn the_three_backends_share_one_capability_matrix() {
         for note in &cell.notes {
             println!("MATRIX_NOTE backend={} {note}", cell.backend);
         }
+    }
+
+    let expected_tasks = common_tasks(&proof).len();
+    for cell in &cells {
+        assert_eq!(
+            cell.completed_tasks, expected_tasks,
+            "each backend must complete every common task: {cell:?}"
+        );
+        assert_eq!(cell.failed_tasks, 0, "{cell:?}");
+        assert_eq!(
+            cell.approvals_requested, 0,
+            "a read-only task must not need approval: {cell:?}"
+        );
     }
 }
