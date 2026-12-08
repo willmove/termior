@@ -96,6 +96,32 @@ fn approval_mapping_preserves_backend_request_and_tool_ids() {
 }
 
 #[test]
+fn codex_error_notifications_preserve_the_message_and_retry_state() {
+    let mut notification = json!({
+        "method": "error",
+        "params": {
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "error": {"message": "The configured model is unavailable"},
+            "willRetry": true,
+        },
+    });
+    assert!(matches!(
+        map_codex_message(&notification),
+        BackendEvent::Diagnostic { method, .. } if method == "error"
+    ));
+    notification["params"]["willRetry"] = json!(false);
+    assert!(matches!(
+        map_codex_message(&notification),
+        BackendEvent::Error { message, .. } if message == "The configured model is unavailable"
+    ));
+    assert!(matches!(
+        map_codex_message(&json!({"method": "error", "params": {"message": "Legacy error"}})),
+        BackendEvent::Error { message, .. } if message == "Legacy error"
+    ));
+}
+
+#[test]
 fn protocol_rejects_incompatible_codex_versions() {
     let protocol = CodexProtocol::stable_0_137();
     assert!(protocol.accepts_version("codex-cli 0.137.8"));

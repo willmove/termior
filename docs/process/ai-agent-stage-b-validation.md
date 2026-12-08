@@ -17,6 +17,8 @@ cargo test -p termior-agent-host --test codex_smoke -- --ignored --nocapture
 
 2026-10-26 已用隔离数据目录、本地 SSE fixture 和真实 GPUI 窗口代做长构建、后台服务、审批、REPL 接管/交还与审批中崩溃恢复，并补充真实进程取消、跨任务隔离与 owner 崩溃清理回归。复现、修复和覆盖边界见 [自动执行记录](agent-acceptance-2026-10-26.md)。这些操作不再要求维护者重复点击。真实 Codex 模型读取另被本机 Windows sandbox `CryptUnprotectData failed: 2148073483` 阻塞；版本范围放宽与握手通过不能代替该读取验收。
 
+2026-12-08 在 macOS 使用 Codex CLI `0.162.1` 和该账户启用的 `gpt-6.1-terra`，通过真实 stdio 握手与 `installed_codex_reads_real_workspace_evidence`。只读 sandbox 内的真实模型回合返回了提示词之外的随机文件内容，测试同时确认文件内容未被修改。Windows 凭据解密错误仍需在受影响主机复测。
+
 1. 启动 Termior，打开一个测试项目和 Composer。
 2. 点击 Composer 底部的 Agent 选择器，直到显示 `Codex app-server`。这里不需要 Termior 模型 API key；状态应说明认证和模型由 Codex 管理。
    如 Codex CLI 不在 PATH，可先设置 `TERMIOR_CODEX_PATH` 为完整可执行文件路径后启动 Termior。

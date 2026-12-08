@@ -1,7 +1,9 @@
 # terminal-agent-workbench Specification
 
 ## Purpose
-TBD - created by archiving change agent-stage-b-terminal-workbench. Update Purpose after archive.
+
+让 Agent 与用户通过有稳定标识的命令会话协作，在同一工作区查看命令状态与输出、切换终端控制权，并让内置与外部 Agent 通过统一契约报告任务状态和实际支持的能力。
+
 ## Requirements
 ### Requirement: 命令会话具有稳定生命周期
 

@@ -497,10 +497,17 @@ pub fn map_codex_message(value: &Value) -> BackendEvent {
                 raw: params,
             }
         }
+        "error" if params.get("willRetry").and_then(Value::as_bool) == Some(true) => {
+            BackendEvent::Diagnostic {
+                method: method.into(),
+                raw: value.clone(),
+            }
+        }
         "error" => BackendEvent::Error {
             message: params
-                .get("message")
+                .pointer("/error/message")
                 .and_then(Value::as_str)
+                .or_else(|| params.get("message").and_then(Value::as_str))
                 .unwrap_or("Codex backend error")
                 .into(),
             raw: params,
