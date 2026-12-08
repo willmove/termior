@@ -148,29 +148,51 @@ fn platform_command_wrapper_fails_closed_or_uses_the_verified_native_boundary() 
     }
 }
 
-/// The Windows backend reports verified capabilities only when the AppContainer is
-/// really usable. A platform without a usable profile fails closed.
 #[cfg(windows)]
 #[test]
-fn the_windows_backend_reports_the_appcontainer_probe() {
-    let probe = termior_agent_host::WindowsAppContainerSandbox.probe();
-    let available = termior_terminal::windows_sandbox::app_container_available();
+fn windows_rejects_sandboxed_commands_until_appcontainer_is_verified() {
+    let backend = PlatformSandbox;
+    let probe = backend.probe();
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = SandboxRequest {
+        id: "windows-capability-test".into(),
+        root: dir.path().into(),
+        required: Vec::new(),
+        allow_network: false,
+    };
     for capability in [
         SandboxCapability::Filesystem,
         SandboxCapability::Network,
         SandboxCapability::Credentials,
     ] {
-        let expected = if available {
-            TrustLevel::Verified
-        } else {
-            TrustLevel::Unsupported
-        };
-        assert_eq!(probe.get(&capability), Some(&expected), "{capability:?}");
+        assert_eq!(probe.get(&capability), Some(&TrustLevel::Unsupported));
+        request.required = vec![capability];
+        assert_eq!(
+            backend.prepare(&request).unwrap_err(),
+            SandboxError::RequiredCapabilityUnavailable(capability)
+        );
     }
     assert_eq!(
         probe.get(&SandboxCapability::ProcessTree),
         Some(&TrustLevel::Verified)
     );
+    request.required.clear();
+    assert_eq!(
+        backend.prepare(&request).unwrap_err(),
+        SandboxError::CommandIsolationUnsupported
+    );
+
+    let mut saved = ExecutionEnvironment::direct("historical", dir.path().into());
+    saved.kind = EnvironmentKind::Sandboxed;
+    saved.backend_owner = backend.name().into();
+    saved.capabilities = probe
+        .keys()
+        .map(|capability| (*capability, TrustLevel::Verified))
+        .collect();
+    assert!(matches!(
+        backend.wrap_command(&saved, "cmd.exe", &[], false),
+        Err(SandboxError::CommandIsolationUnsupported)
+    ));
 }
 
 #[test]

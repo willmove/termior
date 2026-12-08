@@ -1,7 +1,9 @@
 # agent-recovery-isolation Specification
 
 ## Purpose
-TBD - created by archiving change agent-stage-d-recovery-isolation. Update Purpose after archive.
+
+让中断的 Agent 任务从可信事件恢复，保留未知副作用供用户判断，并在执行前公开和检查工作区、审批和系统隔离的实际边界。
+
 ## Requirements
 ### Requirement: 任务事件可重放且可检测损坏
 

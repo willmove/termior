@@ -496,12 +496,7 @@ fn unix_sandbox_wrap_command(
     Err(SandboxError::CommandIsolationUnsupported)
 }
 
-/// Windows sandbox backend based on an AppContainer identity (Stage D task 6.2).
-///
-/// An AppContainer is a low-privilege Windows identity. Filesystem access is granted
-/// per directory through an ACL, the process gets no network capability, and it starts
-/// from a rebuilt environment instead of the parent's. What the backend cannot enforce
-/// stays unsupported so a task that requires it fails closed.
+/// Windows capability reporting while the AppContainer prototype is under validation.
 #[cfg(windows)]
 pub struct WindowsAppContainerSandbox;
 
@@ -512,64 +507,22 @@ impl SandboxBackend for WindowsAppContainerSandbox {
     }
 
     fn probe(&self) -> BTreeMap<SandboxCapability, TrustLevel> {
-        let available = termior_terminal::windows_sandbox::app_container_available();
         BTreeMap::from([
-            (
-                SandboxCapability::Filesystem,
-                if available {
-                    TrustLevel::Verified
-                } else {
-                    TrustLevel::Unsupported
-                },
-            ),
-            // The container requests no network capability, so a confined process has
-            // no network access at all. Network access is therefore denied, not merely
-            // unmeasured, which makes the capability verifiable.
-            (
-                SandboxCapability::Network,
-                if available {
-                    TrustLevel::Verified
-                } else {
-                    TrustLevel::Unsupported
-                },
-            ),
-            // The confined process starts from a rebuilt environment and runs under a
-            // separate low-privilege identity, so the parent's credentials are absent.
-            (
-                SandboxCapability::Credentials,
-                if available {
-                    TrustLevel::Verified
-                } else {
-                    TrustLevel::Unsupported
-                },
-            ),
+            (SandboxCapability::Filesystem, TrustLevel::Unsupported),
+            (SandboxCapability::Network, TrustLevel::Unsupported),
+            (SandboxCapability::Credentials, TrustLevel::Unsupported),
             (SandboxCapability::ProcessTree, TrustLevel::Verified),
         ])
     }
 
     fn prepare(&self, request: &SandboxRequest) -> Result<ExecutionEnvironment, SandboxError> {
-        let root = std::fs::canonicalize(&request.root)
-            .map_err(|error| SandboxError::Io(error.to_string()))?;
         let capabilities = self.probe();
-        // Fail closed before any directory is shared when the platform cannot confine.
-        environment_capabilities_checked(&capabilities, &request.required)?;
-        // The ancestors need a traversal grant as well: a confined token cannot
-        // open the workspace when the directories above it belong to the user
-        // alone.
-        termior_terminal::windows_sandbox::grant_directory_with_ancestors(&root)
-            .map_err(|error| SandboxError::Io(error.to_string()))?;
-        let environment = ExecutionEnvironment {
-            id: request.id.clone(),
-            kind: EnvironmentKind::Sandboxed,
-            host: std::env::consts::OS.into(),
-            root: root.clone(),
-            writable_paths: vec![root],
-            capabilities,
-            backend_owner: self.name().into(),
-            verified_at_ms: Some(now_ms()),
-        };
-        environment.validate_required(&request.required)?;
-        Ok(environment)
+        for capability in &request.required {
+            if capabilities.get(capability) != Some(&TrustLevel::Verified) {
+                return Err(SandboxError::RequiredCapabilityUnavailable(*capability));
+            }
+        }
+        Err(SandboxError::CommandIsolationUnsupported)
     }
 
     fn cleanup(&self, _environment: &ExecutionEnvironment) -> Result<(), SandboxError> {
@@ -578,43 +531,13 @@ impl SandboxBackend for WindowsAppContainerSandbox {
 
     fn wrap_command(
         &self,
-        environment: &ExecutionEnvironment,
-        program: &str,
-        args: &[String],
-        allow_network: bool,
+        _environment: &ExecutionEnvironment,
+        _program: &str,
+        _args: &[String],
+        _allow_network: bool,
     ) -> Result<SandboxCommand, SandboxError> {
-        let mut required = vec![
-            SandboxCapability::Filesystem,
-            SandboxCapability::Credentials,
-            SandboxCapability::ProcessTree,
-        ];
-        if !allow_network {
-            required.push(SandboxCapability::Network);
-        }
-        environment.validate_required(&required)?;
-        let program = resolve_host_program(program)?;
-        Ok(SandboxCommand {
-            program: program.display().to_string(),
-            args: args.to_vec(),
-            cwd: environment.root.clone(),
-            clear_environment: true,
-            app_container: true,
-        })
+        Err(SandboxError::CommandIsolationUnsupported)
     }
-}
-
-/// Fail closed when a required capability is not verified.
-#[cfg(windows)]
-fn environment_capabilities_checked(
-    capabilities: &BTreeMap<SandboxCapability, TrustLevel>,
-    required: &[SandboxCapability],
-) -> Result<(), SandboxError> {
-    for capability in required {
-        if capabilities.get(capability) != Some(&TrustLevel::Verified) {
-            return Err(SandboxError::RequiredCapabilityUnavailable(*capability));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -810,6 +733,7 @@ fn scheme_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(any(not(windows), test))]
 fn resolve_host_program(program: &str) -> Result<PathBuf, SandboxError> {
     let path = PathBuf::from(program);
     let candidate = if path.is_absolute() {
@@ -839,6 +763,7 @@ fn resolve_host_program(program: &str) -> Result<PathBuf, SandboxError> {
 ///
 /// `\\?\` disables the normalization the Win32 path parser does, which breaks
 /// `CreateProcessW` and every shell that resolves a program by path.
+#[cfg(any(not(windows), test))]
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     let trimmed = match text.strip_prefix(r"\\?\UNC\") {
