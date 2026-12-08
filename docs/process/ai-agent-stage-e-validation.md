@@ -28,7 +28,7 @@ cargo test -p termior-vcs --test worktree_environment
 - 只有已知、幂等、transient 失败可自动重试；unknown effect 转 waiting-user
 - 非 Git 项目申请写 worktree 会失败，原文件不变且不隐式初始化 Git；目标父路径不可用时保留已有文件
 
-最后一项是可重复的创建失败用例，不等于真实磁盘耗尽验收；真实磁盘不足与清理恢复仍属于 3.6 未完成部分。
+`a_failed_claim_write_leaves_the_run_queued_for_retry` 用临时目录阻止自动化存储的原子替换，验证写入失败时运行仍在队列中，恢复写入后同一运行只能领取一次。真实磁盘耗尽与清理恢复仍属于 3.6 未完成部分。
 
 ## 可自动复验的场景
 
@@ -43,3 +43,5 @@ cargo test -p termior-vcs --test worktree_environment
 7. 点击 Composer 标题栏的 `Automations N`，核对 enabled、Trigger、next run、last run 和不可变 template version。点击 `Queue manual run` 后应生成独立 run ID、task ID 和 journal。再点击 `Task tree N`：DAG 列出 child 的 backend、environment、依赖、状态、预算、验证、blockers、queue reason 和可运行条件，并发上限可加减。取消单个子任务或 `Cancel all` 后记录仍在；带 unknown 副作用的记录没有删除按钮。未知 token/cost/time/output 显示为 unknown，不显示为 0。
 
 评测报告中的未知 token/cost 保持 `null`，不会显示为 0。是否值得并行由完成率、验证数、墙钟、冲突和重复副作用共同判断，子任务数量本身不算质量提升。
+
+CI 的磁盘残留门禁在同一数据目录跑三轮，每轮 200 次，覆盖 500 条运行历史上限。每轮要求完成全部周期、无遗留排队项，并记录清理后的磁盘增长。桌面长期运行的内存与子进程残留需要独立验收。

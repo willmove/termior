@@ -571,7 +571,11 @@ impl AutomationManager {
             .filter(|(_, run)| run.status == RunStatus::Queued)
             .map(|(index, run)| (run.created_at, run.run_id.clone(), index))
             .collect::<Vec<_>>();
+        if order.is_empty() {
+            return Ok(Vec::new());
+        }
         order.sort();
+        let previous = self.store.clone();
         let mut running = self
             .store
             .recent_runs
@@ -579,6 +583,7 @@ impl AutomationManager {
             .filter(|run| run.status == RunStatus::Running)
             .count();
         let mut claimed = Vec::new();
+        let mut deferred = false;
         let disk_blocked =
             limits.disk_budget_bytes > 0 && limits.disk_used_bytes >= limits.disk_budget_bytes;
         for (_, _, index) in order {
@@ -609,7 +614,7 @@ impl AutomationManager {
                 }
             };
             if let Some(reason) = reason {
-                self.note_deferral(&run, now, reason)?;
+                deferred |= self.note_deferral(&run, now, reason);
                 continue;
             }
             self.store.recent_runs[index].status = RunStatus::Running;
@@ -632,8 +637,11 @@ impl AutomationManager {
             ));
             claimed.push(claimed_run);
         }
-        if !claimed.is_empty() {
-            self.store.persist(&self.data_root)?;
+        if deferred || !claimed.is_empty() {
+            if let Err(error) = self.store.persist(&self.data_root) {
+                self.store = previous;
+                return Err(error);
+            }
         }
         Ok(claimed)
     }
@@ -761,15 +769,10 @@ impl AutomationManager {
         Ok(())
     }
 
-    fn note_deferral(
-        &mut self,
-        run: &AutomationRun,
-        now: u64,
-        reason: &str,
-    ) -> Result<(), std::io::Error> {
+    fn note_deferral(&mut self, run: &AutomationRun, now: u64, reason: &str) -> bool {
         let key = format!("defer:{}:{reason}", run.run_id);
         if self.store.engine.seen.contains_key(&key) {
-            return Ok(());
+            return false;
         }
         self.store.engine.seen.insert(key, now);
         self.push_audit(audit_from_run(
@@ -784,8 +787,7 @@ impl AutomationManager {
                 merge: None,
             },
         ));
-        self.store.persist(&self.data_root)?;
-        Ok(())
+        true
     }
 
     fn finish_run(

@@ -108,14 +108,10 @@ fn a_write_child_without_a_worktree_still_reports_its_writes() {
     assert!(result.writes, "the write must be visible to the parent");
 }
 
-/// When the host has run out of disk, no new run may be claimed. The deferred run keeps a
-/// visible reason instead of being dropped.
-#[test]
-fn a_full_disk_blocks_new_claims_and_keeps_a_reason() {
+fn manager_with_queued_run(path: &std::path::Path) -> termior_ai::automation::AutomationManager {
     use termior_ai::automation::*;
 
-    let directory = tempfile::tempdir().unwrap();
-    let mut manager = AutomationManager::load(directory.path()).unwrap();
+    let mut manager = AutomationManager::load(path).unwrap();
     let automation = Automation {
         id: "nightly".into(),
         name: "Nightly".into(),
@@ -135,7 +131,15 @@ fn a_full_disk_blocks_new_claims_and_keeps_a_reason() {
     };
     manager.upsert(automation).unwrap();
     manager.trigger_manual("nightly", 10).unwrap();
+    manager
+}
 
+#[test]
+fn an_exhausted_disk_budget_blocks_new_claims_and_keeps_a_reason() {
+    use termior_ai::automation::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_queued_run(directory.path());
     struct NeverRuns;
     impl RunExecutor for NeverRuns {
         fn execute(&mut self, _run: &AutomationRun) -> ExecutionOutcome {
@@ -166,6 +170,40 @@ fn a_full_disk_blocks_new_claims_and_keeps_a_reason() {
     assert!(
         deferred,
         "the deferred run must record the disk budget as its reason"
+    );
+}
+
+#[test]
+fn a_failed_claim_write_leaves_the_run_queued_for_retry() {
+    use termior_ai::automation::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_queued_run(directory.path());
+    let queued = manager.store.clone();
+    let store_path = directory.path().join("automations.json");
+    let backup_path = directory.path().join("saved.json");
+    let limits = HostLimits {
+        max_concurrency: 1,
+        disk_budget_bytes: 0,
+        disk_used_bytes: 0,
+    };
+
+    // A directory at the destination makes the atomic replacement fail on every platform.
+    std::fs::rename(&store_path, &backup_path).unwrap();
+    std::fs::create_dir(&store_path).unwrap();
+    assert!(manager.claim_queued(20, limits).is_err());
+    assert_eq!(manager.store, queued);
+
+    std::fs::remove_dir(&store_path).unwrap();
+    std::fs::rename(&backup_path, &store_path).unwrap();
+    let claimed = manager.claim_queued(21, limits).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].run_id, queued.recent_runs[0].run_id);
+    assert_eq!(claimed[0].status, RunStatus::Running);
+    assert!(manager.claim_queued(22, limits).unwrap().is_empty());
+    assert_eq!(
+        AutomationStore::load(directory.path()).unwrap(),
+        manager.store
     );
 }
 

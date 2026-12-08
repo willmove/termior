@@ -527,13 +527,15 @@ jobs:
         shell: bash
         run: |
           cargo build -p termior-bench --release --bin nfr-residual --bin nfr-gate
-          # Several rounds against one shared data directory: the slope of what a
-          # long automation run leaves behind has to stay flat.
-          ./target/release/nfr-residual --cycles 40 --rounds 3 > nfr-residual-payload.json
+          # Reuse one data directory long enough to cross the 500-row run history cap.
+          ./target/release/nfr-residual --cycles 200 --rounds 3 > nfr-residual-payload.json
           cat nfr-residual-payload.json
           for key in cycles residual_growth_bytes reclaimed_bytes residual_queued_runs; do
             grep -q "\"${key}\":" nfr-residual-payload.json || { echo "nfr payload missing ${key}"; exit 1; }
           done
+          jq -e '.runs | length == 3 and all(.[];
+            .cycles == 200 and .completed_cycles == .cycles and .residual_queued_runs == 0
+          )' nfr-residual-payload.json
           ./target/release/nfr-gate --platform ${{ matrix.platform }} \
             --payload nfr-residual-payload.json \
             --baselines docs/baselines/nfr-baselines.json

@@ -1,7 +1,9 @@
 # agent-orchestration-automation Specification
 
 ## Purpose
-TBD - created by archiving change agent-stage-e-parallel-automation. Update Purpose after archive.
+
+在本地用可审计的依赖、并发和预算约束编排子任务与计划运行，并通过验收证据和已知副作用决定是否汇总结果或重试。
+
 ## Requirements
 ### Requirement: 子任务具有窄契约和独立身份
 
