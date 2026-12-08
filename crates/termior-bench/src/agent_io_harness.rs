@@ -84,6 +84,12 @@ pub fn measure_round(root: &Path, config: AgentIoConfig) -> Result<AgentIoPayloa
     }
     let critical_elapsed = critical_started.elapsed();
     let critical_flushes = journal.flush_count().saturating_sub(burst_flushes);
+    if critical_flushes != config.critical_events as u64 {
+        return Err(format!(
+            "{} critical events issued {critical_flushes} flushes",
+            config.critical_events
+        ));
+    }
 
     // 3. Replay: what a restart pays to rebuild the task.
     let replay_started = Instant::now();
@@ -141,47 +147,6 @@ pub fn round_root(scratch: &Path, round: usize) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Where the per-append cost actually goes. The journal opens the file on every
-    /// append; this measures that against a kept handle so the fix is evidence-based.
-    #[test]
-    fn opening_the_journal_per_append_dominates_the_write_cost() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let payload = vec![b'x'; 200];
-
-        let per_append = dir.path().join("per-append.jsonl");
-        std::fs::File::create(&per_append).unwrap();
-        let started = Instant::now();
-        for _ in 0..256 {
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&per_append)
-                .unwrap();
-            file.write_all(&payload).unwrap();
-            file.flush().unwrap();
-        }
-        let per_append_ms = started.elapsed().as_secs_f64() * 1000.0 / 256.0;
-
-        let kept = dir.path().join("kept.jsonl");
-        std::fs::File::create(&kept).unwrap();
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&kept)
-            .unwrap();
-        let started = Instant::now();
-        for _ in 0..256 {
-            file.write_all(&payload).unwrap();
-            file.flush().unwrap();
-        }
-        let kept_ms = started.elapsed().as_secs_f64() * 1000.0 / 256.0;
-
-        assert!(
-            per_append_ms > kept_ms,
-            "re-opening the file should cost more than keeping it open: \
-             per-append {per_append_ms:.3} ms vs kept {kept_ms:.3} ms"
-        );
-    }
 
     #[test]
     fn a_burst_of_deltas_is_written_and_replayed() {
