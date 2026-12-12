@@ -173,6 +173,123 @@ fn an_exhausted_disk_budget_blocks_new_claims_and_keeps_a_reason() {
     );
 }
 
+fn while_store_is_unwritable(root: &std::path::Path, action: impl FnOnce()) {
+    let store_path = root.join("automations.json");
+    let backup_path = root.join("saved.json");
+    // A directory at the destination makes atomic replacement fail on every platform.
+    std::fs::rename(&store_path, &backup_path).unwrap();
+    std::fs::create_dir(&store_path).unwrap();
+    action();
+    std::fs::remove_dir(&store_path).unwrap();
+    std::fs::rename(&backup_path, &store_path).unwrap();
+}
+
+#[test]
+fn a_failed_manual_trigger_cannot_execute_when_disk_writes_resume() {
+    use termior_ai::automation::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_queued_run(directory.path());
+    let limits = HostLimits {
+        max_concurrency: 1,
+        disk_budget_bytes: 0,
+        disk_used_bytes: 0,
+    };
+    let original = manager.claim_queued(11, limits).unwrap().remove(0);
+    manager
+        .complete_run(
+            &original.run_id,
+            ExecutionOutcome::Completed {
+                detail: "done".into(),
+            },
+            12,
+        )
+        .unwrap();
+    while_store_is_unwritable(directory.path(), || {
+        assert!(manager.trigger_manual("nightly", 13).is_err());
+    });
+    assert!(manager.claim_queued(14, limits).unwrap().is_empty());
+    assert_eq!(
+        manager.store,
+        AutomationStore::load(directory.path()).unwrap()
+    );
+}
+
+#[test]
+fn failed_event_and_schedule_writes_do_not_consume_occurrences() {
+    use termior_ai::automation::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_queued_run(directory.path());
+    let mut schedule = manager.store.automations[0].clone();
+    schedule.trigger = Trigger::Interval {
+        every_seconds: 10,
+        anchor_unix: 0,
+    };
+    manager.upsert(schedule).unwrap();
+    manager.poll_due(10).unwrap();
+    let saved = manager.store.clone();
+    while_store_is_unwritable(directory.path(), || {
+        assert!(manager
+            .trigger_repo_event("nightly", "repo", "change", 11)
+            .is_err());
+        assert!(manager.poll_due(30).is_err());
+    });
+    assert_eq!(manager.store, saved);
+    assert_eq!(
+        manager
+            .trigger_repo_event("nightly", "repo", "change", 31)
+            .unwrap()
+            .status,
+        RunStatus::Queued
+    );
+    let due = manager.poll_due(31).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].scheduled_for, 30);
+    assert!(AutomationManager::load(directory.path())
+        .unwrap()
+        .poll_due(31)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn failed_completion_cannot_publish_a_retry_or_lose_the_running_record() {
+    use termior_ai::automation::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_queued_run(directory.path());
+    let limits = HostLimits {
+        max_concurrency: 1,
+        disk_budget_bytes: 0,
+        disk_used_bytes: 0,
+    };
+    let running = manager.claim_queued(11, limits).unwrap().remove(0);
+    let saved = manager.store.clone();
+    let failure = ExecutionOutcome::Failed {
+        class: FailureClass::Transient,
+        idempotent: true,
+        result_known: true,
+        detail: "transient".into(),
+    };
+    while_store_is_unwritable(directory.path(), || {
+        assert!(manager
+            .complete_run(&running.run_id, failure.clone(), 12)
+            .is_err());
+        assert_eq!(manager.store, saved);
+        assert!(manager.recover_interrupted(13).is_err());
+        assert_eq!(manager.store, saved);
+    });
+    assert!(manager.claim_queued(14, limits).unwrap().is_empty());
+    manager.complete_run(&running.run_id, failure, 15).unwrap();
+    let restored = AutomationStore::load(directory.path()).unwrap();
+    assert_eq!(restored, manager.store);
+    assert_eq!(restored.recent_runs.len(), 2);
+    assert_eq!(restored.recent_runs[0].status, RunStatus::Failed);
+    assert_eq!(restored.recent_runs[1].status, RunStatus::Queued);
+    assert_eq!(restored.recent_runs[1].schedule_reason, "retry");
+}
+
 #[test]
 fn a_failed_claim_write_leaves_the_run_queued_for_retry() {
     use termior_ai::automation::*;
@@ -180,22 +297,17 @@ fn a_failed_claim_write_leaves_the_run_queued_for_retry() {
     let directory = tempfile::tempdir().unwrap();
     let mut manager = manager_with_queued_run(directory.path());
     let queued = manager.store.clone();
-    let store_path = directory.path().join("automations.json");
-    let backup_path = directory.path().join("saved.json");
     let limits = HostLimits {
         max_concurrency: 1,
         disk_budget_bytes: 0,
         disk_used_bytes: 0,
     };
 
-    // A directory at the destination makes the atomic replacement fail on every platform.
-    std::fs::rename(&store_path, &backup_path).unwrap();
-    std::fs::create_dir(&store_path).unwrap();
-    assert!(manager.claim_queued(20, limits).is_err());
+    while_store_is_unwritable(directory.path(), || {
+        assert!(manager.claim_queued(20, limits).is_err());
+    });
     assert_eq!(manager.store, queued);
 
-    std::fs::remove_dir(&store_path).unwrap();
-    std::fs::rename(&backup_path, &store_path).unwrap();
     let claimed = manager.claim_queued(21, limits).unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].run_id, queued.recent_runs[0].run_id);

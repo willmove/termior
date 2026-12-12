@@ -8,6 +8,7 @@ Stage E 提供普通 ChildTask、DAG、集中式 slot 调度、聚合预算、�
 
 ```powershell
 cargo test -p termior-ai --test orchestration_automation
+cargo test -p termior-ai --test orchestration_edge_cases --test orchestration_baseline
 cargo test -p termior-ai --test runtime_reliability
 cargo test -p termior-platform notification
 cargo test -p termior-vcs --test worktree_environment
@@ -28,7 +29,7 @@ cargo test -p termior-vcs --test worktree_environment
 - 只有已知、幂等、transient 失败可自动重试；unknown effect 转 waiting-user
 - 非 Git 项目申请写 worktree 会失败，原文件不变且不隐式初始化 Git；目标父路径不可用时保留已有文件
 
-`a_failed_claim_write_leaves_the_run_queued_for_retry` 用临时目录阻止自动化存储的原子替换，验证写入失败时运行仍在队列中，恢复写入后同一运行只能领取一次。真实磁盘耗尽与清理恢复仍属于 3.6 未完成部分。
+`orchestration_edge_cases` 用临时目录阻止 `automations.json` 的原子替换，再恢复写入。手动触发保存失败后不能被领取。仓库事件、补跑记录和调度时间必须一起回滚，恢复后每个有效触发只入队一次。领取失败保留原队列，完成记录和重试必须同次保存。重启恢复写入失败时保留原有运行记录。这些用例覆盖写入失败路径，真实磁盘耗尽和清理恢复仍需单独验证。
 
 ## 可自动复验的场景
 

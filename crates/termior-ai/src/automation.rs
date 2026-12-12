@@ -227,7 +227,18 @@ impl AutomationManager {
         Ok(Self { data_root, store })
     }
 
+    // Run rows, dedupe keys, schedule cursors and audit entries share one
+    // atomic file. A failed save must not publish any of them to the next tick.
+    fn persist_or_rollback(&mut self, previous: AutomationStore) -> std::io::Result<()> {
+        if let Err(error) = self.store.persist(&self.data_root) {
+            self.store = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn upsert(&mut self, mut automation: Automation) -> Result<(), std::io::Error> {
+        let previous = self.store.clone();
         if let Some(existing) = self
             .store
             .automations
@@ -242,7 +253,7 @@ impl AutomationManager {
             automation.template.version = automation.template.version.max(1);
             self.store.automations.push(automation);
         }
-        self.store.persist(&self.data_root).map(|_| ())
+        self.persist_or_rollback(previous)
     }
 
     pub fn trigger_manual(
@@ -262,8 +273,10 @@ impl AutomationManager {
             automation.id,
             self.store.recent_runs.len()
         );
+        let previous = self.store.clone();
         let run = self.store.engine.trigger(&automation, now, key, now);
-        self.record_trigger(run.clone(), "manual", "manual")?;
+        self.record_trigger(run.clone(), "manual", "manual");
+        self.persist_or_rollback(previous)?;
         Ok(run)
     }
 
@@ -281,6 +294,7 @@ impl AutomationManager {
             .find(|automation| automation.id == automation_id && automation.enabled)
             .cloned()
             .ok_or_else(|| std::io::Error::other("automation is missing or disabled"))?;
+        let previous = self.store.clone();
         let run = self
             .store
             .engine
@@ -290,7 +304,8 @@ impl AutomationManager {
             RunStatus::Coalesced => "coalesced",
             _ => "repo-event",
         };
-        self.record_trigger(run.clone(), "repo-event", reason)?;
+        self.record_trigger(run.clone(), "repo-event", reason);
+        self.persist_or_rollback(previous)?;
         Ok(run)
     }
 
@@ -307,14 +322,28 @@ impl AutomationManager {
             .find(|automation| automation.id == automation_id && automation.enabled)
             .cloned()
             .ok_or_else(|| std::io::Error::other("automation is missing or disabled"))?;
+        let previous = self.store.clone();
+        let runs = self.queue_catch_up(&automation, last_checked, now);
+        if previous.engine.sequence != self.store.engine.sequence {
+            self.persist_or_rollback(previous)?;
+        }
+        Ok(runs)
+    }
+
+    fn queue_catch_up(
+        &mut self,
+        automation: &Automation,
+        last_checked: u64,
+        now: u64,
+    ) -> Vec<AutomationRun> {
         let missed = self
             .store
             .engine
-            .missed_instants(&automation, last_checked, now);
+            .missed_instants(automation, last_checked, now);
         let selected = self
             .store
             .engine
-            .catch_up_times(&automation, last_checked, now);
+            .catch_up_times(automation, last_checked, now);
         let selected_set = selected
             .iter()
             .copied()
@@ -325,7 +354,7 @@ impl AutomationManager {
             let mut run = self
                 .store
                 .engine
-                .trigger(&automation, scheduled_for, key, now);
+                .trigger(automation, scheduled_for, key, now);
             let (status, reason) = if run.status == RunStatus::Duplicate {
                 (RunStatus::Duplicate, "duplicate")
             } else if selected_set.contains(&scheduled_for) {
@@ -336,12 +365,12 @@ impl AutomationManager {
                 (RunStatus::Coalesced, "coalesced")
             };
             run.status = status;
-            self.record_trigger(run.clone(), "schedule", reason)?;
+            self.record_trigger(run.clone(), "schedule", reason);
             if status == RunStatus::Queued {
                 runs.push(run);
             }
         }
-        Ok(runs)
+        runs
     }
 
     pub fn update_run_status(
@@ -368,6 +397,7 @@ impl AutomationManager {
             .map_or(NotificationPolicy::Actionable, |automation| {
                 automation.notification
             });
+        let previous = self.store.clone();
         let run = &mut self.store.recent_runs[index];
         run.status = status;
         let automation_id = run.automation_id.clone();
@@ -388,7 +418,7 @@ impl AutomationManager {
             approval: None,
             merge: None,
         });
-        self.store.persist(&self.data_root)?;
+        self.persist_or_rollback(previous)?;
         Ok(should_notify(status, notification))
     }
 
@@ -401,17 +431,11 @@ impl AutomationManager {
         next_run_after(automation, after)
     }
 
-    fn record_trigger(
-        &mut self,
-        mut run: AutomationRun,
-        trigger: &str,
-        schedule_reason: &str,
-    ) -> Result<(), std::io::Error> {
+    fn record_trigger(&mut self, mut run: AutomationRun, trigger: &str, schedule_reason: &str) {
         run.schedule_reason = schedule_reason.to_owned();
         self.push_run_audit(&run, trigger, schedule_reason);
         self.store.recent_runs.push(run);
         self.trim_finished_history();
-        self.store.persist(&self.data_root).map(|_| ())
     }
 
     fn push_run_audit(&mut self, run: &AutomationRun, trigger: &str, schedule_reason: &str) {
@@ -489,7 +513,7 @@ impl AutomationManager {
     /// While the app is running, create due schedule rows from the last poll.
     /// The first observation anchors at `now` and does not backfill history.
     pub fn poll_due(&mut self, now: u64) -> Result<Vec<AutomationRun>, std::io::Error> {
-        let ids = self
+        let due = self
             .store
             .automations
             .iter()
@@ -499,26 +523,31 @@ impl AutomationManager {
                         automation.trigger,
                         Trigger::Interval { .. } | Trigger::LocalSchedule { .. }
                     )
+                    && self
+                        .store
+                        .engine
+                        .last_checked
+                        .get(&automation.id)
+                        .is_none_or(|last| now > *last)
             })
-            .map(|automation| automation.id.clone())
+            .cloned()
             .collect::<Vec<_>>();
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let previous = self.store.clone();
         let mut created = Vec::new();
-        let mut dirty = false;
-        for id in ids {
-            let Some(last) = self.store.engine.last_checked.get(&id).copied() else {
-                self.store.engine.last_checked.insert(id, now);
-                dirty = true;
-                continue;
-            };
-            if now > last {
-                created.extend(self.catch_up(&id, last, now)?);
-                self.store.engine.last_checked.insert(id, now);
-                dirty = true;
+        for automation in due {
+            if let Some(last) = self
+                .store
+                .engine
+                .last_checked
+                .insert(automation.id.clone(), now)
+            {
+                created.extend(self.queue_catch_up(&automation, last, now));
             }
         }
-        if dirty {
-            self.store.persist(&self.data_root)?;
-        }
+        self.persist_or_rollback(previous)?;
         Ok(created)
     }
 
@@ -531,6 +560,10 @@ impl AutomationManager {
             .filter(|run| run.status == RunStatus::Running)
             .map(|run| run.run_id.clone())
             .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let previous = self.store.clone();
         let mut effects = Vec::new();
         for run_id in ids {
             if let Some(run) = self
@@ -554,6 +587,7 @@ impl AutomationManager {
                 },
             )?);
         }
+        self.persist_or_rollback(previous)?;
         Ok(effects)
     }
 
@@ -638,10 +672,7 @@ impl AutomationManager {
             claimed.push(claimed_run);
         }
         if deferred || !claimed.is_empty() {
-            if let Err(error) = self.store.persist(&self.data_root) {
-                self.store = previous;
-                return Err(error);
-            }
+            self.persist_or_rollback(previous)?;
         }
         Ok(claimed)
     }
@@ -653,7 +684,8 @@ impl AutomationManager {
         outcome: ExecutionOutcome,
         now: u64,
     ) -> Result<RunEffect, std::io::Error> {
-        match outcome {
+        let previous = self.store.clone();
+        let effect = match outcome {
             ExecutionOutcome::Completed { detail } => self.finish_run(
                 run_id,
                 now,
@@ -715,11 +747,14 @@ impl AutomationManager {
                     },
                 )?;
                 if decision == RetryDecision::Retry {
-                    self.enqueue_retry(run_id, now)?;
+                    self.enqueue_retry(run_id, now);
                 }
                 Ok(effect)
             }
-        }
+        }?;
+        // A retry and the failure authorizing it must appear together.
+        self.persist_or_rollback(previous)?;
+        Ok(effect)
     }
 
     /// Poll due schedules, then claim and execute up to the concurrency and disk budget.
@@ -739,7 +774,7 @@ impl AutomationManager {
         Ok(effects)
     }
 
-    fn enqueue_retry(&mut self, run_id: &str, now: u64) -> Result<(), std::io::Error> {
+    fn enqueue_retry(&mut self, run_id: &str, now: u64) {
         let Some(failed) = self
             .store
             .recent_runs
@@ -747,7 +782,7 @@ impl AutomationManager {
             .find(|run| run.run_id == run_id)
             .cloned()
         else {
-            return Ok(());
+            return;
         };
         let automation = self
             .store
@@ -756,7 +791,7 @@ impl AutomationManager {
             .find(|automation| automation.id == failed.automation_id)
             .cloned();
         let Some(automation) = automation else {
-            return Ok(());
+            return;
         };
         let key = format!("retry:{}:{now}", failed.run_id);
         let mut retry = self.store.engine.trigger(&automation, now, key, now);
@@ -765,8 +800,7 @@ impl AutomationManager {
         if retry.status != RunStatus::Duplicate {
             retry.status = RunStatus::Queued;
         }
-        self.record_trigger(retry, "retry", "retry")?;
-        Ok(())
+        self.record_trigger(retry, "retry", "retry");
     }
 
     fn note_deferral(&mut self, run: &AutomationRun, now: u64, reason: &str) -> bool {
@@ -834,7 +868,6 @@ impl AutomationManager {
                 merge: finish.merge,
             },
         ));
-        self.store.persist(&self.data_root)?;
         Ok(RunEffect {
             run_id: run.run_id,
             automation_id: run.automation_id,
