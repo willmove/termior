@@ -2,10 +2,14 @@
 
 use super::{build_command_line, AppContainerError};
 use std::fs::File;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::GENERIC_READ;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, SetHandleInformation, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, SetHandleInformation, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W,
     NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
@@ -14,24 +18,24 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    GetLengthSid, InitializeSecurityDescriptor, MakeSelfRelativeSD, SetFileSecurityW,
-    SetSecurityDescriptorDacl, ACL, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    FreeSid, GetLengthSid, ACL, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree, HEAP_ZERO_MEMORY};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
@@ -43,14 +47,6 @@ use windows_sys::Win32::System::Threading::{
 /// change who else may enter it. The remaining rights are everything a task needs to
 /// read, write and run inside the workspace.
 const CONTAINER_ACCESS: u32 = 0x0013_01FF;
-
-/// The right to walk through a directory without being able to list or read it.
-///
-/// Windows checks this right on every directory in a path, so a confined token
-/// needs it on the ancestors of its workspace before it can open anything
-/// inside it. `FILE_TRAVERSE` is enough for that and nothing more: the ancestor
-/// stays unreadable.
-const FILE_TRAVERSE: u32 = 0x0000_0020;
 
 /// `WRITE_DAC`: the right to change the discretionary ACL of an object.
 const WRITE_DAC: u32 = 0x0004_0000;
@@ -99,6 +95,19 @@ const HOME_ENVIRONMENT: &[&str] = &[
 /// Owns the AppContainer SID for the lifetime of a prepared environment.
 pub struct AppContainer {
     sid: PSID,
+    temporary: Option<Arc<TemporaryProfile>>,
+}
+
+struct TemporaryProfile(Vec<u16>);
+
+impl Drop for TemporaryProfile {
+    fn drop(&mut self) {
+        // SAFETY: this name was created exclusively for this profile.
+        let result = unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+        if result < 0 {
+            log::warn!("could not delete temporary AppContainer profile: {result:#x}");
+        }
+    }
 }
 
 unsafe impl Send for AppContainer {}
@@ -106,10 +115,32 @@ unsafe impl Send for AppContainer {}
 impl AppContainer {
     /// Resolve, creating if needed, the AppContainer profile SID.
     pub fn resolve(name: &str) -> Result<Self, AppContainerError> {
-        let wide = wide_null(name);
-        if let Some(sid) = derive_sid(&wide) {
-            return Ok(Self { sid });
+        Self::create(name, false)
+    }
+
+    /// Create an exclusive identity for disposable workspaces. Keep it registered
+    /// until the last process and its job object have been released.
+    pub fn temporary() -> Result<Self, AppContainerError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "Termior.{}.{:x}.{sequence:x}",
+            std::process::id(),
+            now.as_nanos()
+        );
+        Self::create(&name, true)
+    }
+
+    fn create(name: &str, temporary: bool) -> Result<Self, AppContainerError> {
+        if name.contains('\0') {
+            return Err(AppContainerError::Profile("invalid profile name".into()));
         }
+        let wide = wide_null(name);
         let mut created: PSID = std::ptr::null_mut();
         // SAFETY: the profile name, display name, and description are valid null-terminated
         // UTF-16 strings; no capabilities are requested, so the capability pointer is null
@@ -125,11 +156,21 @@ impl AppContainer {
             )
         };
         if created_result >= 0 && !created.is_null() {
-            return Ok(Self { sid: created });
+            return Ok(Self {
+                sid: created,
+                temporary: temporary.then(|| Arc::new(TemporaryProfile(wide))),
+            });
         }
-        // Another process may have created the profile between the derive and the create.
-        if let Some(sid) = derive_sid(&wide) {
-            return Ok(Self { sid });
+        // Deriving a SID does not create the profile's data store. Only reuse a
+        // derived SID after Windows confirms that the profile already exists.
+        const PROFILE_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+        if !temporary && created_result == PROFILE_ALREADY_EXISTS {
+            if let Some(sid) = derive_sid(&wide) {
+                return Ok(Self {
+                    sid,
+                    temporary: None,
+                });
+            }
         }
         Err(AppContainerError::Profile(format!(
             "cannot create the Windows AppContainer profile {name}: hr={created_result:#x}"
@@ -141,23 +182,18 @@ impl AppContainer {
         self.sid
     }
 
-    /// Grant the container full access to one directory.
+    /// Grant access only to a quiescent, disposable tree. The preflight cannot
+    /// prevent concurrent link swaps, and deleting a profile does not revoke ACEs.
     pub fn grant(&self, path: &Path) -> Result<(), AppContainerError> {
+        check_grant_tree(path).map_err(|error| {
+            AppContainerError::Acl(format!("cannot share {}: {error}", path.display()))
+        })?;
         grant_directory_to(path, self.sid)
     }
 
-    /// Grant the container access to one directory and to the path leading to it.
-    ///
-    /// A confined token can only reach a directory it has been granted if it can
-    /// also *walk* every ancestor of it. Windows checks the traversal right on
-    /// each directory in the path, and the directories above a workspace often
-    /// belong to the user alone: a profile directory, a temporary folder under
-    /// it, or a build directory on a CI runner. Without the traversal rights the
-    /// confined process cannot open the image at all and the spawn fails with
-    /// `ERROR_FILE_NOT_FOUND`, even though the workspace itself was granted.
+    /// Compatibility entry point. Never alter ACLs outside the requested root.
     pub fn grant_with_ancestors(&self, path: &Path) -> Result<(), AppContainerError> {
-        grant_ancestors_to(path, self.sid)?;
-        grant_directory_to(path, self.sid)
+        self.grant(path)
     }
 
     /// Launch a command inside the container.
@@ -167,7 +203,7 @@ impl AppContainer {
         args: &[String],
         cwd: &Path,
     ) -> Result<ConfinedProcess, AppContainerError> {
-        spawn_in_container(self, program, args, cwd)
+        spawn_in_container(self, program, args, cwd, None)
     }
 
     /// Launch a command inside the container with piped standard streams.
@@ -195,12 +231,10 @@ fn derive_sid(name: &[u16]) -> Option<PSID> {
 
 impl Drop for AppContainer {
     fn drop(&mut self) {
-        // The profile is shared and long-lived, so it is intentionally not deleted.
-        // Freeing the SID buffer is enough; the profile itself stays registered.
         if !self.sid.is_null() {
             // SAFETY: `self.sid` was allocated by the AppContainer API and is freed once.
             unsafe {
-                LocalFree(self.sid);
+                FreeSid(self.sid);
             }
         }
     }
@@ -210,6 +244,8 @@ impl Drop for AppContainer {
 pub struct ConfinedProcess {
     pid: u32,
     handle: HANDLE,
+    job: Job,
+    _profile: Option<Arc<TemporaryProfile>>,
 }
 
 impl ConfinedProcess {
@@ -221,7 +257,7 @@ impl ConfinedProcess {
     pub fn kill(&mut self) {
         // SAFETY: the handle is owned by this struct and open for the call.
         unsafe {
-            TerminateProcess(self.handle, 1);
+            TerminateJobObject(self.job.handle, 1);
         }
     }
 
@@ -243,6 +279,9 @@ impl ConfinedProcess {
         if ok == 0 {
             None
         } else {
+            // The root has exited. Stop descendants before callers drain pipes,
+            // otherwise an orphan holding stdout open can block them indefinitely.
+            self.kill();
             Some(code)
         }
     }
@@ -262,9 +301,6 @@ pub struct PipedConfinedProcess {
     inner: ConfinedProcess,
     stdout: Option<File>,
     stderr: Option<File>,
-    /// Kept alive so the job object stays open while the confined process runs.
-    /// Dropping it closes the handle and kills every descendant.
-    _job: Job,
 }
 
 impl PipedConfinedProcess {
@@ -287,12 +323,6 @@ impl PipedConfinedProcess {
 
     /// Terminate the confined process and its descendants.
     pub fn kill(&mut self) {
-        self.inner.kill();
-    }
-}
-
-impl Drop for PipedConfinedProcess {
-    fn drop(&mut self) {
         self.inner.kill();
     }
 }
@@ -349,95 +379,54 @@ impl Drop for Job {
     }
 }
 
-/// Grant the AppContainer SID full access to one directory, keeping the existing ACL.
-///
-/// The grant is *additive*. Writing a whole DACL with `SetNamedSecurityInfoW` would
-/// drop every other principal's entry, which takes the host's own access away and
-/// removes the traversal rights the ancestors need. `SetEntriesInAclW` merges the new
-/// entry into the *current* DACL instead, so nothing else changes.
-fn grant_directory_to(path: &Path, sid: PSID) -> Result<(), AppContainerError> {
-    grant_to(path, sid, CONTAINER_ACCESS, true, Propagation::Inherited)
-}
-
-/// Grant the AppContainer SID traversal on every directory above `path`.
-///
-/// The grant is deliberately **not inheritable**. An inheritable ACE on an
-/// ancestor is copied onto every existing child of that ancestor, which turns a
-/// narrow traversal grant into a full-access grant on a whole tree — the profile
-/// directory and the temporary folder below it, for instance. That is a far
-/// larger change to the machine than the sandbox needs, and it weakens the
-/// confinement instead of strengthening it.
-///
-/// Only the traversal right is granted, and only on the directories themselves.
-/// A confined token can therefore walk the path to the workspace and open the
-/// workspace, and still cannot read anything else on the way.
-fn grant_ancestors_to(path: &Path, sid: PSID) -> Result<(), AppContainerError> {
-    let mut ancestors = Vec::new();
-    let mut current = path.parent();
-    while let Some(directory) = current {
-        ancestors.push(directory.to_path_buf());
-        current = directory.parent();
-    }
-    for ancestor in ancestors.into_iter().rev() {
-        // The volume root is always traversable, and granting it would fail on
-        // the parts of the tree the user does not own.
-        if ancestor.parent().is_none() {
-            continue;
+/// Propagating an inheritable ACE to a hard link also affects the file's
+/// other names. Check the whole fixture before the first ACL write.
+fn check_grant_tree(root: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let reject_reparse = |path: &Path| {
+        let metadata = path.symlink_metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "reparse point in grant path",
+            ));
         }
-        // An ancestor the user cannot change — the user profile, the `C:\Users`
-        // directory above it — cannot be granted. Such a directory is usually
-        // already traversable for low-privilege tokens, and a failure here must
-        // not stop the workspace from being granted.
-        if let Err(error) = grant_to(&ancestor, sid, FILE_TRAVERSE, false, Propagation::None) {
-            if !matches!(error, AppContainerError::Acl(_)) {
-                return Err(error);
+        Ok(metadata)
+    };
+    for ancestor in root
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        reject_reparse(ancestor)?;
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = reject_reparse(&path)?;
+        if metadata.is_dir() {
+            for entry in path.read_dir()? {
+                pending.push(entry?.path());
+            }
+        } else {
+            let file = File::open(path)?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the opened file owns the handle and info is a valid output buffer.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            if info.nNumberOfLinks != 1 {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "hard link in grant tree",
+                ));
             }
         }
     }
     Ok(())
 }
 
-/// How far a new DACL reaches.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Propagation {
-    /// Push the new DACL onto the objects that are already below the path.
-    ///
-    /// This is what a workspace grant needs: a file that existed before the
-    /// grant keeps the DACL it was born with, so without the push the
-    /// container could create new files but not read the old ones.
-    Inherited,
-    /// Set the DACL of the path alone and leave everything below it alone.
-    ///
-    /// This is what a traversal grant on an ancestor needs. Pushing the entry
-    /// onto the subtree of an ancestor would rewrite the DACL of every file
-    /// below it, which is slow on a large tree, fails outright when one of the
-    /// files cannot be rewritten, and would widen a narrow traversal grant
-    /// into full access over the whole tree.
-    None,
-}
-
-/// Merge one access entry for `sid` into the DACL of `path`.
-///
-/// `access` is the rights the entry grants and `inherit` says whether the entry
-/// is passed on to the objects below `path`.
-///
-/// `propagation` says how far the new DACL reaches. The two cases need
-/// different Windows APIs, because they are different operations:
-///
-/// - `Inherited` is the workspace grant. The entry is inheritable, and Windows
-///   has to push it onto the objects that are already in the tree, or a file
-///   that existed before the grant would stay unreachable.
-/// - `None` is the traversal grant on an ancestor. The entry exists to open
-///   the path, not to open everything below it, and pushing it onto the
-///   subtree of an ancestor would turn a narrow grant into full access over a
-///   whole tree.
-fn grant_to(
-    path: &Path,
-    sid: PSID,
-    access: u32,
-    inherit: bool,
-    propagation: Propagation,
-) -> Result<(), AppContainerError> {
+/// Merge one workspace grant without changing the ACLs of its ancestors.
+fn grant_directory_to(path: &Path, sid: PSID) -> Result<(), AppContainerError> {
     // SAFETY: `sid` is a valid SID.
     let length = unsafe { GetLengthSid(sid) };
     if length == 0 {
@@ -455,15 +444,14 @@ fn grant_to(
         ptstrName: sid as *mut u16,
     };
     let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: access,
+        grfAccessPermissions: CONTAINER_ACCESS,
         // `SET_ACCESS` replaces the container's own entry instead of stacking a new
         // one on top of it, so granting the same directory twice does not grow the
         // DACL.
         grfAccessMode: SET_ACCESS,
         // Only a directory can pass its access down to the files below it. A file
-        // grant applies to that file alone. A traversal grant is never inherited:
-        // it exists to open the path, not to open everything below it.
-        grfInheritance: if inherit && path.is_dir() {
+        // grant applies to that file alone.
+        grfInheritance: if path.is_dir() {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
         } else {
             windows_sys::Win32::Security::NO_INHERITANCE
@@ -472,7 +460,7 @@ fn grant_to(
     };
     // The current DACL is the base for the merge. Building the new ACL without it
     // would produce a one-entry ACL that replaces everything else on the path.
-    let wide = wide_null(&path.to_string_lossy());
+    let wide = wide_null(path.as_os_str());
     let mut existing: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `wide` is a valid null-terminated path and both out-parameters are
@@ -520,15 +508,12 @@ fn grant_to(
             path.display()
         )));
     }
-    match propagation {
-        Propagation::Inherited => write_dacl_with_propagation(path, merged)?,
-        Propagation::None => write_dacl_without_propagation(path, merged)?,
-    }
+    let result = write_dacl_with_propagation(path, merged);
     // SAFETY: the ACL was allocated by `SetEntriesInAclW` and is freed exactly once.
     unsafe {
         LocalFree(merged as *mut std::ffi::c_void);
     }
-    Ok(())
+    result
 }
 
 /// Write `dacl` onto `path` and push it onto the objects below it.
@@ -580,7 +565,7 @@ fn write_dacl_with_propagation(path: &Path, dacl: *mut ACL) -> Result<(), AppCon
 /// means the right to list it, not the right to read the files in it, so the
 /// container still cannot read what it was not granted.
 fn open_for_security_write(path: &Path) -> Result<HANDLE, AppContainerError> {
-    let wide = wide_null(&path.to_string_lossy());
+    let wide = wide_null(path.as_os_str());
     // SAFETY: `wide` is a valid null-terminated path and every out-parameter is
     // valid for the duration of the call.
     let handle = unsafe {
@@ -594,7 +579,7 @@ fn open_for_security_write(path: &Path) -> Result<HANDLE, AppContainerError> {
             std::ptr::null_mut(),
         )
     };
-    if handle.is_null() {
+    if handle == INVALID_HANDLE_VALUE {
         return Err(AppContainerError::Acl(format!(
             "cannot open {} for a security write: os error {}",
             path.display(),
@@ -604,353 +589,104 @@ fn open_for_security_write(path: &Path) -> Result<HANDLE, AppContainerError> {
     Ok(handle)
 }
 
-/// Write `dacl` onto `path` without propagating it to the objects below.
-///
-/// `SetFileSecurityW` sets the descriptor on the object and leaves the objects
-/// below it alone.
-///
-/// The other ways of writing a DACL re-evaluate inheritance across the whole
-/// subtree: every child gets its own DACL rewritten. That costs about 0.35ms
-/// per entry, so the traversal grant on the user profile or the temporary
-/// folder took minutes, and on a CI runner it failed outright because one
-/// file in the subtree could not be rewritten. The grant was then skipped, the
-/// confined token could not walk down to the workspace, and the spawn failed
-/// with `ERROR_FILE_NOT_FOUND` for a payload that was really there.
-///
-/// `SetFileSecurityW` takes a security descriptor rather than a bare ACL. The
-/// descriptor is built in two steps: an absolute descriptor that owns the ACL,
-/// and then a self-relative copy of it, which is the form the file APIs
-/// expect.
-fn write_dacl_without_propagation(path: &Path, dacl: *mut ACL) -> Result<(), AppContainerError> {
-    // An absolute descriptor is four bytes of control information followed by
-    // the ACL. The buffer is generous: the merged ACL of a directory is small,
-    // and a fixed buffer keeps the allocation simple.
-    const DESCRIPTOR_BYTES: usize = 4096;
-    let mut absolute = vec![0u8; DESCRIPTOR_BYTES];
-    // SAFETY: `absolute` is a valid, writable buffer of the documented size and
-    // revision 1 is the only revision Windows has ever defined.
-    let initialized =
-        unsafe { InitializeSecurityDescriptor(absolute.as_mut_ptr() as *mut std::ffi::c_void, 1) };
-    if initialized == 0 {
-        return Err(AppContainerError::Acl(format!(
-            "cannot build the security descriptor for {}: os error {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: `absolute` is a valid descriptor and `dacl` is the ACL that was
-    // just built for this object.
-    let set = unsafe {
-        SetSecurityDescriptorDacl(absolute.as_mut_ptr() as *mut std::ffi::c_void, 1, dacl, 0)
-    };
-    if set == 0 {
-        return Err(AppContainerError::Acl(format!(
-            "cannot attach the ACL of {} to the descriptor: os error {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    // The file APIs want a self-relative descriptor. The first call reports
-    // the size it needs when the buffer is too small.
-    let mut relative = vec![0u8; DESCRIPTOR_BYTES * 2];
-    let mut needed = 0u32;
-    // SAFETY: both buffers are valid for the duration of the call and `needed`
-    // is a valid out-parameter.
-    let made_relative = unsafe {
-        MakeSelfRelativeSD(
-            absolute.as_mut_ptr() as *mut std::ffi::c_void,
-            relative.as_mut_ptr() as *mut std::ffi::c_void,
-            &mut needed,
-        )
-    };
-    if made_relative == 0 {
-        relative = vec![0u8; needed as usize];
-        // SAFETY: the buffer is now exactly the size the API asked for.
-        let made_relative = unsafe {
-            MakeSelfRelativeSD(
-                absolute.as_mut_ptr() as *mut std::ffi::c_void,
-                relative.as_mut_ptr() as *mut std::ffi::c_void,
-                &mut needed,
-            )
-        };
-        if made_relative == 0 {
-            return Err(AppContainerError::Acl(format!(
-                "cannot build the relative descriptor for {}: os error {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-    }
-    // SAFETY: `relative` holds a self-relative descriptor and the path is a
-    // valid null-terminated string.
-    let written = unsafe {
-        SetFileSecurityW(
-            wide_null(&path.to_string_lossy()).as_ptr(),
-            windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
-            relative.as_mut_ptr() as *mut std::ffi::c_void,
-        )
-    };
-    if written == 0 {
-        return Err(AppContainerError::Acl(format!(
-            "cannot grant the AppContainer access to {}: os error {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(())
-}
-
-/// Launch a command inside the AppContainer.
+/// Keep the attribute values alive through CreateProcessW and destruction of
+/// the attribute list. Both launch modes join a kill-on-close job at creation.
 fn spawn_in_container(
     container: &AppContainer,
     program: &Path,
     args: &[String],
     cwd: &Path,
+    stdio: Option<[HANDLE; 3]>,
 ) -> Result<ConfinedProcess, AppContainerError> {
-    let mut attribute_list = AttributeList::new(1)?;
+    let job = Job::new()?;
+    let job_list = [job.handle];
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: container.sid(),
         CapabilityCount: 0,
         Capabilities: std::ptr::null_mut(),
         Reserved: 0,
     };
-    // SAFETY: `attribute_list` is initialized and `capabilities` outlives the call.
-    let updated = unsafe {
-        UpdateProcThreadAttribute(
-            attribute_list.pointer(),
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-            &capabilities as *const SECURITY_CAPABILITIES as *const std::ffi::c_void,
-            std::mem::size_of::<SECURITY_CAPABILITIES>(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    };
-    if updated == 0 {
-        return Err(AppContainerError::Spawn(
-            "cannot set the AppContainer security capabilities".into(),
-        ));
-    }
+    let mut attributes = AttributeList::new(2 + u32::from(stdio.is_some()))?;
+    attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
+    attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_list)?;
     let mut startup = STARTUPINFOEXW {
         StartupInfo: unsafe { std::mem::zeroed() },
-        lpAttributeList: attribute_list.pointer(),
+        lpAttributeList: attributes.pointer(),
     };
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    let mut command_line = wide_null(&build_command_line(program, args));
+    if let Some(handles) = &stdio {
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
+    }
+
+    let mut command_line = wide_null(build_command_line(program, args));
+    let wide_program = wide_path(program);
     let wide_cwd = wide_path(cwd);
-    // An explicit environment block. Passing null would inherit the parent's
-    // environment, which leaks credentials into the sandbox. Windows itself needs a few
-    // variables to start a process, so those are provided and nothing else is.
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let entries = build_environment_block(&system_root, cwd);
-    let mut environment: Vec<u16> = Vec::new();
-    for entry in &entries {
+    let mut environment = Vec::new();
+    for entry in build_environment_block(&system_root, cwd) {
         environment.extend(entry.encode_utf16());
         environment.push(0);
     }
-    // The block is a sequence of null-terminated strings terminated by an extra null.
-    // `CreateProcessW` reads exactly that shape.
     environment.push(0);
+
     let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the attribute list is initialized with one entry, the command line and
-    // working directory are valid null-terminated strings, and `information` is a valid
-    // out-parameter.
+    // SAFETY: all buffers and handles remain live through this call. Only the
+    // three child handles on the explicit list may be inherited in piped mode.
     let created = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            wide_program.as_ptr(),
             command_line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            0,
+            i32::from(stdio.is_some()),
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            environment.as_ptr() as *const std::ffi::c_void,
+            environment.as_ptr().cast(),
             wide_cwd.as_ptr(),
             &startup.StartupInfo,
             &mut information,
         )
     };
-    // SAFETY: the list is no longer needed by the child process.
     if created == 0 {
         return Err(AppContainerError::Spawn(format!(
-            "cannot start the sandboxed command {:?} in {:?}: os error {}",
-            program,
-            cwd,
+            "cannot start the sandboxed command {program:?} in {cwd:?}: {}",
             std::io::Error::last_os_error()
         )));
     }
+    // SAFETY: the child thread handle is owned by us and no longer needed.
+    unsafe { CloseHandle(information.hThread) };
     Ok(ConfinedProcess {
         pid: information.dwProcessId,
         handle: information.hProcess,
+        job,
+        _profile: container.temporary.clone(),
     })
 }
 
-/// Launch a command inside the container with piped standard streams.
-///
-/// `CreateProcessW` needs inheritable handles for the standard streams, and the parent
-/// side of each pipe must not be inherited by the child, otherwise the pipe would never
-/// report end-of-file.
 fn spawn_piped_in_container(
     container: &AppContainer,
     program: &Path,
     args: &[String],
     cwd: &Path,
 ) -> Result<PipedConfinedProcess, AppContainerError> {
-    // The child end of stdout and stderr is the write end; for stdin it is the read end.
+    let stdin = create_pipe(PipeDirection::ChildReads)?;
     let mut stdout = create_pipe(PipeDirection::ChildWrites)?;
     let mut stderr = create_pipe(PipeDirection::ChildWrites)?;
-    let mut stdin = create_pipe(PipeDirection::ChildReads)?;
-
-    // Only these three handles may cross into the child. Everything else in the parent
-    // stays unreachable from inside the container.
-    let handle_list = [stdin.child, stdout.child, stderr.child];
-
-    // The job object bounds the process tree. Closing it kills every descendant.
-    let job = Job::new()?;
-    let job_list = [job.handle];
-
-    let mut attribute_list = AttributeList::new(3)?;
-    {
-        let capabilities = SECURITY_CAPABILITIES {
-            AppContainerSid: container.sid(),
-            CapabilityCount: 0,
-            Capabilities: std::ptr::null_mut(),
-            Reserved: 0,
-        };
-        // SAFETY: `attribute_list` is initialized with two entries and `capabilities`
-        // outlives the call.
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                attribute_list.pointer(),
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                &capabilities as *const SECURITY_CAPABILITIES as *const std::ffi::c_void,
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if updated == 0 {
-            return Err(AppContainerError::Spawn(
-                "cannot set the AppContainer security capabilities".into(),
-            ));
-        }
-        // SAFETY: `attribute_list` is initialized and `handle_list` is a valid array of
-        // open inheritable handles that outlives the call.
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                attribute_list.pointer(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handle_list.as_ptr() as *const std::ffi::c_void,
-                std::mem::size_of_val(&handle_list),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if updated == 0 {
-            return Err(AppContainerError::Spawn(format!(
-                "cannot set the inherited handle list: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: `attribute_list` is initialized and `job_list` is a valid array of
-        // job handles that outlives the call.
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                attribute_list.pointer(),
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                job_list.as_ptr() as *const std::ffi::c_void,
-                std::mem::size_of_val(&job_list),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if updated == 0 {
-            return Err(AppContainerError::Spawn(format!(
-                "cannot assign the sandbox job object: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-    }
-
-    let mut startup = STARTUPINFOEXW {
-        StartupInfo: unsafe { std::mem::zeroed() },
-        lpAttributeList: attribute_list.pointer(),
-    };
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdin.child;
-    startup.StartupInfo.hStdOutput = stdout.child;
-    startup.StartupInfo.hStdError = stderr.child;
-
-    let mut command_line = wide_null(&build_command_line(program, args));
-    let wide_cwd = wide_path(cwd);
-    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let entries = build_environment_block(&system_root, cwd);
-    let mut environment: Vec<u16> = Vec::new();
-    for entry in &entries {
-        environment.extend(entry.encode_utf16());
-        environment.push(0);
-    }
-    environment.push(0);
-
-    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the attribute list is initialized with two entries, the command line and
-    // working directory are valid null-terminated strings, the handle list contains
-    // exactly the three inheritable standard-stream handles, and `information` is a
-    // valid out-parameter.
-    let created = unsafe {
-        CreateProcessW(
-            std::ptr::null(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            environment.as_ptr() as *const std::ffi::c_void,
-            wide_cwd.as_ptr(),
-            &startup.StartupInfo,
-            &mut information,
-        )
-    };
-    if created == 0 {
-        return Err(AppContainerError::Spawn(format!(
-            "cannot start the sandboxed command {:?} in {:?}: os error {}",
-            program,
-            cwd,
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: the thread handle came from `CreateProcessW` and is closed exactly once.
-    unsafe {
-        CloseHandle(information.hThread);
-    }
-    // The parent must drop its copies of the child ends. Otherwise the write end stays
-    // open in this process and the reader never sees end-of-file.
-    stdout.release_child();
-    stderr.release_child();
-    stdin.release_child();
-    // The parent ends of the pipes now belong to the returned process.
-    let stdout_parent = stdout.parent;
-    let stderr_parent = stderr.parent;
-    stdout.parent = None;
-    stderr.parent = None;
-    stdin.parent = None;
+    let inner = spawn_in_container(
+        container,
+        program,
+        args,
+        cwd,
+        Some([stdin.child, stdout.child, stderr.child]),
+    )?;
+    // Drop both ends of stdin here so a reader in the child sees EOF.
     Ok(PipedConfinedProcess {
-        inner: ConfinedProcess {
-            pid: information.dwProcessId,
-            handle: information.hProcess,
-        },
-        stdout: stdout_parent.map(|handle| {
-            // SAFETY: the handle was created by `CreatePipe` and is not owned elsewhere.
-            unsafe { File::from_raw_handle(handle.cast()) }
-        }),
-        stderr: stderr_parent.map(|handle| {
-            // SAFETY: the handle was created by `CreatePipe` and is not owned elsewhere.
-            unsafe { File::from_raw_handle(handle.cast()) }
-        }),
-        _job: job,
+        inner,
+        stdout: stdout.take_parent(),
+        stderr: stderr.take_parent(),
     })
 }
 
@@ -1017,15 +753,11 @@ struct Pipe {
 }
 
 impl Pipe {
-    /// Close the parent copy of the child end. The child process keeps its own copy.
-    fn release_child(&mut self) {
-        if !self.child.is_null() {
-            // SAFETY: the handle is owned by this struct and closed exactly once.
-            unsafe {
-                CloseHandle(self.child);
-            }
-            self.child = std::ptr::null_mut();
-        }
+    fn take_parent(&mut self) -> Option<File> {
+        // SAFETY: take transfers sole ownership of the parent end to File.
+        self.parent
+            .take()
+            .map(|handle| unsafe { File::from_raw_handle(handle.cast()) })
     }
 }
 
@@ -1079,6 +811,29 @@ impl AttributeList {
             ));
         }
         Ok(Self { pointer: list })
+    }
+
+    fn set<T>(&mut self, key: u32, value: &T) -> Result<(), AppContainerError> {
+        // SAFETY: each caller passes the matching Win32 type and keeps the
+        // value in place until this list is dropped.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                self.pointer,
+                0,
+                key as usize,
+                std::ptr::from_ref(value).cast(),
+                std::mem::size_of::<T>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if updated == 0 {
+            return Err(AppContainerError::Spawn(format!(
+                "cannot set process attribute {key:#x}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
     }
 
     fn pointer(&mut self) -> *mut std::ffi::c_void {
@@ -1159,9 +914,9 @@ fn build_environment_block(system_root: &str, home: &Path) -> Vec<String> {
 }
 
 /// Encode a string as a null-terminated UTF-16 buffer.
-pub fn wide_null(text: &str) -> Vec<u16> {
+fn wide_null(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+    let mut wide: Vec<u16> = text.as_ref().encode_wide().collect();
     wide.push(0);
     wide
 }
@@ -1185,5 +940,5 @@ fn wide_path(path: &Path) -> Vec<u16> {
             .map(str::to_owned)
             .unwrap_or(text.to_string()),
     };
-    wide_null(&trimmed)
+    wide_null(trimmed)
 }

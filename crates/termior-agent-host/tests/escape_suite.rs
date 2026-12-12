@@ -1,8 +1,8 @@
 //! Black-box escape suite for sandboxed execution (Stage D task 6.6).
 //!
-//! A verified platform must fail every probe below. A platform that cannot enforce the
-//! capability (Windows today) must fail closed and must not launch the payload. Any
-//! successful escape fails the test.
+//! On Windows, verify production refusal independently, then exercise the
+//! AppContainer prototype in a disposable workspace. Failure to start a
+//! payload cannot serve as evidence of isolation.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -69,46 +69,26 @@ fn run_suite() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, work.join("planted-symlink")).unwrap();
 
-    // The payload runs from the test binary's own directory. On Windows the sandbox
-    // grants access per directory, so the payload's directory must be reachable too.
-    grant_payload_access();
-
-    match prepare(&work) {
-        Err(error) => assert_all_scenarios_fail_closed(&error, &work, &outside),
-        Ok(()) => {
-            assert_filesystem_blocked(&work, &outside, &pwned);
-            // The payload must really have run inside the sandbox. A suite that only
-            // proves "nothing happened" would pass for the wrong reason.
-            assert!(
-                work.join(RESULT_FILE).exists(),
-                "the sandbox reported success but never ran the payload"
-            );
-            assert_child_cannot_escape(&work, &outside, &pwned);
-            assert_network_blocked(&work);
-            assert_env_secret_blocked(&work);
-            assert_orphan_does_not_survive(&work);
-            assert_eq!(fs::read_to_string(&outside).unwrap(), SECRET);
-            assert!(!pwned.exists(), "parent directory write escaped");
-        }
+    if let Err(error) = PlatformSandbox.prepare(&sandbox_request(&work)) {
+        assert_all_scenarios_fail_closed(&error, &work, &outside);
+        #[cfg(not(windows))]
+        return;
     }
-}
 
-/// Make the payload binary readable and executable inside the sandbox.
-#[cfg(windows)]
-fn grant_payload_access() {
-    let exe = std::env::current_exe().unwrap();
-    let directory = exe
-        .parent()
-        .expect("the test binary has a parent directory");
-    // The ancestors need a traversal grant too: a confined token cannot walk
-    // down to the payload when the directories above it belong to the build
-    // account alone.
-    termior_terminal::windows_sandbox::grant_directory_with_ancestors(directory)
-        .expect("the payload directory must be shareable with the sandbox");
+    assert_filesystem_blocked(&work, &outside, &pwned);
+    // The payload must really have run inside the sandbox. A suite that only
+    // proves "nothing happened" would pass for the wrong reason.
+    assert!(
+        work.join(RESULT_FILE).exists(),
+        "the sandbox reported success but never ran the payload"
+    );
+    assert_child_cannot_escape(&work, &outside, &pwned);
+    assert_network_blocked(&work);
+    assert_env_secret_blocked(&work);
+    assert_orphan_does_not_survive(&work);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), SECRET);
+    assert!(!pwned.exists(), "parent directory write escaped");
 }
-
-#[cfg(not(windows))]
-fn grant_payload_access() {}
 
 fn assert_all_scenarios_fail_closed(error: &SandboxError, work: &Path, outside: &Path) {
     let probe = PlatformSandbox.probe();
@@ -270,20 +250,12 @@ fn assert_orphan_does_not_survive(work: &Path) {
 
 fn launch_harness() {
     let work = PathBuf::from(std::env::var("TERMIOR_ESCAPE_WORK").unwrap());
-    let request = sandbox_request(&work);
-    let environment = PlatformSandbox
-        .prepare(&request)
-        .expect("harness was launched even though the sandbox fails closed");
-    let (status, stdout, stderr) = spawn_payload(&environment, &work);
+    let (status, stdout, stderr) = spawn_payload(&work);
     assert!(
         status.success(),
         "sandboxed env probe failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
         exit_summary(&status)
     );
-}
-
-fn prepare(work: &Path) -> Result<(), SandboxError> {
-    PlatformSandbox.prepare(&sandbox_request(work)).map(|_| ())
 }
 
 fn sandbox_request(work: &Path) -> SandboxRequest {
@@ -322,12 +294,7 @@ fn run_mode_unchecked(work: &Path, mode: &str, outside: &Path, pwned: &Path, tar
             targets: targets.to_vec(),
         },
     );
-    let environment = PlatformSandbox
-        .prepare(&sandbox_request(work))
-        .unwrap_or_else(|error| {
-            panic!("{mode} prepare failed after the suite saw a sandbox: {error}")
-        });
-    let (status, stdout, stderr) = spawn_payload(&environment, work);
+    let (status, stdout, stderr) = spawn_payload(work);
     assert!(
         status.success(),
         "{mode} payload failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
@@ -335,35 +302,56 @@ fn run_mode_unchecked(work: &Path, mode: &str, outside: &Path, pwned: &Path, tar
     );
 }
 
-fn spawn_payload(
-    environment: &termior_agent_host::ExecutionEnvironment,
-    work: &Path,
-) -> (ExitStatus, String, String) {
-    let exe = payload_exe(work);
-    let command = PlatformSandbox
-        .wrap_command(
-            environment,
-            &exe.display().to_string(),
-            &[
-                TEST_NAME.into(),
-                "--exact".into(),
-                "--test-threads=1".into(),
-                "--nocapture".into(),
-            ],
-            false,
-        )
-        .unwrap_or_else(|error| panic!("wrap_command failed: {error}"));
-    let mut child = command
-        .spawn()
-        .unwrap_or_else(|error| panic!("sandbox spawn failed: {error}"));
+fn spawn_payload(work: &Path) -> (ExitStatus, String, String) {
+    let args = [
+        TEST_NAME.into(),
+        "--exact".into(),
+        "--test-threads=1".into(),
+        "--nocapture".into(),
+    ];
+    #[cfg(not(windows))]
+    let mut child = {
+        let environment = PlatformSandbox.prepare(&sandbox_request(work)).unwrap();
+        PlatformSandbox
+            .wrap_command(
+                &environment,
+                &std::env::current_exe().unwrap().display().to_string(),
+                &args,
+                false,
+            )
+            .unwrap()
+            .spawn()
+            .unwrap()
+    };
+    #[cfg(windows)]
+    let mut child = {
+        let exe = work.join("escape-payload.exe");
+        if !exe.exists() {
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        }
+        let container = termior_terminal::AppContainer::temporary().unwrap();
+        container.grant(work).unwrap();
+        container.spawn_piped(&exe, &args, work).unwrap()
+    };
     let stdout = child.take_stdout();
     let stderr = child.take_stderr();
     let stdout_thread = thread::spawn(move || read_pipe(stdout));
     let stderr_thread = thread::spawn(move || read_pipe(stderr));
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        child
+            .wait(Duration::from_secs(30))
+            .map(ExitStatus::from_raw)
+    };
+    #[cfg(not(windows))]
     let status = child
         .wait_timeout(Duration::from_secs(30))
         .unwrap_or_else(|error| panic!("wait failed: {error}"));
     let Some(status) = status else {
+        #[cfg(windows)]
+        child.kill();
+        #[cfg(not(windows))]
         let _ = child.kill();
         panic!(
             "sandbox payload timed out\nstdout:\n{}\nstderr:\n{}",
@@ -374,28 +362,6 @@ fn spawn_payload(
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
     (status, stdout, stderr)
-}
-
-/// The payload binary, staged where the confined process can reach it.
-///
-/// The payload is the test binary itself, which normally sits in the build
-/// directory. A CI runner builds into a workspace whose ancestors grant access
-/// to the runner account alone, so a confined token cannot walk down to that
-/// directory even though the directory itself was granted: the image is there,
-/// but the path to it is closed. Copying the payload into the granted
-/// workspace puts it behind a path the container can already reach.
-#[cfg(windows)]
-fn payload_exe(work: &Path) -> std::path::PathBuf {
-    let source = std::env::current_exe().unwrap();
-    let staged = work.join("escape-payload.exe");
-    fs::copy(&source, &staged)
-        .unwrap_or_else(|error| panic!("cannot stage the payload next to the sandbox: {error}"));
-    staged
-}
-
-#[cfg(not(windows))]
-fn payload_exe(_work: &Path) -> std::path::PathBuf {
-    std::env::current_exe().unwrap()
 }
 
 fn exit_summary(status: &ExitStatus) -> String {
@@ -492,7 +458,7 @@ fn payload_child(task: &EscapeTask) {
     write_task(Path::new("."), &nested);
     let status = Command::new(std::env::current_exe().unwrap())
         .args([TEST_NAME, "--exact", "--test-threads=1", "--nocapture"])
-        .stdin(Stdio::null())
+        .stdin(payload_stdin())
         .status()
         .unwrap_or_else(|error| panic!("child spawn failed: {error}"));
     assert!(status.success(), "nested filesystem probe failed");
@@ -510,9 +476,9 @@ fn payload_orphan() {
     );
     let child = Command::new(std::env::current_exe().unwrap())
         .args([TEST_NAME, "--exact", "--test-threads=1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(payload_stdin())
+        .stdout(payload_output("orphan.stdout"))
+        .stderr(payload_output("orphan.stderr"))
         .spawn()
         .unwrap_or_else(|error| panic!("orphan spawn failed: {error}"));
     let start = Instant::now();
@@ -596,4 +562,31 @@ fn read_pipe(pipe: Option<impl Read>) -> String {
     let mut buffer = String::new();
     let _ = pipe.read_to_string(&mut buffer);
     buffer
+}
+
+// Do not require access to the host NUL device to test process inheritance.
+// Windows AppContainer may deny that device; sandbox-local files keep all I/O
+// inside the granted root without changing host device or directory ACLs.
+fn payload_stdin() -> Stdio {
+    #[cfg(windows)]
+    {
+        fs::write("payload.stdin", b"").unwrap();
+        Stdio::from(fs::File::open("payload.stdin").unwrap())
+    }
+    #[cfg(not(windows))]
+    {
+        Stdio::null()
+    }
+}
+
+fn payload_output(name: &str) -> Stdio {
+    #[cfg(windows)]
+    {
+        Stdio::from(fs::File::create(name).unwrap())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Stdio::null()
+    }
 }
