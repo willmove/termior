@@ -4,6 +4,7 @@
 //! 的增长、任务日志条数与仍然排队的运行数。打印一行 `NfrPayload::Residual` JSON
 //! 给 `nfr-gate`。
 //!
+//! `--scratch` 指定临时目录的父目录。运行结束时只清理本次创建的子目录。
 //! 用法：`nfr-residual [--cycles N] [--rounds N] [--scratch DIR]`
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -58,41 +59,33 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let scratch = args.scratch.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("termior-nfr-residual-{}", std::process::id()))
-    });
+    let scratch = termior_bench::benchmark_scratch(args.scratch.as_deref())?;
     let config = ResidualConfig {
         cycles: args.cycles,
         ..ResidualConfig::default()
     };
     let mut rounds = Vec::with_capacity(args.rounds);
-    let mut outcome = Ok(());
     // Every round shares one data directory: a long automation run keeps its state
     // in one place, and the rounds then measure the marginal cost of their own
     // cycles.
-    let root = soak_root(&scratch);
+    let root = soak_root(scratch.path());
     for round in 0..args.rounds {
-        match measure_round(&root, config) {
-            Ok(payload) => {
-                eprintln!(
-                    "nfr-residual: round {round}: {} cycles, {:.1} B/cycle residual, {:.1} B/cycle raw, {} journal records, {} queued, {:.1} ms",
-                    payload.cycles,
-                    payload.bytes_per_cycle(),
-                    payload.raw_bytes_per_cycle(),
-                    payload.journal_records_after,
-                    payload.residual_queued_runs,
-                    payload.elapsed_ms
-                );
-                rounds.push(payload);
-            }
-            Err(error) => {
-                outcome = Err(format!("round {round}: {error}"));
-                break;
-            }
-        }
+        let payload =
+            measure_round(&root, config).map_err(|error| format!("round {round}: {error}"))?;
+        eprintln!(
+            "nfr-residual: round {round}: {} cycles, {:.1} B/cycle residual, {:.1} B/cycle raw, {} journal records, {} queued, {:.1} ms",
+            payload.cycles,
+            payload.bytes_per_cycle(),
+            payload.raw_bytes_per_cycle(),
+            payload.journal_records_after,
+            payload.residual_queued_runs,
+            payload.elapsed_ms
+        );
+        rounds.push(payload);
     }
-    let _ = std::fs::remove_dir_all(&scratch);
-    outcome?;
+    scratch
+        .close()
+        .map_err(|error| format!("clean benchmark directory: {error}"))?;
     // The first round is a warm-up: the store is still filling up towards its cap,
     // so its marginal cost is not the steady-state cost a long run pays. The gated
     // value is the median of the rounds after it.

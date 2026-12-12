@@ -7,6 +7,7 @@ authors.workspace = true
 description = "NFR benchmark harness, baselines, and regression gate for Termior (spec §8 NFR)."
 
 [dependencies]
+tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # nfr-pty 二进制与 bench 共用 VTE 解析路径（spec NFR-02）。
@@ -22,7 +23,6 @@ sysinfo = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-tempfile = { workspace = true }
 
 [features]
 default = []

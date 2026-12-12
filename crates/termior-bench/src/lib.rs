@@ -37,5 +37,17 @@ pub mod context_harness;
 pub mod residual_harness;
 pub use vte_harness::{new_term, synthetic_pty_output};
 
+/// Isolate each measurement from earlier runs and from the caller's files.
+/// `--scratch` selects the parent directory. Only the new child is disposable.
+pub fn benchmark_scratch(parent: Option<&std::path::Path>) -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("termior-nfr-");
+    match parent {
+        Some(path) => std::fs::create_dir_all(path).and_then(|_| builder.tempdir_in(path)),
+        None => builder.tempdir(),
+    }
+    .map_err(|error| format!("create benchmark directory: {error}"))
+}
+
 #[cfg(test)]
 mod tests;
