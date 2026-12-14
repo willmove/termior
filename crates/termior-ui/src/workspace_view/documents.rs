@@ -81,6 +81,27 @@ impl WorkspaceView {
                         }
                     })
                 });
+            if let Some(model) = self
+                .model
+                .tab_mut(tab)
+                .filter(|t| matches!(t.kind, TabKind::Terminal | TabKind::Editor))
+            {
+                let path = editor.read(cx).path();
+                if model.file_panes.get(&pane.0).map(|v| v.as_deref()) != Some(path) {
+                    model.file_panes.insert(pane.0, path.map(Path::to_owned));
+                }
+                if model.kind == TabKind::Terminal
+                    && model
+                        .layout
+                        .panes()
+                        .iter()
+                        .all(|id| model.file_panes.contains_key(&id.0))
+                {
+                    model.kind = TabKind::Editor;
+                    model.terminal_hidden = false;
+                    model.wsl = None;
+                }
+            }
             if let Some(model) = self.model.tabs.iter_mut().find(|t| {
                 t.id == tab
                     && t.layout.focused == pane
@@ -229,6 +250,60 @@ impl WorkspaceView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    fn terminal_and_right_file_restore_separate_pane_types(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("两种 pane.txt");
+        std::fs::write(&path, "text").unwrap();
+        let new = |cx: &mut Context<WorkspaceView>| {
+            WorkspaceView::from_startup(
+                dir.path().to_owned(),
+                false,
+                (default_settings(), Some(dir.path().to_owned()), None),
+                cx,
+            )
+        };
+        let (ws, cx) = cx.add_window_view(|_, cx| {
+            crate::updater::init(cx);
+            new(cx)
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |v, cx| {
+                assert!(v.quick_start);
+                v.model.sidebar_visible = false;
+                v.model.composer_visible = false;
+                let id = v.model.new_tab(TabKind::Terminal, "shell", false);
+                v.tabs.push(AppTab {
+                    id,
+                    panes: crate::workspace_view::helpers::single_pane(PaneContent::Placeholder(
+                        "shell".into(),
+                    )),
+                });
+                v.open_right(path.clone(), window, cx);
+                assert_eq!(
+                    v.active_editor().unwrap().read(cx).path(),
+                    Some(path.as_path())
+                );
+                assert!(v.active_terminal().is_none());
+                let second = cx.new(new);
+                let restored = second.read(cx);
+                assert!(!restored.quick_start);
+                let tab = restored.model.active_tab().unwrap();
+                assert_eq!(tab.kind, TabKind::Terminal);
+                assert_eq!(tab.layout.panes().len(), 2);
+                assert_eq!(tab.file_panes.len(), 1);
+                assert!(matches!(
+                    restored.tabs[0].panes.get(&PaneId(1)),
+                    Some(PaneContent::Placeholder(_))
+                ));
+                assert_eq!(
+                    restored.active_editor().unwrap().read(cx).path(),
+                    Some(path.as_path())
+                );
+            })
+        });
+    }
+
     #[gpui::test]
     fn unsaved_last_view_guards_tab_window_and_other_panes(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();

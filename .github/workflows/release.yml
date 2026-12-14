@@ -191,6 +191,9 @@ jobs:
           appimage=$(realpath "dist/$package.AppImage")
           (cd "$review_dir" && "$appimage" --appimage-extract >/dev/null)
           tarball="$review_dir/tar/$package"
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
+          xvfb-run -a python scripts/verify-upgrade.py "$tarball"
           python packaging/verify-release-assets.py "$tarball" "$tarball" "$tarball/bin/termior"
           deb="$review_dir/deb"
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
@@ -216,6 +219,7 @@ jobs:
           trap 'hdiutil detach "$review_dir/mount" >/dev/null 2>&1 || true; rm -rf "$review_dir"' EXIT
           tar -xzf "dist/$package.tar.gz" -C "$review_dir"
           bundle="$review_dir/$package/Termior.app"
+          python scripts/verify-upgrade.py "$review_dir/$package"
           python packaging/verify-release-assets.py "$bundle" "$bundle/Contents/Resources" "$bundle/Contents/MacOS/termior"
           if ! hdiutil attach -nobrowse -readonly -mountpoint "$review_dir/mount" "dist/$package.dmg"; then
             diskutil image attach --readOnly --nobrowse --mountPoint "$review_dir/mount" "dist/$package.dmg"
@@ -236,7 +240,7 @@ jobs:
           $setupLog = Join-Path $reviewDir "setup.log"
           Expand-Archive -LiteralPath "dist/$package.zip" -DestinationPath $archiveDir
           $installer = (Resolve-Path -LiteralPath "dist/$package-setup.exe").Path
-          $setup = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
+          $setup = Start-Process -FilePath $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
             '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
             "/DIR=`"$installDir`"", "/LOG=`"$setupLog`""
           )
@@ -244,6 +248,8 @@ jobs:
             if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog }
             throw "Installer exited with code $($setup.ExitCode)"
           }
+          python scripts/verify-upgrade.py $installDir --previous (Join-Path $archiveDir $package)
+          if ($LASTEXITCODE -ne 0) { throw "Portable to installed package check failed" }
           foreach ($packageDir in @((Join-Path $archiveDir $package), $installDir)) {
             python packaging/verify-release-assets.py $packageDir $packageDir (Join-Path $packageDir "termior.exe")
             if ($LASTEXITCODE -ne 0) { throw "Release asset check failed: $packageDir" }

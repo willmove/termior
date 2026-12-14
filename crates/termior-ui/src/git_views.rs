@@ -234,12 +234,14 @@ impl gpui::Render for GitDiffView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHistoryAction {
+    LoadMore,
     SelectCommit(String),
     OpenFile { commit: String, path: String },
     OpenRemote(String),
 }
 
 pub struct GitHistoryView {
+    pub(crate) has_more: bool,
     commits: Vec<CommitInfo>,
     selected: Option<String>,
     files: Vec<String>,
@@ -259,6 +261,7 @@ impl GitHistoryView {
             commits,
             files,
             query: String::new(),
+            has_more: false,
             filter: None,
             matching: Rc::default(),
             sizes: Rc::default(),
@@ -458,11 +461,27 @@ impl gpui::Render for GitHistoryView {
             .bg(ui::color(p.background))
             .text_color(ui::color(p.foreground))
             .child(
-                div().mx_3().my_2().child(
-                    Input::new(&filter)
-                        .cleanable(true)
-                        .aria_label(tf!("git.search_history_prompt", "query" => "")),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mx_3()
+                    .my_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&filter)
+                                .cleanable(true)
+                                .aria_label(tf!("git.search_history_prompt", "query" => "")),
+                        ),
+                    )
+                    .when(self.has_more, |el| {
+                        el.child(
+                            ui::button("history-more", t!("git.load_more"), ButtonKind::Subtle, &p)
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(GitHistoryAction::LoadMore)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()

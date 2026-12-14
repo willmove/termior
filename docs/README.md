@@ -29,6 +29,7 @@
 仍在使用的 runbook、路线和阶段验收：
 
 - [终端长帧与分屏调度复测](process/terminal-fairness-2026-12-14.md)记录单窗格、双分屏和四分屏的帧间隔、吞吐、进度差与回显复测。
+- [0.4 桌面验收](process/desktop-workflows-0.4.md)覆盖编辑、回滚、命令审阅、WSL 和安装升级。
 - [终端吞吐与高频绘制复测](process/terminal-throughput-2026-12-13.md)记录 50 MiB 日志回放、真实 PTY 验证、重绘压力与启动和体积复测。
 - [GPUI Kit 桌面性能复测](process/gpui-kit-performance-2026-12-13.md)记录启动、回显、图形兼容性和安装体积的优化前后对比。
 - [Termior 与 Terax 对比及改进建议](process/terax-gap-analysis-2026-12-13.md)整理了功能差距、性能测量、优化顺序和对测方法。

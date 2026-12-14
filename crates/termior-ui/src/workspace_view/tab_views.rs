@@ -35,15 +35,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let resource = path.to_string_lossy().into_owned();
-        if let Some(id) = self
-            .model
-            .tabs
-            .iter()
-            .find(|tab| {
-                tab.kind == TabKind::Editor && tab.resource.as_deref() == Some(resource.as_str())
+        if let Some((id, pane)) = self.tabs.iter().find_map(|tab| {
+            tab.panes.iter().find_map(|(&pane, content)| match content {
+                PaneContent::Editor(e) if e.read(cx).path() == Some(&path) => Some((tab.id, pane)),
+                _ => None,
             })
-            .map(|tab| tab.id)
-        {
+        }) {
+            if let Some(tab) = self.model.tab_mut(id) {
+                let _ = tab.layout.focus(pane);
+                tab.terminal_hidden = false;
+            }
             self.activate_runtime(id, cx);
             self.focus_active_pane(window, cx);
             cx.notify();
@@ -94,6 +95,101 @@ impl WorkspaceView {
         self.focus_active_pane(window, cx);
         cx.notify();
     }
+    pub(super) fn open_right(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.model.active else {
+            self.open_editor(path, window, cx);
+            return;
+        };
+        if self.model.active_tab().is_none_or(|t| {
+            t.remote.is_some() || !matches!(t.kind, TabKind::Terminal | TabKind::Editor)
+        }) || !self.can_split_active(SplitDirection::Right, window)
+        {
+            self.command_message = Some(t!("ws.split_too_narrow").to_string());
+            cx.notify();
+            return;
+        }
+        let shared = self
+            .documents(cx)
+            .into_iter()
+            .find(|(_, _, e)| e.read(cx).path() == Some(&path));
+        if let Some((id, pane, _)) = &shared {
+            if *id == active {
+                if let Some(tab) = self.model.tab_mut(active) {
+                    let _ = tab.layout.focus(*pane);
+                    tab.terminal_hidden = false;
+                }
+                self.focus_active_pane(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        let Ok(id) = self.model.split_active(SplitDirection::Right) else {
+            return;
+        };
+        let editor = shared
+            .map(|(_, _, e)| e)
+            .unwrap_or_else(|| cx.new(|cx| EditorView::open(&path, cx)));
+        let (completer, enabled) = self.completion_config();
+        editor.update(cx, |e, _| {
+            e.set_preferences(
+                &self.settings.editor_theme_id,
+                self.settings.vim_mode,
+                completer,
+                enabled,
+            )
+        });
+        if let Some(tab) = self.model.tab_mut(active) {
+            tab.terminal_hidden = false;
+            tab.file_panes.insert(id.0, Some(path));
+        }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == active) {
+            t.panes.insert(id, PaneContent::Editor(editor));
+        }
+        self.focus_active_pane(window, cx);
+        self.persist_workspace();
+        cx.notify();
+    }
+
+    pub(super) fn open_project_tab(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !root.is_dir() {
+            return;
+        }
+        let id = self
+            .model
+            .new_tab(TabKind::Terminal, t!("ws.tab_terminal"), false);
+        self.workspace_auth
+            .authorize(&root.to_string_lossy().replace('\\', "/"));
+        self.model.set_active_project_dir(root.clone());
+        self.tabs.push(AppTab {
+            id,
+            panes: single_pane(PaneContent::Placeholder(
+                t!("empty.starting_terminal").into(),
+            )),
+        });
+        self.activate_runtime(id, cx);
+        self.spawn_terminal_into(
+            id,
+            PaneId(1),
+            Some(root),
+            false,
+            Some(window.window_handle()),
+            None,
+            cx,
+        );
+        self.persist_workspace();
+        cx.notify();
+    }
+
     pub(super) fn request_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.request_markdown_preview(cx) {
             self.request_web_preview(window, cx);
@@ -284,6 +380,15 @@ impl WorkspaceView {
         self.activate_runtime(id, cx);
         cx.notify();
     }
+    // Restored review placeholders have no live repository or subscriptions.
+    // Only reuse a view still bound to this project's working tree.
+    fn live_git_view(&self, id: TabId) -> bool {
+        self.tabs.iter().find(|t| t.id == id).is_some_and(|tab| {
+            tab.panes
+                .values()
+                .any(|pane| matches!(pane, PaneContent::GitHistory(_) | PaneContent::GitDiff(_)))
+        })
+    }
     pub(super) fn open_git_diff(
         &mut self,
         path: String,
@@ -296,7 +401,10 @@ impl WorkspaceView {
             .tabs
             .iter()
             .find(|tab| {
-                tab.kind == TabKind::GitDiff && tab.resource.as_deref() == Some(resource.as_str())
+                tab.project_dir == self.model.active_project_dir()
+                    && self.live_git_view(tab.id)
+                    && tab.kind == TabKind::GitDiff
+                    && tab.resource.as_deref() == Some(resource.as_str())
             })
             .map(|tab| tab.id)
         {
@@ -317,9 +425,16 @@ impl WorkspaceView {
             .map(|name| tf!("ws.tab_git_diff", "name" => name))
             .unwrap_or_else(|| t!("ws.tab_git_diff_plain"));
         let entity = cx.new(|_| GitDiffView::working(path.clone(), group, patch));
-        cx.subscribe(&entity, |workspace, diff, action: &GitDiffAction, cx| {
-            workspace.handle_git_diff_action(&diff, action.clone(), cx)
-        })
+        let origin = self.model.active_project_dir().to_owned();
+        cx.subscribe(
+            &entity,
+            move |workspace, diff, action: &GitDiffAction, cx| {
+                if workspace.model.active_project_dir() != origin {
+                    return;
+                }
+                workspace.handle_git_diff_action(&diff, action.clone(), cx)
+            },
+        )
         .detach();
         let id = self.model.new_tab(TabKind::GitDiff, title, false);
         if let Some(tab) = self.model.active_tab_mut() {
@@ -347,7 +462,9 @@ impl WorkspaceView {
             .tabs
             .iter()
             .find(|tab| {
-                tab.kind == TabKind::GitDiff && tab.resource.as_deref() == Some(resource.as_str())
+                self.live_git_view(tab.id)
+                    && tab.kind == TabKind::GitDiff
+                    && tab.resource.as_deref() == Some(resource.as_str())
             })
             .map(|tab| tab.id)
         {
@@ -434,8 +551,9 @@ impl WorkspaceView {
         let auth = self.workspace_auth.clone();
         self.vcs_scan_generation = self.vcs_scan_generation.saturating_add(1);
         let generation = self.vcs_scan_generation;
+        let limit = self.vcs_limit;
         let task = cx.background_executor().spawn(async move {
-            let snapshot = load_vcs(&root, &auth);
+            let snapshot = load_vcs(&root, &auth, limit);
             let group = snapshot
                 .status
                 .iter()
@@ -470,7 +588,11 @@ impl WorkspaceView {
             .model
             .tabs
             .iter()
-            .find(|tab| tab.kind == TabKind::GitHistory)
+            .find(|tab| {
+                self.live_git_view(tab.id)
+                    && tab.kind == TabKind::GitHistory
+                    && tab.project_dir == self.model.active_project_dir()
+            })
             .map(|tab| tab.id)
         {
             self.activate_runtime(id, cx);
@@ -479,10 +601,15 @@ impl WorkspaceView {
         }
         let commits = self.vcs_history.clone();
         let first_commit = commits.first().map(|commit| commit.id.clone());
-        let entity = cx.new(|cx| GitHistoryView::new(commits, Vec::new(), cx));
+        let entity = cx.new(|cx| {
+            let mut view = GitHistoryView::new(commits, Vec::new(), cx);
+            view.has_more = self.vcs_has_more;
+            view
+        });
         cx.subscribe(
             &entity,
             |workspace, history, action: &GitHistoryAction, cx| match action {
+                GitHistoryAction::LoadMore => workspace.more_history(cx),
                 GitHistoryAction::SelectCommit(commit) => {
                     workspace.schedule_commit_files(history.clone(), commit.clone(), cx);
                 }
@@ -524,7 +651,9 @@ impl WorkspaceView {
             .tabs
             .iter()
             .find(|tab| {
-                tab.kind == TabKind::GitCommitFile
+                self.live_git_view(tab.id)
+                    && tab.kind == TabKind::GitCommitFile
+                    && tab.project_dir == self.model.active_project_dir()
                     && tab.resource.as_deref() == Some(resource.as_str())
             })
             .map(|tab| tab.id)

@@ -183,6 +183,34 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
+        let mods = event.keystroke.modifiers;
+        if (mods.control || mods.platform) && !mods.alt && !mods.shift {
+            match event.keystroke.key.as_str() {
+                "c" => self.copy_files(false, cx),
+                "x" => self.copy_files(true, cx),
+                "v" => {
+                    let path = self
+                        .explorer_tree
+                        .selected()
+                        .unwrap_or(self.explorer_tree.root());
+                    let dir = if path.is_dir() {
+                        path
+                    } else {
+                        path.parent().unwrap_or(self.explorer_tree.root())
+                    };
+                    self.paste_files(dir.to_owned(), window, cx);
+                }
+                "z" => self.undo_files(cx),
+                _ => return false,
+            }
+            return true;
+        }
+        if matches!(
+            event.keystroke.key.as_str(),
+            "up" | "down" | "home" | "end" | "left" | "right"
+        ) {
+            self.files.selected.clear();
+        }
         let Some(index) = self.explorer.as_ref() else {
             return false;
         };
@@ -267,6 +295,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.history_terminal.is_some() {
+            if event.keystroke.key == "escape" {
+                self.history_terminal = None;
+                self.focus_active_pane(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape"
             && (self.ssh_context_menu.take().is_some() | self.ssh_group_menu.take().is_some())
         {

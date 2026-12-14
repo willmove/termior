@@ -101,6 +101,27 @@ impl ComposerView {
         self.needs_model_setup = true;
     }
 
+    /// Switch the default for future tasks. Existing tasks keep their pinned
+    /// environment and active_runtime, including worktree and backend bindings.
+    pub(crate) fn follow_project(
+        &mut self,
+        root: &Path,
+        auth: &WorkspaceAuthRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_root == root || !auth.is_authorized(&root.to_string_lossy()) {
+            return;
+        }
+        self.workspace_root = root.to_owned();
+        self.full_tools = Some(ToolRegistry::new(auth.clone()));
+        let saved_status = self.status.clone();
+        self.rebuild_runtime(cx);
+        if self.orchestrator.pinned_environment.is_some() {
+            self.status = saved_status;
+        }
+        cx.notify();
+    }
+
     pub fn configure(
         &mut self,
         settings: &Settings,

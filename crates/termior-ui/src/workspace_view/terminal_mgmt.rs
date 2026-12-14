@@ -149,6 +149,12 @@ impl WorkspaceView {
             ShellDetection::Manual { path } if !path.trim().is_empty() => Some(path.clone()),
             ShellDetection::Manual { .. } => None,
         };
+        let saved = self.model.tab(tab_id).and_then(|t| t.wsl.clone());
+        let native = self.model.tab(tab_id).and_then(|t| t.native_shell.clone());
+        let project_distro = cwd
+            .as_deref()
+            .and_then(termior_terminal_core::shell_integration::wsl_project)
+            .map(|(name, _)| name);
         let (shell_program, wsl_distribution) = match &shell_override {
             Some(termior_terminal::DiscoveredShell::Native { program }) => {
                 (Some(program.clone()), None)
@@ -156,9 +162,12 @@ impl WorkspaceView {
             Some(termior_terminal::DiscoveredShell::Wsl { distribution }) => {
                 (None, Some(distribution.clone()))
             }
+            None if native.is_some() => (native, None),
             None => (
                 settings_shell_program,
-                self.settings.wsl_distribution.clone(),
+                project_distro
+                    .or(saved)
+                    .or_else(|| self.settings.wsl_distribution.clone()),
             ),
         };
         let mut remote = self
@@ -167,6 +176,12 @@ impl WorkspaceView {
             .iter()
             .find(|tab| tab.id == tab_id)
             .and_then(|tab| tab.remote.clone());
+        if let Some(tab) = self.model.tab_mut(tab_id).filter(|_| remote.is_none()) {
+            tab.wsl = wsl_distribution.clone();
+            if shell_override.is_some() {
+                tab.native_shell = shell_program.clone();
+            }
+        }
         let tunnel_plan = self.plan_tunnels(tab_id, pane_id, remote.as_mut(), cx);
         let auth_session = match remote
             .as_ref()

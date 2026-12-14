@@ -61,6 +61,7 @@ pub struct OscCommandTracker {
     records: Vec<TerminalCommandRecord>,
     /// 命令 ID → 去除控制序列后的输出尾部（FR-ATERM-05 的“精确输出片段”）。
     outputs: std::collections::HashMap<String, Vec<u8>>,
+    discarded: std::collections::HashMap<String, usize>,
     stripper: ControlStripper,
 }
 
@@ -73,6 +74,7 @@ impl OscCommandTracker {
             active: None,
             records: Vec::new(),
             outputs: std::collections::HashMap::new(),
+            discarded: Default::default(),
             stripper: ControlStripper::default(),
         }
     }
@@ -91,6 +93,7 @@ impl OscCommandTracker {
         if capture.len() > MAX_CAPTURE_BYTES {
             let excess = capture.len() - MAX_CAPTURE_BYTES;
             capture.drain(..excess);
+            *self.discarded.entry(active.id.clone()).or_default() += excess;
         }
     }
 
@@ -103,6 +106,15 @@ impl OscCommandTracker {
             .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
             .unwrap_or(bytes.len());
         Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+    }
+
+    /// Zero-based range in the stripped UTF-8 stream, excluding a split
+    /// code point at the beginning of the bounded tail.
+    pub fn output_range(&self, id: &str) -> std::ops::Range<usize> {
+        let base = self.discarded.get(id).copied().unwrap_or_default();
+        let bytes = self.outputs.get(id).map(Vec::as_slice).unwrap_or_default();
+        let skip = bytes.iter().take_while(|b| **b & 0xc0 == 0x80).count();
+        base + skip..base + bytes.len()
     }
 
     /// 为终端选区找出其所属命令：从最新往旧，在输出捕获中查找选中文本
@@ -138,6 +150,7 @@ impl OscCommandTracker {
         if self.records.len() > MAX_RECORDS {
             let evicted = self.records.remove(0);
             self.outputs.remove(&evicted.id);
+            self.discarded.remove(&evicted.id);
         }
     }
 
@@ -302,6 +315,21 @@ impl ControlStripper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_range_counts_complete_utf8_bytes() {
+        let mut t = OscCommandTracker::new("pty", "root");
+        t.observe(
+            &OscEvent::CommandStart { cmd: "test".into() },
+            OutputCursor { sequence: 1 },
+        );
+        let log = "中".repeat(20_000);
+        t.observe_output(log.as_bytes());
+        let id = &t.active().unwrap().id;
+        let range = t.output_range(id);
+        assert_eq!(range.end, 60_000);
+        assert_eq!(t.output_of(id).unwrap(), log[range]);
+    }
 
     #[test]
     fn inactive_stream_tracks_the_same_control_state_as_capture() {

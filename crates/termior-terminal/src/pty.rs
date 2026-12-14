@@ -513,7 +513,18 @@ fn build_wsl_command(
     cmd.arg(distro);
     if let Some(cwd) = resolve_cwd(config) {
         cmd.arg("--cd");
-        cmd.arg(cwd);
+        if let Some((host, linux)) =
+            termior_terminal_core::shell_integration::wsl_project(std::path::Path::new(&cwd))
+        {
+            if !host.eq_ignore_ascii_case(distro) {
+                return Err(SpawnError::Spawn(format!(
+                    "WSL project belongs to {host}, not {distro}"
+                )));
+            }
+            cmd.arg(linux);
+        } else {
+            cmd.arg(cwd);
+        }
     }
     cmd.arg("--");
     cmd.arg(shell_program(kind));

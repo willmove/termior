@@ -260,7 +260,7 @@ impl WorkspaceView {
         self.composer.update(cx, |composer, cx| {
             composer.configure(
                 &self.settings,
-                &self.model.root,
+                self.model.active_project_dir(),
                 self.workspace_auth.clone(),
                 self.data_dir.clone(),
                 cx,

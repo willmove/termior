@@ -18,6 +18,7 @@ pub enum AiDiffAction {
 }
 
 pub struct AiDiffView {
+    current: usize,
     presentation: Option<crate::patch_view::PatchView>,
     summary: EditProposalSummary,
     decisions: HashMap<usize, bool>,
@@ -27,6 +28,7 @@ pub struct AiDiffView {
 impl AiDiffView {
     pub fn new(summary: EditProposalSummary) -> Self {
         Self {
+            current: 0,
             presentation: None,
             summary,
             decisions: HashMap::new(),
@@ -39,9 +41,27 @@ impl AiDiffView {
         cx.notify();
     }
 
+    fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        let n = self.summary.hunk_ids.len();
+        if n < 2 {
+            return;
+        }
+        self.current = (self.current + if back { n - 1 } else { 1 }) % n;
+        self.presentation = None;
+        cx.notify();
+    }
+
     fn decide(&mut self, hunk_id: usize, accept: bool, cx: &mut Context<Self>) {
         if self.result.is_none() {
             self.decisions.insert(hunk_id, accept);
+            let n = self.summary.hunk_ids.len();
+            if let Some(i) = (1..n)
+                .map(|i| (self.current + i) % n)
+                .find(|&i| !self.decisions.contains_key(&self.summary.hunk_ids[i]))
+            {
+                self.current = i;
+                self.presentation = None;
+            }
             cx.notify();
         }
     }
@@ -79,51 +99,77 @@ impl gpui::Render for AiDiffView {
         let p = ui::palette(cx);
         let patch = self
             .presentation
-            .get_or_insert_with(|| crate::patch_view::PatchView::new(&self.summary.patch, cx))
+            .get_or_insert_with(|| {
+                let patch = &self.summary.patch;
+                let selected = self
+                    .summary
+                    .hunk_ranges
+                    .get(self.current)
+                    .and_then(|(h, r)| {
+                        Some(format!(
+                            "{}{}",
+                            patch.get(h.clone())?,
+                            patch.get(r.clone())?
+                        ))
+                    });
+                crate::patch_view::PatchView::new(selected.as_deref().unwrap_or(patch), cx)
+            })
             .render("ai-diff-patch");
-        let controls = self.summary.hunk_ids.iter().map(|id| {
-            let accept_id = *id;
-            let reject_id = *id;
-            let decision = self.decisions.get(id).copied();
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(ui::border(&p))
-                .child(tf!("diff.hunk", "index" => id + 1))
-                .child(
-                    ui::button(
-                        SharedString::from(format!("ai-diff-accept-{id}")),
-                        t!("diff.accept"),
-                        if decision == Some(true) {
-                            ButtonKind::Success
-                        } else {
-                            ButtonKind::Subtle
-                        },
-                        &p,
+        let controls = self
+            .summary
+            .hunk_ids
+            .get(self.current)
+            .into_iter()
+            .map(|id| {
+                let accept_id = *id;
+                let reject_id = *id;
+                let decision = self.decisions.get(id).copied();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(ui::border(&p))
+                    .child(tf!("diff.hunk", "index" => id + 1))
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("ai-diff-accept-{id}")),
+                            t!("diff.accept"),
+                            if decision == Some(true) {
+                                ButtonKind::Success
+                            } else {
+                                ButtonKind::Subtle
+                            },
+                            &p,
+                        )
+                        .disabled(self.result.is_some())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.decide(accept_id, true, cx)),
+                        ),
                     )
-                    .disabled(self.result.is_some())
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept_id, true, cx))),
-                )
-                .child(
-                    ui::button(
-                        SharedString::from(format!("ai-diff-reject-{id}")),
-                        t!("diff.reject"),
-                        if decision == Some(false) {
-                            ButtonKind::Danger
-                        } else {
-                            ButtonKind::Subtle
-                        },
-                        &p,
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("ai-diff-reject-{id}")),
+                            t!("diff.reject"),
+                            if decision == Some(false) {
+                                ButtonKind::Danger
+                            } else {
+                                ButtonKind::Subtle
+                            },
+                            &p,
+                        )
+                        .disabled(self.result.is_some())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.decide(reject_id, false, cx)),
+                        ),
                     )
-                    .disabled(self.result.is_some())
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(reject_id, false, cx))),
-                )
-        });
+            });
+        let count = self.summary.hunk_ids.len();
+        let remaining = count - self.decisions.len();
+        let accepted = self.decisions.values().filter(|v| **v).count();
         let complete = self.decisions.len() == self.summary.hunk_ids.len();
         let result = self.result.as_ref().map(|result| match result {
             Ok(message) => div()
@@ -163,12 +209,9 @@ impl gpui::Render for AiDiffView {
                             .flex()
                             .flex_col()
                             .child(t!("diff.proposed_edit"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ui::muted(&p))
-                                    .child(SharedString::from(self.summary.path.clone())),
-                            ),
+                            .child(div().text_xs().text_color(ui::muted(&p)).child(
+                                tf!("diff.progress","remaining"=>remaining,"accepted"=>accepted),
+                            )),
                     )
                     .child(
                         div()
@@ -209,6 +252,28 @@ impl gpui::Render for AiDiffView {
                     .flex_wrap()
                     .gap_2()
                     .p_3()
+                    .items_center()
+                    .child(
+                        ui::icon_button(
+                            "prev-hunk",
+                            termior_ui_kit::Icon::ChevronUp,
+                            t!("find.previous"),
+                            &p,
+                        )
+                        .disabled(count < 2)
+                        .on_click(cx.listener(|v, _, _, cx| v.step(true, cx))),
+                    )
+                    .child(format!("{}/{}", (self.current + 1).min(count), count))
+                    .child(
+                        ui::icon_button(
+                            "next-hunk",
+                            termior_ui_kit::Icon::ChevronDown,
+                            t!("find.next"),
+                            &p,
+                        )
+                        .disabled(count < 2)
+                        .on_click(cx.listener(|v, _, _, cx| v.step(false, cx))),
+                    )
                     .children(controls),
             )
             .children(result)

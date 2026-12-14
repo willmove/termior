@@ -109,9 +109,11 @@ const MAX_PANES_PER_TAB: usize = 8;
 // 其余实现按职责拆到 `workspace_view/` 子模块（remote_explorer、terminal_mgmt、
 // tab_views、panes、notifications、explorer_actions、panels、workspace_data、
 // settings_theme、commands、input、render、helpers）。
+mod command_history;
 mod commands;
 mod documents;
 mod explorer_actions;
+mod file_operations;
 mod helpers;
 mod input;
 mod notifications;
@@ -231,6 +233,7 @@ pub struct WorkspaceView {
     explorer_scroll: gpui::component::VirtualListScrollHandle,
     changes_scroll: gpui::component::VirtualListScrollHandle,
     history_scroll: gpui::component::VirtualListScrollHandle,
+    files: file_operations::FileOperations,
     explorer_tree: TreeState,
     explorer_watcher: Option<WorkspaceWatcher>,
     remote_explorers: HashMap<TabId, RemoteExplorerState>,
@@ -294,9 +297,14 @@ pub struct WorkspaceView {
     content_searching: bool,
     vcs_status: Vec<ChangedFile>,
     vcs_history: Vec<CommitInfo>,
+    quick_start: bool,
+    vcs_limit: usize,
+    vcs_has_more: bool,
     vcs_branch: Option<BranchState>,
     /// Bumped on every scheduled VCS refresh so stale background results are dropped.
     vcs_scan_generation: u64,
+    history_terminal: Option<gpui::WeakEntity<TerminalView>>,
+    history_selection: Option<String>,
     closing: bool,
     editor_observers: HashMap<gpui::EntityId, gpui::Subscription>,
     settings: Settings,
@@ -366,6 +374,9 @@ impl WorkspaceView {
             system_is_dark,
         );
         ui::set_palette(cx, palette.clone());
+        let quick_start = data_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.join("Termior-workspaces.json").exists());
         let mut model = data_dir
             .as_ref()
             .and_then(
@@ -414,11 +425,16 @@ impl WorkspaceView {
                     .map(|pane_id| {
                         (
                             pane_id,
-                            match tab.kind {
+                            match if tab.file_panes.contains_key(&pane_id.0) {
+                                TabKind::Editor
+                            } else {
+                                tab.kind
+                            } {
                                 TabKind::Editor => {
                                     let editor = if let Some(path) =
-                                        tab.resource.as_ref().map(PathBuf::from)
-                                    {
+                                        tab.file_panes.get(&pane_id.0).cloned().unwrap_or_else(
+                                            || tab.resource.as_ref().map(PathBuf::from),
+                                        ) {
                                         restored_editors
                                             .entry(path.clone())
                                             .or_insert_with(|| {
@@ -514,7 +530,7 @@ impl WorkspaceView {
         composer.update(cx, |composer, cx| {
             composer.configure(
                 &settings,
-                &root,
+                model.active_project_dir(),
                 workspace_auth.clone(),
                 data_dir.clone(),
                 cx,
@@ -636,6 +652,7 @@ impl WorkspaceView {
             changes_scroll: gpui::component::VirtualListScrollHandle::new(),
             history_scroll: gpui::component::VirtualListScrollHandle::new(),
             explorer_tree,
+            files: Default::default(),
             explorer_watcher: None,
             remote_explorers: HashMap::new(),
             remote_auth_sessions: HashMap::new(),
@@ -681,8 +698,13 @@ impl WorkspaceView {
             content_searching: false,
             vcs_status: Vec::new(),
             vcs_history: Vec::new(),
+            quick_start,
+            vcs_limit: 100,
+            vcs_has_more: false,
             vcs_branch: None,
             vcs_scan_generation: 0,
+            history_terminal: None,
+            history_selection: None,
             closing: false,
             editor_observers: HashMap::new(),
             settings,
@@ -714,6 +736,7 @@ impl WorkspaceView {
                 tab.layout
                     .panes()
                     .into_iter()
+                    .filter(|p| !tab.file_panes.contains_key(&p.0))
                     .map(|pane_id| (tab.id, pane_id, Some(tab.cwd.clone()), tab.private_terminal))
                     .collect::<Vec<_>>()
             })
@@ -1299,7 +1322,7 @@ mod explorer_ui_tests {
     fn load_vcs_returns_empty_snapshot_when_open_fails() {
         let auth = WorkspaceAuthRegistry::new();
         let root = PathBuf::from("/definitely-not-a-termior-git-workspace");
-        let snapshot = load_vcs(&root, &auth);
+        let snapshot = load_vcs(&root, &auth, 100);
         assert!(snapshot.status.is_empty());
         assert!(snapshot.history.is_empty());
         assert!(snapshot.branch.is_none());

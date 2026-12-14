@@ -7902,6 +7902,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "notify",
+ "sha2 0.11.3",
  "tempfile",
  "termior-explorer-core",
  "thiserror 2.0.21",

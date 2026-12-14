@@ -47,11 +47,16 @@ pub(super) fn skip_startup_workspace_scans() -> bool {
 
 /// Git status/history/branch snapshot. Must not run on the GPUI thread: `status` plus
 /// `history(100)` walk the object database and freeze the UI on large repositories.
-pub(super) fn load_vcs(root: &Path, workspace_auth: &WorkspaceAuthRegistry) -> VcsSnapshot {
+pub(super) fn load_vcs(
+    root: &Path,
+    workspace_auth: &WorkspaceAuthRegistry,
+    limit: usize,
+) -> VcsSnapshot {
     let (status, history, branch) = match GitRepository::open(root, workspace_auth) {
         Ok(repo) => (
             repo.status().unwrap_or_default(),
-            repo.history(100, None).unwrap_or_default(),
+            repo.history(limit.saturating_add(1), None)
+                .unwrap_or_default(),
             repo.branch_state().ok(),
         ),
         Err(_) => (Vec::new(), Vec::new(), None),
@@ -66,6 +71,19 @@ pub(super) fn load_vcs(root: &Path, workspace_auth: &WorkspaceAuthRegistry) -> V
 
 impl WorkspaceView {
     pub(super) fn schedule_explorer_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.explorer_requested_root != root {
+            self.files.selected.clear();
+            self.explorer = None;
+            self.vcs_history.clear();
+            self.vcs_limit = 100;
+            self.vcs_has_more = false;
+            self.vcs_status.clear();
+            self.vcs_branch = None;
+        }
+        self.explorer_requested_root = root.clone();
+        self.explorer_rows.take();
+        self.explorer_tree.set_root(root.clone());
+        self.explorer_scan_generation = self.explorer_scan_generation.saturating_add(1);
         if !root.is_dir() {
             self.explorer_deep_indexing = false;
             self.explorer_scan_in_progress = false;
@@ -80,9 +98,6 @@ impl WorkspaceView {
             return;
         }
 
-        self.explorer_requested_root = root.clone();
-        self.explorer_rows.take();
-        self.explorer_tree.set_root(root.clone());
         self.explorer_deep_indexing = true;
         self.explorer_scan_in_progress = true;
         self.explorer_pending_rescan = false;
@@ -90,7 +105,6 @@ impl WorkspaceView {
         self.explorer_index_incomplete = false;
         self.explorer_error = None;
         self.explorer_skips_expanded = false;
-        self.explorer_scan_generation = self.explorer_scan_generation.saturating_add(1);
         let generation = self.explorer_scan_generation;
         let show_dotfiles = self.settings.show_dotfiles;
 
@@ -220,6 +234,9 @@ impl WorkspaceView {
         if self.explorer_pending_rescan {
             self.explorer_pending_rescan = false;
             let root = self.explorer_requested_root.clone();
+            self.composer.update(cx, |composer, cx| {
+                composer.follow_project(&root, &self.workspace_auth, cx)
+            });
             self.schedule_explorer_scan(root, cx);
             self.refresh_vcs_data(cx);
         }
@@ -231,20 +248,30 @@ impl WorkspaceView {
         self.schedule_explorer_scan(self.explorer_requested_root.clone(), cx);
         self.refresh_vcs_data(cx);
     }
+    pub(super) fn more_history(&mut self, cx: &mut Context<Self>) {
+        if !self.vcs_has_more {
+            return;
+        }
+        self.vcs_limit = self.vcs_limit.saturating_add(100);
+        self.refresh_vcs_data(cx);
+    }
     pub(super) fn refresh_vcs_data(&mut self, cx: &mut Context<Self>) {
         let root = self.model.active_project_dir().to_path_buf();
         self.vcs_scan_generation = self.vcs_scan_generation.saturating_add(1);
         let generation = self.vcs_scan_generation;
         let auth = self.workspace_auth.clone();
         let root_for_task = root.clone();
+        let limit = self.vcs_limit;
         let task = cx.background_executor().spawn(async move {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_vcs(&root, &auth)))
-                .unwrap_or_else(|_| VcsSnapshot {
-                    root: root_for_task,
-                    status: Vec::new(),
-                    history: Vec::new(),
-                    branch: None,
-                })
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load_vcs(&root, &auth, limit)
+            }))
+            .unwrap_or_else(|_| VcsSnapshot {
+                root: root_for_task,
+                status: Vec::new(),
+                history: Vec::new(),
+                branch: None,
+            })
         });
         cx.spawn(async move |workspace, cx| {
             let snapshot = task.await;
@@ -264,12 +291,24 @@ impl WorkspaceView {
     pub(super) fn apply_vcs_snapshot(&mut self, snapshot: VcsSnapshot, cx: &mut Context<Self>) {
         self.vcs_status = snapshot.status;
         self.vcs_history = snapshot.history;
+        self.vcs_has_more = self.vcs_history.len() > self.vcs_limit;
+        self.vcs_history.truncate(self.vcs_limit);
         self.vcs_branch = snapshot.branch;
         let commits = self.vcs_history.clone();
         for tab in &self.tabs {
+            if self
+                .model
+                .tab(tab.id)
+                .is_none_or(|t| t.project_dir != snapshot.root)
+            {
+                continue;
+            }
             for pane in tab.panes.values() {
                 if let PaneContent::GitHistory(history) = pane {
-                    history.update(cx, |history, cx| history.set_commits(commits.clone(), cx));
+                    history.update(cx, |history, cx| {
+                        history.has_more = self.vcs_has_more;
+                        history.set_commits(commits.clone(), cx)
+                    });
                 }
             }
         }
@@ -324,9 +363,23 @@ impl WorkspaceView {
                 return;
             };
             let root = folder.path().to_path_buf();
-            let _ = workspace.update_in(cx, |workspace, _window, cx| {
+            let _ = workspace.update_in(cx, |workspace, window, cx| {
                 if root.is_dir() {
-                    workspace.retarget_active_project(root, cx);
+                    workspace.quick_start = false;
+                    let distro = |p: &Path| {
+                        termior_terminal_core::shell_integration::wsl_project(p)
+                            .map(|(name, _)| name)
+                    };
+                    if workspace.model.active_tab().is_some_and(|t| {
+                        t.remote.is_some()
+                            || t.kind != TabKind::Terminal
+                            || !t.file_panes.is_empty()
+                            || distro(&root) != distro(&t.project_dir)
+                    }) {
+                        workspace.open_project_tab(root, window, cx);
+                    } else {
+                        workspace.retarget_active_project(root, cx);
+                    }
                 }
             });
         })
@@ -343,6 +396,9 @@ impl WorkspaceView {
             self.model.root = root.clone();
             self.workspace_auth
                 .authorize(&root.to_string_lossy().replace('\\', "/"));
+            self.composer.update(cx, |composer, cx| {
+                composer.follow_project(&root, &self.workspace_auth, cx)
+            });
             self.schedule_explorer_scan(root, cx);
             self.refresh_vcs_data(cx);
             self.persist_workspace();
@@ -376,6 +432,9 @@ impl WorkspaceView {
                 log::warn!("failed to inject cd into terminal: {error}");
             }
         }
+        self.composer.update(cx, |composer, cx| {
+            composer.follow_project(&root, &self.workspace_auth, cx)
+        });
         self.schedule_explorer_scan(root, cx);
         self.refresh_vcs_data(cx);
         self.persist_workspace();

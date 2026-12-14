@@ -546,7 +546,13 @@ impl WorkspaceView {
                     self.scan_remote_directory(tab_id, profile, path, false, cx);
                 }
             }
-            ExplorerContextAction::Reveal
+            ExplorerContextAction::OpenRight
+            | ExplorerContextAction::OpenProject
+            | ExplorerContextAction::CopyFiles
+            | ExplorerContextAction::CutFiles
+            | ExplorerContextAction::PasteFiles
+            | ExplorerContextAction::UndoFiles
+            | ExplorerContextAction::Reveal
             | ExplorerContextAction::AttachToAi
             | ExplorerContextAction::FindFile
             | ExplorerContextAction::SearchContent => {}

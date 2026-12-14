@@ -606,14 +606,36 @@ impl TerminalView {
     /// 最近一条失败命令及其精确输出（去除控制序列后的尾部）。
     pub fn last_failed_attachment(&self) -> Option<TerminalAttachment> {
         let record = self.command_tracker.last_failed()?;
+        self.command_attachment(&record.id)
+    }
+
+    pub(crate) fn command_attachment(&self, id: &str) -> Option<TerminalAttachment> {
+        let record = self.recent_commands().iter().find(|r| r.id == id)?;
+        let range = self.command_tracker.output_range(id);
+        let mut label = command_label(record);
+        if range.start > 0 {
+            label.push_str(" · ");
+            label.push_str(&tf!("terminal.history_tail","start"=>range.start+1,"end"=>range.end));
+        }
         Some(TerminalAttachment {
-            label: command_label(record),
+            label,
             text: self
                 .command_tracker
                 .output_of(&record.id)
                 .unwrap_or_default(),
             command: Some(self.provenance(record)),
         })
+    }
+
+    pub(crate) fn insert_draft(&self, text: &str) -> bool {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        let mode = *self.term.lock().mode();
+        if mode.contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        self.write_input(&encode_paste(text, mode)).is_ok()
     }
 
     pub fn has_failed_command(&self) -> bool {
@@ -1483,6 +1505,20 @@ impl Render for TerminalView {
 
         div()
             .id("terminal-view")
+            .on_drop(
+                cx.listener(|view, paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(text) = termior_terminal_core::shell_integration::dropped_paths(
+                        view.shell_kind,
+                        view.is_wsl,
+                        &paths.0,
+                    ) {
+                        if view.insert_draft(&text) {
+                            window.focus(&view.focus_handle, cx);
+                        }
+                    }
+                }),
+            )
             .track_focus(&focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))

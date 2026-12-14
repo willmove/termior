@@ -7,7 +7,6 @@
 
 // 视图层已实现于 `termior-ui` crate（spec §5.2）；入口只保留进程装配、
 // smoke/NFR 探针与崩溃日志。
-use termior_ui::t;
 
 use gpui::{
     px, size, App, AppContext, Bounds, Entity, KeyBinding, Window, WindowAppearance, WindowBounds,
@@ -59,9 +58,7 @@ fn main() {
             ));
         }
     };
-    // 文件夹选择对话框可能在任何视图渲染前出现：先按持久化的语言设置
-    //（缺省则系统语言）初始化 i18n，保证对话框文案跟随界面语言。
-    // 工作区复用这份启动设置。
+    // 在首个视图创建前初始化界面语言。
     termior_i18n::init(preset.language.as_deref());
     phase("settings");
     let markdown_preview_smoke_test =
@@ -465,16 +462,14 @@ fn resolve_workspace_root(smoke_test: bool) -> PathBuf {
         return root;
     }
 
-    if !smoke_test {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title(t!("chrome.open_workspace_dialog"))
-            .pick_folder()
-            .and_then(valid_workspace)
-        {
-            return path;
+    // First run has no project yet. Keep its default authorization narrow and
+    // let the user open a real folder from Quick start when ready.
+    if let Ok(dir) = termior_store::app_data_dir() {
+        let scratch = dir.join("Workspace");
+        if std::fs::create_dir_all(&scratch).is_ok() {
+            return scratch;
         }
     }
-
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 

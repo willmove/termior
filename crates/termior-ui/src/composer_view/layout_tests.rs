@@ -1103,3 +1103,46 @@ fn task_tree_renders_unknown_cost_and_refuses_to_delete_it() {
         "unknown side-effect records have no delete control"
     );
 }
+
+#[test]
+fn next_task_follows_authorized_project_without_retargeting_the_active_task() {
+    let mut app = TestAppContext::single();
+    let (view, cx) = app.add_window_view(|_, cx| ComposerView::new(cx));
+    let local = PathBuf::from("C:/Code/same-project");
+    let one = PathBuf::from("//wsl.localhost/One/tmp/same-project");
+    let two = PathBuf::from("//wsl.localhost/Two/tmp/same-project");
+    let registry = WorkspaceAuthRegistry::with_roots(
+        [&local, &one, &two].map(|p| p.to_string_lossy().into_owned()),
+    );
+    view.update(cx, |composer, cx| {
+        composer.follow_project(&local, &registry, cx);
+        let active =
+            termior_ai::PinnedEnvironment::pin(termior_ai::EnvironmentProfile::Direct, &local);
+        composer.orchestrator.pinned_environment = Some(active.clone());
+        for root in [&one, &two] {
+            composer.follow_project(root, &registry, cx);
+            assert_eq!(
+                composer
+                    .orchestrator
+                    .pinned_environment
+                    .as_ref()
+                    .unwrap()
+                    .root,
+                local
+            );
+            assert_eq!(
+                composer
+                    .orchestrator
+                    .take_execution_root(&composer.workspace_root)
+                    .root,
+                *root
+            );
+        }
+        composer.follow_project(
+            Path::new("//wsl.localhost/Other/tmp/same-project"),
+            &registry,
+            cx,
+        );
+        assert_eq!(composer.workspace_root, two);
+    });
+}

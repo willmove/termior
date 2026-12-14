@@ -60,6 +60,12 @@ pub(super) enum ExplorerContextTargetKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExplorerContextAction {
+    OpenRight,
+    OpenProject,
+    CopyFiles,
+    CutFiles,
+    PasteFiles,
+    UndoFiles,
     Open,
     CreateFile,
     CreateDirectory,
@@ -220,6 +226,9 @@ impl WorkspaceView {
         match &target {
             ExplorerContextTarget::Workspace | ExplorerContextTarget::RemoteWorkspace(_) => {}
             ExplorerContextTarget::Directory(path) | ExplorerContextTarget::File(path) => {
+                if !self.files.selected.contains(path) {
+                    self.files.selected.clear();
+                }
                 self.explorer_tree.select(path.clone());
             }
             ExplorerContextTarget::RemoteDirectory(path)
@@ -248,6 +257,24 @@ impl WorkspaceView {
         }
         let root = self.explorer_requested_root.clone();
         match action {
+            ExplorerContextAction::OpenRight => {
+                if let ExplorerContextTarget::File(path) = target {
+                    self.open_right(path, window, cx);
+                }
+            }
+            ExplorerContextAction::OpenProject => {
+                if let ExplorerContextTarget::Directory(path) = target {
+                    self.open_project_tab(path, window, cx);
+                }
+            }
+            ExplorerContextAction::CopyFiles | ExplorerContextAction::CutFiles => {
+                self.copy_files(action == ExplorerContextAction::CutFiles, cx)
+            }
+            ExplorerContextAction::PasteFiles => {
+                let dir = target.local_path(&root).unwrap_or(root);
+                self.paste_files(dir, window, cx);
+            }
+            ExplorerContextAction::UndoFiles => self.undo_files(cx),
             ExplorerContextAction::Open => {
                 if let ExplorerContextTarget::File(path) = target {
                     self.open_editor(path, window, cx);
@@ -357,6 +384,26 @@ impl WorkspaceView {
         new_path: &Path,
         cx: &mut Context<Self>,
     ) {
+        let mut seen = std::collections::HashSet::new();
+        for (_, _, editor) in self.documents(cx) {
+            if !seen.insert(editor.entity_id()) {
+                continue;
+            }
+            let Some(suffix) = editor
+                .read(cx)
+                .path()
+                .and_then(|p| p.strip_prefix(old_path).ok())
+                .map(Path::to_owned)
+            else {
+                continue;
+            };
+            let updated = if suffix.as_os_str().is_empty() {
+                new_path.to_owned()
+            } else {
+                new_path.join(suffix)
+            };
+            editor.update(cx, |e, _| e.set_path_after_rename(updated));
+        }
         let updates = self
             .model
             .tabs
@@ -387,29 +434,10 @@ impl WorkspaceView {
             }
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                 for pane in tab.panes.values_mut() {
-                    match pane {
-                        PaneContent::Editor(editor) => {
-                            editor.update(cx, |editor, _| {
-                                let Some(current) = editor.path().map(Path::to_path_buf) else {
-                                    return;
-                                };
-                                let retargeted = if current == old_path {
-                                    Some(new_path.to_path_buf())
-                                } else {
-                                    current
-                                        .strip_prefix(old_path)
-                                        .ok()
-                                        .map(|suffix| new_path.join(suffix))
-                                };
-                                if let Some(retargeted) = retargeted {
-                                    editor.set_path_after_rename(retargeted);
-                                }
-                            });
-                        }
-                        PaneContent::Markdown(preview) => preview.update(cx, |preview, cx| {
+                    if let PaneContent::Markdown(preview) = pane {
+                        preview.update(cx, |preview, cx| {
                             preview.set_path_after_rename(path.clone(), cx)
-                        }),
-                        _ => {}
+                        });
                     }
                 }
             }
@@ -516,6 +544,7 @@ impl WorkspaceView {
             .iter()
             .filter(|tab| {
                 matches!(tab.kind, TabKind::Editor | TabKind::Markdown)
+                    && tab.file_panes.len() <= 1
                     && tab
                         .resource
                         .as_deref()

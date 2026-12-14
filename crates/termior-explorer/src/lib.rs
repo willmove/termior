@@ -6,6 +6,7 @@
 mod directory;
 mod index;
 mod search;
+pub mod transfer;
 mod tree;
 mod watcher;
 

@@ -145,6 +145,9 @@ pub(super) fn explorer_context_actions(
     match target.kind() {
         ExplorerContextTargetKind::File => &[
             ExplorerContextAction::Open,
+            ExplorerContextAction::OpenRight,
+            ExplorerContextAction::CopyFiles,
+            ExplorerContextAction::CutFiles,
             ExplorerContextAction::Rename,
             ExplorerContextAction::Delete,
             ExplorerContextAction::Reveal,
@@ -152,6 +155,10 @@ pub(super) fn explorer_context_actions(
             ExplorerContextAction::Refresh,
         ],
         ExplorerContextTargetKind::Directory => &[
+            ExplorerContextAction::OpenProject,
+            ExplorerContextAction::CopyFiles,
+            ExplorerContextAction::CutFiles,
+            ExplorerContextAction::PasteFiles,
             ExplorerContextAction::CreateFile,
             ExplorerContextAction::CreateDirectory,
             ExplorerContextAction::Rename,
@@ -160,6 +167,8 @@ pub(super) fn explorer_context_actions(
             ExplorerContextAction::Refresh,
         ],
         ExplorerContextTargetKind::Workspace => &[
+            ExplorerContextAction::PasteFiles,
+            ExplorerContextAction::UndoFiles,
             ExplorerContextAction::CreateFile,
             ExplorerContextAction::CreateDirectory,
             ExplorerContextAction::FindFile,
@@ -172,6 +181,12 @@ pub(super) fn explorer_context_actions(
 
 pub(super) fn explorer_context_action_label(action: ExplorerContextAction) -> SharedString {
     match action {
+        ExplorerContextAction::OpenRight => t!("ws.open_right"),
+        ExplorerContextAction::OpenProject => t!("ws.open_project"),
+        ExplorerContextAction::CopyFiles => t!("ws.copy_files"),
+        ExplorerContextAction::CutFiles => t!("ws.cut_files"),
+        ExplorerContextAction::PasteFiles => t!("ws.paste_files"),
+        ExplorerContextAction::UndoFiles => t!("ws.undo_files"),
         ExplorerContextAction::Open => t!("ws.ctx_open"),
         ExplorerContextAction::CreateFile => t!("ws.ctx_new_file"),
         ExplorerContextAction::CreateDirectory => t!("ws.ctx_new_folder"),
@@ -302,6 +317,7 @@ pub(super) fn new_tab_menu_item(
 
 #[derive(Clone, Copy)]
 pub(super) enum TerminalMenuAction {
+    History,
     Copy,
     Paste,
     SelectAll,
@@ -355,7 +371,8 @@ pub(super) fn terminal_menu_shortcut(action: TerminalMenuAction) -> &'static str
                 "Ctrl+L"
             }
         }
-        TerminalMenuAction::AskAiLastFailed
+        TerminalMenuAction::History
+        | TerminalMenuAction::AskAiLastFailed
         | TerminalMenuAction::ExplainLastFailed
         | TerminalMenuAction::FixLastFailed => "",
     }
@@ -376,6 +393,17 @@ pub(super) fn terminal_menu_item(
         move |this: &mut WorkspaceView, window: &mut Window, cx: &mut Context<WorkspaceView>| {
             cx.stop_propagation();
             this.pane_context_menu = None;
+            if matches!(action, TerminalMenuAction::History) {
+                this.history_terminal = Some(terminal.downgrade());
+                this.history_selection = terminal
+                    .read(cx)
+                    .recent_commands()
+                    .last()
+                    .map(|r| r.id.clone());
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+                return;
+            }
             let agent_action = match action {
                 TerminalMenuAction::ExplainLastFailed => Some(TerminalAgentAction::Explain),
                 TerminalMenuAction::FixLastFailed => Some(TerminalAgentAction::FixAndRerun),
@@ -403,7 +431,8 @@ pub(super) fn terminal_menu_item(
                     TerminalMenuAction::Paste => view.paste_clipboard(cx),
                     TerminalMenuAction::SelectAll => view.select_all(cx),
                     TerminalMenuAction::Find => view.open_search(cx),
-                    TerminalMenuAction::AskAi
+                    TerminalMenuAction::History
+                    | TerminalMenuAction::AskAi
                     | TerminalMenuAction::AskAiLastFailed
                     | TerminalMenuAction::ExplainLastFailed
                     | TerminalMenuAction::FixLastFailed => {}

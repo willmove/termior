@@ -202,7 +202,16 @@ impl WorkspaceView {
         let entry = self.explorer.as_ref()?.entries().get(index)?;
         let path = entry.path.clone();
         let right_path = path.clone();
-        let selected = self.explorer_tree.selected() == Some(path.as_path());
+        let selected = if self.files.selected.is_empty() {
+            self.explorer_tree.selected() == Some(path.as_path())
+        } else {
+            self.files.selected.contains(&path)
+        };
+        let drag = gpui::ExternalPaths(if selected && !self.files.selected.is_empty() {
+            self.files.selected.iter().cloned().collect()
+        } else {
+            vec![path.clone()].into()
+        });
         let active = active_path == Some(path.as_path());
         let expanded = self.explorer_tree.is_expanded(&path);
         let is_dir = entry.is_dir;
@@ -234,10 +243,19 @@ impl WorkspaceView {
                     .child(explorer_icon(icon, expanded, &self.palette))
                     .child(SharedString::from(label)),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
+            .on_drag(drag, |paths, _, _, cx| {
+                cx.new(|_| sftp_browser::FileDragPreview(paths.0[0].display().to_string()))
+            })
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.explorer_context_menu = None;
+                    let mods = event.modifiers();
+                    if mods.control || mods.platform || mods.shift {
+                        this.select_more(path.clone(), mods.shift, cx);
+                        window.focus(&this.focus_handle, cx);
+                        return;
+                    }
+                    this.files.selected.clear();
                     this.explorer_tree.select(path.clone());
                     if is_dir {
                         this.explorer_rows.take();
@@ -451,6 +469,74 @@ impl WorkspaceView {
                         .flex_col()
                         .size_full()
                         .child(toolbar)
+                        .when(self.quick_start, |view| {
+                            view.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .mb_2()
+                                    .p_2()
+                                    .border_1()
+                                    .border_color(ui::border(&self.palette))
+                                    .rounded(px(tokens::radius::MD))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(t!("ws.quick_start"))
+                                            .child(
+                                                ui::icon_button(
+                                                    "dismiss-start",
+                                                    Icon::Close,
+                                                    t!("ws.dismiss"),
+                                                    &self.palette,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.quick_start = false;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "start-folder",
+                                            t!("ws.open_workspace"),
+                                            ButtonKind::Primary,
+                                            &self.palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_workspace(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "start-editor",
+                                            t!("explorer.new_file"),
+                                            ButtonKind::Subtle,
+                                            &self.palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.quick_start = false;
+                                                this.create_editor(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(sidebar_button(
+                                        t!("slash.settings"),
+                                        "start-settings",
+                                        &self.palette,
+                                        cx,
+                                        |this, cx| {
+                                            let _ = this.open_settings_window(cx);
+                                        },
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .px_1()
@@ -676,6 +762,15 @@ impl WorkspaceView {
                         cx,
                         |this, cx| this.open_git_history(cx),
                     ))
+                    .when(self.vcs_has_more, |el| {
+                        el.child(sidebar_button(
+                            t!("git.load_more"),
+                            "git-load-more",
+                            &self.palette,
+                            cx,
+                            |this, cx| this.more_history(cx),
+                        ))
+                    })
                     .size_full()
                     .when(empty.is_none(), |view| {
                         view.child(
@@ -749,7 +844,21 @@ impl WorkspaceView {
         if let Some(cwd) = &cwd {
             // 只同步 shell 当前目录；Explorer/Git 跟随的是 project_dir，
             // shell 的 cd 漂移不得拖动项目锚点。
-            self.model.set_active_cwd(cwd);
+            // OSC 7 inside WSL reports Linux paths. Never persist a bare
+            // "/tmp" as the cwd of a Windows process or use it as a grant.
+            let tab = self.model.active_tab();
+            let path = if cwd.starts_with('/') && tab.is_some_and(|t| t.wsl.is_some()) {
+                let project = self.model.active_project_dir();
+                termior_terminal_core::shell_integration::wsl_project(project)
+                    .map(|(name, _)| {
+                        PathBuf::from(format!(r"\\wsl.localhost\{name}{}", cwd.replace('/', r"\")))
+                    })
+                    .filter(|p| self.workspace_auth.is_authorized(&p.to_string_lossy()))
+                    .unwrap_or_else(|| project.to_owned())
+            } else {
+                PathBuf::from(cwd)
+            };
+            self.model.set_active_cwd(path);
         }
         let resolved_cwd = cwd.unwrap_or_else(|| {
             self.model
@@ -1310,6 +1419,23 @@ impl gpui::Render for WorkspaceView {
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| t!("ws.workspace").into());
+        let width = f32::from(window.viewport_size().width);
+        let compact = width < 760.;
+        let root = self.model.active_project_dir();
+        let project_host =
+            termior_terminal_core::shell_integration::wsl_project(root).map(|(d, _)| d);
+        let shell_host = self.model.active_tab().and_then(|tab| tab.wsl.as_ref());
+        let host = match (&project_host, shell_host) {
+            (Some(d), _) => format!("WSL · {d}"),
+            (None, Some(d)) => format!("{} / WSL · {d}", t!("ws.local_host")),
+            _ => t!("ws.local_host").to_string(),
+        };
+        let project_hint = SharedString::from(format!(
+            "{host} · {}\n{}",
+            root.display(),
+            t!("ws.open_workspace_hint")
+        ));
+        let workspace_name = format!("{host} · {workspace_name}");
         let bell_rows = agent_indicators
             .into_iter()
             .map(|indicator| {
@@ -1570,6 +1696,15 @@ impl gpui::Render for WorkspaceView {
                                 "terminal-find",
                                 true,
                                 TerminalMenuAction::Find,
+                                terminal.clone(),
+                                &p,
+                                cx,
+                            ))
+                            .child(terminal_menu_item(
+                                t!("terminal.history"),
+                                "command-history",
+                                !terminal.read(cx).recent_commands().is_empty(),
+                                TerminalMenuAction::History,
                                 terminal.clone(),
                                 &p,
                                 cx,
@@ -2019,8 +2154,9 @@ impl gpui::Render for WorkspaceView {
                     .items_center()
                     .justify_between()
                     .h(px(STATUS_BAR_HEIGHT))
-                    .px_3()
-                    .gap_3()
+                    .overflow_hidden()
+                    .px(px(if compact {6.}else{12.}))
+                    .gap(px(if compact {4.}else{12.}))
                     .bg(gpui_color(p.chrome))
                     .border_t_1()
                     .border_color(ui::border(&p))
@@ -2040,7 +2176,7 @@ impl gpui::Render for WorkspaceView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
+                            .gap(px(if compact {4.}else{12.}))
                             .flex_shrink_0()
                             .children(tunnel_chip)
                             .child({
@@ -2053,7 +2189,7 @@ impl gpui::Render for WorkspaceView {
                                         let palette = p.clone();
                                         move |_window, cx| {
                                             Tooltip::view(
-                                                t!("ws.open_workspace_hint"),
+                                                project_hint.clone(),
                                                 &palette,
                                                 cx,
                                             )
@@ -2072,6 +2208,7 @@ impl gpui::Render for WorkspaceView {
                                         div()
                                             .text_xs()
                                             .text_color(tint)
+                                            .max_w(px((width*0.27).min(330.))).truncate()
                                             .child(SharedString::from(workspace_name)),
                                     )
                                     .on_mouse_down(
@@ -2085,13 +2222,13 @@ impl gpui::Render for WorkspaceView {
                                     .items_center()
                                     .gap_1()
                                     .child(ui::icon(Icon::GitBranch, icon_size::SM, ui::muted(&p)))
-                                    .child(SharedString::from(git_branch_label)),
+                                    .child(div().max_w(px((width*0.17).min(190.))).truncate().child(SharedString::from(git_branch_label))),
                             )
                             .child(
                                 div()
                                     .text_color(gpui_color(status_color(&p, ai_status)))
                                     .child(
-                                        tf!("ws.ai_status", "status" => status_label(ai_status)),
+                                        if compact{status_label(ai_status).to_string()}else{tf!("ws.ai_status", "status" => status_label(ai_status)).to_string()},
                                     ),
                             )
                             .when(ai_tools_running > 0, |row| {
@@ -2100,8 +2237,8 @@ impl gpui::Render for WorkspaceView {
                                     "count" => ai_tools_running
                                 ))
                             })
-                            .when_some(preview_url, |row, url| {
-                                let label = tf!("ws.open_web_preview", "url" => url.clone());
+                            .when_some(preview_url.filter(|_|width>=960.), |row, url| {
+                                let label = tf!("ws.open_web_preview", "url" => url.chars().take(30).collect::<String>());
                                 row.child(
                                     ui::button(
                                         "open-detected-preview",
@@ -2177,5 +2314,6 @@ impl gpui::Render for WorkspaceView {
             .children(new_tab_menu)
             .children(shell_menu)
             .children(pane_context_menu)
+            .children(self.command_history(window,cx))
     }
 }

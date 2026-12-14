@@ -30,6 +30,10 @@ pub struct EditProposalSummary {
     pub path: String,
     pub baseline_digest: String,
     pub hunk_ids: Vec<usize>,
+    /// Exact ranges in the generated patch, including the file header separately.
+    /// Never guess an approval ID from displayed (potentially hostile) source text.
+    #[serde(default)]
+    pub hunk_ranges: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
     pub patch: String,
 }
 
@@ -486,6 +490,7 @@ impl ToolExecutor {
         let mut hunk_ids = Vec::new();
         let mut patch = String::new();
         let mut next_hunk_id = 0usize;
+        let mut hunk_ranges = Vec::new();
         for args in arguments {
             let path = self.path_arg(args, "path", true)?;
             self.check_path("write_file", &path, Direction::Write)?;
@@ -501,8 +506,22 @@ impl ToolExecutor {
                 hunk_ids.push(next_hunk_id);
                 next_hunk_id += 1;
             }
+            let header = patch.len();
             patch.push_str(&format!("--- {}\n+++ {}\n", path.display(), path.display()));
-            patch.push_str(&render_unified(&old, &hunks));
+            let body = patch.len();
+            let file_patch = render_unified(&old, &hunks);
+            let mut boundaries = vec![body];
+            boundaries.extend(
+                file_patch
+                    .match_indices("\n@@ -")
+                    .map(|(i, _)| body + i + 1),
+            );
+            patch.push_str(&file_patch);
+            boundaries.push(patch.len());
+            if !hunks.is_empty() {
+                debug_assert_eq!(boundaries.len() - 1, hunks.len());
+                hunk_ranges.extend(boundaries.windows(2).map(|r| (header..body, r[0]..r[1])));
+            }
             files.push(ProposedFile { path, old, hunks });
         }
         let path = if files.len() == 1 {
@@ -520,6 +539,7 @@ impl ToolExecutor {
             path,
             baseline_digest,
             hunk_ids,
+            hunk_ranges,
             patch,
         };
         self.proposals
@@ -1279,6 +1299,63 @@ mod tests {
             .accept_edit(&summary.id, &summary.hunk_ids)
             .unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn review_fixture_check() {
+        let Some(dir) = std::env::var_os("TERMIOR_REVIEW_TEST_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let a = std::fs::read_to_string(dir.join("a.rs")).unwrap();
+        assert!(
+            a.starts_with("ok\n") && a.contains("line 28\n"),
+            "unexpected first file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.rs")).unwrap(),
+            "fixed\n"
+        );
+    }
+
+    #[test]
+    fn review_two_files_three_hunks_applies_only_approved_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(dir.path().join("a.rs"), &old).unwrap();
+        std::fs::write(dir.path().join("b.rs"), "bad\n").unwrap();
+        let executor = executor(dir.path());
+        let rerun = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("review_fixture_check")
+                .env("TERMIOR_REVIEW_TEST_DIR", dir.path())
+                .output()
+                .unwrap()
+        };
+        let failed = rerun();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stdout).contains("unexpected first file"));
+        let summary:EditProposalSummary=serde_json::from_str(&executor.propose_write_batch(&[
+            serde_json::json!({"path":"a.rs","content":old.replace("line 0\n","ok\n").replace("line 28\n","rejected\n")}),
+            serde_json::json!({"path":"b.rs","content":"fixed\n"})
+        ]).unwrap()).unwrap();
+        assert_eq!(summary.hunk_ids, vec![0, 1, 2]);
+        assert_eq!(summary.hunk_ranges.len(), 3);
+        let (header, patch) = &summary.hunk_ranges[2];
+        assert!(summary.patch[header.clone()].contains("b.rs"));
+        assert!(summary.patch[patch.clone()].contains("+fixed"));
+        executor.accept_edit(&summary.id, &[0, 2]).unwrap();
+        let passed = rerun();
+        assert!(passed.status.success());
+        assert!(String::from_utf8_lossy(&passed.stdout).contains("1 passed"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            old.replace("line 0\n", "ok\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.rs")).unwrap(),
+            "fixed\n"
+        );
     }
 
     #[test]

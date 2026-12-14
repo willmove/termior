@@ -77,6 +77,14 @@ pub struct TabState {
     /// Hide this terminal tab's pane area without stopping its sessions.
     #[serde(default)]
     pub terminal_hidden: bool,
+    /// A terminal tab may also contain file panes. None is an untitled
+    /// editor, an absent key inherits the original tab kind.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_panes: std::collections::BTreeMap<u64, Option<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_shell: Option<String>,
     pub layout: PaneLayout,
     /// View owners increment this for meaningful state changes; tab switching never does.
     pub state_generation: u64,
@@ -248,6 +256,9 @@ impl WorkspaceState {
             remote: None,
             private_terminal: kind == TabKind::Terminal && private,
             terminal_hidden: false,
+            file_panes: Default::default(),
+            wsl: None,
+            native_shell: None,
             layout: PaneLayout::new(),
             state_generation: 0,
         });
@@ -294,7 +305,9 @@ impl WorkspaceState {
             .position(|tab| tab.id == id)
             .ok_or(WorkspaceError::TabNotFound(id))?;
         if self.tabs[index].layout.panes().len() > 1 {
-            return Ok(Some(self.tabs[index].layout.close_focused()?));
+            let removed = self.tabs[index].layout.close_focused()?;
+            self.tabs[index].file_panes.remove(&removed.0);
+            return Ok(Some(removed));
         }
         self.tabs.remove(index);
         self.active = if self.tabs.is_empty() {
@@ -322,7 +335,9 @@ impl WorkspaceState {
             .position(|tab| tab.id == tab_id)
             .ok_or(WorkspaceError::TabNotFound(tab_id))?;
         if self.tabs[index].layout.panes().len() > 1 {
-            return Ok(Some(self.tabs[index].layout.close_pane(pane_id)?));
+            let removed = self.tabs[index].layout.close_pane(pane_id)?;
+            self.tabs[index].file_panes.remove(&removed.0);
+            return Ok(Some(removed));
         }
         self.tabs.remove(index);
         if self.active == Some(tab_id) {
@@ -346,7 +361,11 @@ impl WorkspaceState {
         let tab = self
             .active_tab_mut()
             .ok_or(WorkspaceError::TabNotFound(TabId(0)))?;
-        Ok(tab.layout.close_other_panes())
+        let removed = tab.layout.close_other_panes();
+        for pane in &removed {
+            tab.file_panes.remove(&pane.0);
+        }
+        Ok(removed)
     }
 
     pub fn set_active_cwd(&mut self, cwd: impl Into<PathBuf>) {

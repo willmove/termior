@@ -1093,6 +1093,7 @@ mod tests {
             path: "a.rs".into(),
             baseline_digest: "abc".into(),
             hunk_ids: vec![0, 1],
+            hunk_ranges: vec![],
             patch: String::new(),
         }
     }

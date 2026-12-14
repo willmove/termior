@@ -216,8 +216,10 @@ function script:__termior_MarkExit($e){ [Console]::Write([char]27 + \"]133;D;$e\
 # precmd: emit cwd + exit code + prompt-start, then input-end after prompt render.
 $__termior_OldPrompt = $function:prompt
 function global:prompt {
+    $termiorSuccess = $?
+    $termiorExit = if ($termiorSuccess) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
     __termior_Osc7
-    __termior_MarkExit $LASTEXITCODE
+    __termior_MarkExit $termiorExit
     __termior_MarkPrompt
     $out = if ($__termior_OldPrompt) { & $__termior_OldPrompt } else { \"PS> \" }
     __termior_MarkInput
@@ -342,10 +344,105 @@ pub fn cd_command(kind: ShellKind, wsl: bool, dir: &Path) -> String {
     }
 }
 
+/// Quote dropped paths as single arguments. Never produce a line terminator
+/// or a control byte, even for unusual Unix filenames.
+pub fn dropped_paths(kind: ShellKind, wsl: bool, paths: &[std::path::PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut args = Vec::new();
+    for path in paths {
+        let raw = path.to_str()?;
+        if raw.is_empty() || raw.chars().any(char::is_control) {
+            return None;
+        }
+        args.push(match kind {
+            ShellKind::Pwsh | ShellKind::PowerShell => format!("'{}'", raw.replace('\'', "''")),
+            ShellKind::Cmd if raw.contains(['"', '%', '!']) => return None,
+            ShellKind::Cmd => format!("\"{raw}\""),
+            _ => {
+                let path = if wsl {
+                    windows_to_wsl_path(path)
+                } else {
+                    posix_display_path(path)
+                };
+                let arg = if kind == ShellKind::Fish {
+                    path.replace('\\', "\\\\").replace('\'', "\\'")
+                } else {
+                    path.replace('\'', "'\\''")
+                };
+                format!("'{arg}'")
+            }
+        });
+    }
+    Some(args.join(" "))
+}
+
+#[cfg(test)]
+#[test]
+fn drop_quotes_arguments_without_submitting() {
+    let paths = vec![
+        std::path::PathBuf::from("D:\\my dir\\it's.txt"),
+        "a b".into(),
+    ];
+    assert_eq!(
+        dropped_paths(ShellKind::Pwsh, false, &paths).unwrap(),
+        "'D:\\my dir\\it''s.txt' 'a b'"
+    );
+    assert_eq!(
+        dropped_paths(ShellKind::Bash, true, &paths).unwrap(),
+        "'/mnt/d/my dir/it'\\''s.txt' 'a b'"
+    );
+    assert!(dropped_paths(ShellKind::Cmd, false, &["%x%".into()]).is_none());
+    assert!(dropped_paths(ShellKind::Bash, false, &["bad\nname".into()]).is_none());
+}
+
+/// Keep the distro and its Linux path together. An arbitrary network share
+/// must never select a shell or be interpreted as a local Linux project.
+pub fn wsl_project(path: &Path) -> Option<(String, String)> {
+    let path = path.to_str()?.replace('\\', "/");
+    let share = path
+        .strip_prefix("//?/UNC/")
+        .or_else(|| path.strip_prefix("//"))?;
+    let (host, rest) = share.split_once('/')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let (distro, relative) = rest.split_once('/').unwrap_or((rest, ""));
+    if distro.is_empty()
+        || distro.starts_with('-')
+        || distro == "."
+        || distro == ".."
+        || rest.chars().any(char::is_control)
+        || relative.split('/').any(|part| part == ".." || part == ".")
+    {
+        return None;
+    }
+    Some((distro.to_owned(), format!("/{relative}")))
+}
+
+#[test]
+fn wsl_shares_distinguish_distributions_and_keep_linux_case() {
+    assert_eq!(
+        wsl_project(Path::new(r"\\wsl.localhost\One\tmp\Demo")),
+        Some(("One".into(), "/tmp/Demo".into()))
+    );
+    assert_eq!(
+        wsl_project(Path::new(r"\\?\UNC\wsl$\Two\tmp\Demo")),
+        Some(("Two".into(), "/tmp/Demo".into()))
+    );
+    assert!(wsl_project(Path::new(r"\\server\One\tmp\Demo")).is_none());
+    assert!(wsl_project(Path::new("//wsl$/One/../Two")).is_none());
+    assert_eq!(windows_to_wsl_path(Path::new("//wsl$/Two/a b")), "/a b");
+}
+
 /// 把 Windows 路径（`C:\Users\foo`）转成 WSL 内可见的 `/mnt/c/Users/foo`。
 /// 已是正斜杠或不可转换的路径原样返回（保守降级，不致失败）。
 /// 纯字符串变换，与编译目标平台无关（盘符前缀本身即代表 Windows 语义）。
 pub fn windows_to_wsl_path(path: &Path) -> String {
+    if let Some((_, linux)) = wsl_project(path) {
+        return linux;
+    }
     let s = path.to_string_lossy();
     let bytes = s.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {

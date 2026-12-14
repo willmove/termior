@@ -581,6 +581,53 @@ mod tests {
     }
 
     #[test]
+    fn nested_project_keeps_its_branch_index_and_older_commits_separate() {
+        let (dir, auth, parent) = repo();
+        let nested = dir.path().join("child");
+        let raw = Repository::init(&nested).unwrap();
+        raw.set_head("refs/heads/nested").unwrap();
+        let sig = Signature::now("Test", "test@example.com").unwrap();
+        let tree = raw
+            .find_tree(raw.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let mut previous = None;
+        for n in 0..105 {
+            let parents: Vec<_> = previous.iter().collect();
+            let oid = raw
+                .commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    &format!("child-{n:03}"),
+                    &tree,
+                    &parents,
+                )
+                .unwrap();
+            previous = Some(raw.find_commit(oid).unwrap());
+        }
+        let child = GitRepository::open(&nested, &auth).unwrap();
+        assert_eq!(
+            child.branch_state().unwrap().name.as_deref(),
+            Some("nested")
+        );
+        assert_eq!(child.history(200, None).unwrap()[100].summary, "child-004");
+        assert_eq!(child.history(1, Some("child-000")).unwrap().len(), 1);
+        fs::write(nested.join("a.txt"), "child\n").unwrap();
+        child.stage_file("a.txt").unwrap();
+        assert!(child
+            .status()
+            .unwrap()
+            .iter()
+            .any(|f| f.group == ChangeGroup::Staged && f.path == "a.txt"));
+        assert!(parent
+            .status()
+            .unwrap()
+            .iter()
+            .all(|f| f.group != ChangeGroup::Staged));
+        assert_eq!(parent.history(200, None).unwrap().len(), 1);
+    }
+
+    #[test]
     fn unauthorized_repository_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         Repository::init(dir.path()).unwrap();

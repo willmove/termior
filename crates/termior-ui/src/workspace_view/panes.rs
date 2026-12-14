@@ -46,6 +46,9 @@ impl WorkspaceView {
         let Some(tab) = self.model.active_tab() else {
             return false;
         };
+        if !matches!(tab.kind, TabKind::Terminal | TabKind::Editor) {
+            return false;
+        }
         if tab
             .remote
             .as_ref()
@@ -126,6 +129,11 @@ impl WorkspaceView {
             return;
         };
         let kind = self.model.active_tab().map(|tab| tab.kind);
+        if kind == Some(TabKind::Editor) {
+            if let Some(tab) = self.model.active_tab_mut() {
+                tab.file_panes.insert(pane_id.0, None);
+            }
+        }
         let pane = match kind {
             Some(TabKind::Editor) => {
                 let (completer, completion_enabled) = self.completion_config();
@@ -347,6 +355,7 @@ impl WorkspaceView {
         // Some callers switch the model before activate_runtime. Track the view
         // owner separately so unfinished names never cross local/remote tabs.
         if self.explorer_view_tab != self.model.active {
+            self.history_terminal = None;
             self.explorer_view_tab = self.model.active;
             self.explorer_context_menu = None;
             self.ssh_context_menu = None;
@@ -379,7 +388,10 @@ impl WorkspaceView {
             return;
         }
         let project_dir = self.model.active_project_dir().to_path_buf();
-        if project_dir.is_dir() && self.explorer_requested_root != project_dir {
+        self.composer.update(cx, |composer, cx| {
+            composer.follow_project(&project_dir, &self.workspace_auth, cx)
+        });
+        if self.explorer_requested_root != project_dir {
             self.schedule_explorer_scan(project_dir, cx);
             self.refresh_vcs_data(cx);
         }
@@ -422,35 +434,19 @@ impl WorkspaceView {
         let active = self.model.active?;
         let tab = self.tabs.iter().find(|tab| tab.id == active)?;
         let focused = self.model.tab(active)?.layout.focused;
-        tab.panes
-            .get(&focused)
-            .and_then(|pane| match pane {
-                PaneContent::Terminal(entity) => Some(entity),
-                _ => None,
-            })
-            .or_else(|| {
-                tab.panes.values().find_map(|pane| match pane {
-                    PaneContent::Terminal(entity) => Some(entity),
-                    _ => None,
-                })
-            })
+        tab.panes.get(&focused).and_then(|pane| match pane {
+            PaneContent::Terminal(entity) => Some(entity),
+            _ => None,
+        })
     }
     pub(super) fn active_editor(&self) -> Option<&Entity<EditorView>> {
         let active = self.model.active?;
         let tab = self.tabs.iter().find(|tab| tab.id == active)?;
         let focused = self.model.tab(active)?.layout.focused;
-        tab.panes
-            .get(&focused)
-            .and_then(|pane| match pane {
-                PaneContent::Editor(entity) => Some(entity),
-                _ => None,
-            })
-            .or_else(|| {
-                tab.panes.values().find_map(|pane| match pane {
-                    PaneContent::Editor(entity) => Some(entity),
-                    _ => None,
-                })
-            })
+        tab.panes.get(&focused).and_then(|pane| match pane {
+            PaneContent::Editor(entity) => Some(entity),
+            _ => None,
+        })
     }
     fn focused_pane_content(&self) -> Option<&PaneContent> {
         let active = self.model.active?;
