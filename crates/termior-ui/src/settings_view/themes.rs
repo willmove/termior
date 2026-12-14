@@ -232,13 +232,10 @@ impl SettingsView {
                     selected,
                     &self.palette,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.select_pair_theme(slot, theme_id.clone(), cx);
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_pair_theme(slot, theme_id.clone(), cx);
+                }))
             }))
     }
 
@@ -277,13 +274,10 @@ impl SettingsView {
                         selected,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_app_theme(theme_id.clone(), cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_app_theme(theme_id.clone(), cx);
+                    }))
                 }))
         });
 
@@ -331,13 +325,10 @@ impl SettingsView {
                         selected,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_editor_theme(theme_id.clone(), cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_editor_theme(theme_id.clone(), cx);
+                    }))
                 }))
         });
 
@@ -373,13 +364,10 @@ impl SettingsView {
                             appearance == self.settings.appearance,
                             &self.palette,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.select_appearance(appearance, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select_appearance(appearance, cx);
+                        }))
                     }),
                 )
         });
@@ -397,13 +385,10 @@ impl SettingsView {
                         app_menu_open,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_select_menu(SelectMenu::ApplicationTheme, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_select_menu(SelectMenu::ApplicationTheme, cx);
+                    })),
                 )
                 .when_some(app_theme_menu, |select, menu| select.child(menu))
                 .into_any_element(),
@@ -419,13 +404,10 @@ impl SettingsView {
                         appearance_menu_open,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_select_menu(SelectMenu::Appearance, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_select_menu(SelectMenu::Appearance, cx);
+                    })),
                 )
                 .when_some(appearance_menu, |select, menu| select.child(menu))
                 .into_any_element(),
@@ -450,13 +432,10 @@ impl SettingsView {
                             light_menu_open,
                             &self.palette,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_select_menu(SelectMenu::LightTheme, cx);
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_select_menu(SelectMenu::LightTheme, cx);
+                        })),
                     )
                     .when_some(light_theme_menu, |select, menu| select.child(menu))
                     .child(
@@ -467,13 +446,10 @@ impl SettingsView {
                             dark_menu_open,
                             &self.palette,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_select_menu(SelectMenu::DarkTheme, cx);
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_select_menu(SelectMenu::DarkTheme, cx);
+                        })),
                     )
                     .when_some(dark_theme_menu, |select, menu| select.child(menu))
                     .into_any_element(),
@@ -492,13 +468,10 @@ impl SettingsView {
                         editor_menu_open,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_select_menu(SelectMenu::EditorTheme, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_select_menu(SelectMenu::EditorTheme, cx);
+                    })),
                 )
                 .when_some(editor_theme_menu, |select, menu| select.child(menu))
                 .into_any_element(),
@@ -509,17 +482,11 @@ impl SettingsView {
                 .gap_2()
                 .child(
                     Self::button(t!("settings.themes.import"), "import-theme", &self.palette)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.import_theme(cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.import_theme(cx))),
                 )
                 .child(
                     Self::button(t!("settings.themes.export"), "export-theme", &self.palette)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.export_theme(cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.export_theme(cx))),
                 )
                 .into_any_element(),
         );
@@ -551,10 +518,7 @@ impl SettingsView {
                                     "background-image",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.select_background(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.select_background(cx))),
                             )
                             .child(
                                 Self::button(
@@ -562,10 +526,7 @@ impl SettingsView {
                                     "background-clear",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.clear_background(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_background(cx))),
                             )
                             .into_any_element(),
                         self.edit_row(

@@ -94,6 +94,8 @@
   "composer.memory.title": "Agent Memory",
   "composer.memory.updated": "Memory {id} updated",
   "composer.message_agent": "Termior",
+  "composer.latest": "Jump to latest message",
+  "composer.prompt": "Write a message",
   "composer.message_you": "You",
   "composer.mode.auto_desc": "Approve gated tools manually",
   "composer.mode.backend_hint": "Approvals are requested by the external backend",

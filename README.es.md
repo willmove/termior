@@ -180,4 +180,4 @@ La interfaz se distribuye en siete idiomas: English, 简体中文, 繁體中文,
 
 ### Licencia
 
-El proyecto en sí está bajo la [MIT License](LICENSE). Las licencias de dependencias de terceros se auditan con `cargo deny --exclude termior check`; [LICENSE-APACHE](LICENSE-APACHE) existe únicamente para preservar los términos Apache-2.0 del upstream del `gpui_windows` vendored, y el árbol de dependencias upstream de GPUI se verifica por separado.
+El proyecto en sí está bajo la [MIT License](LICENSE). Las licencias de dependencias de terceros se auditan con `cargo deny --locked check`. [Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

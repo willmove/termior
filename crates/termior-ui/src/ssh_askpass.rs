@@ -142,21 +142,28 @@ pub fn run() -> ! {
         prompt,
         error.map(|e| format!("\n{e}")).unwrap_or_default()
     );
-    gpui_platform::application()
-        .with_assets(termior_ui_kit::IconAssets)
-        .run(move |cx| {
-            let bounds = Bounds::centered(None, size(px(600.), px(330.)), cx);
-            let _ = cx.open_window(
-                crate::app_identity::window_options(WindowBounds::Windowed(bounds)),
-                |window, cx| {
-                    let view = cx.new(|cx| crate::ssh_view::SshView::new_prompt(prompt, cx));
-                    window.set_window_title(&t!("askpass.window_title"));
-                    window.focus(&view.read(cx).focus_handle(cx), cx);
-                    window.on_window_should_close(cx, |_, _| std::process::exit(1));
-                    window.activate_window();
-                    view
-                },
-            );
-        });
+    crate::gpu::run_desktop(move |cx| {
+        let bounds = Bounds::centered(None, size(px(600.), px(330.)), cx);
+        crate::monospace_font::init_default(cx.text_system());
+        termior_ui_kit::init_with_monospace(cx, crate::monospace_font::default_family());
+        let opening = gpui::open_window(
+            crate::app_identity::window_options(WindowBounds::Windowed(bounds)),
+            cx,
+            move |window, cx| {
+                let view = cx.new(|cx| crate::ssh_view::SshView::new_prompt(prompt, cx));
+                window.set_window_title(&t!("askpass.window_title"));
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+                window.on_window_should_close(cx, |_, _| std::process::exit(1));
+                window.activate_window();
+                view
+            },
+        );
+        cx.spawn(async move |_| {
+            if opening.await.is_err() {
+                std::process::exit(1);
+            }
+        })
+        .detach();
+    });
     std::process::exit(1)
 }

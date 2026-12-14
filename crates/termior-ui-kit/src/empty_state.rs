@@ -5,17 +5,17 @@ use crate::{
     theme::{color, muted},
     tokens::{font_size, icon_size, space},
 };
-use gpui::{div, prelude::*, px, Div, IntoElement, SharedString};
+use gpui::component::{
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
+    label::Label,
+};
+use gpui::{prelude::*, px, IntoElement, SharedString};
 use termior_theme::ResolvedPalette;
 
 /// 居中空状态：可选图标、一句说明、可选次要说明，以及可选操作区（由调用方 `.child` 追加）。
-pub fn empty_state(p: &ResolvedPalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
+pub fn empty_state(p: &ResolvedPalette) -> Empty {
+    Empty::new()
         .size_full()
-        .items_center()
-        .justify_center()
         .gap(px(space::LG))
         .text_color(color(p.foreground))
 }
@@ -26,25 +26,30 @@ pub fn empty_state_message(
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
     p: &ResolvedPalette,
-) -> Div {
-    empty_state(p)
-        .child(icon(glyph, icon_size::LG, muted(p)))
-        .child(div().text_size(px(font_size::EMPHASIS)).child(title.into()))
-        .when_some(detail, |root, text| {
-            root.child(
-                div()
-                    .text_size(px(font_size::BODY))
-                    .text_color(muted(p))
-                    .child(text),
-            )
-        })
+) -> Empty {
+    let header = EmptyHeader::new()
+        .media(EmptyMedia::new().child(icon(glyph, icon_size::LG, muted(p))))
+        .title(
+            EmptyTitle::new()
+                .text_size(px(font_size::EMPHASIS))
+                .child(title.into()),
+        );
+    let header = match detail {
+        Some(text) => header.description(
+            EmptyDescription::new()
+                .text_size(px(font_size::BODY))
+                .text_color(muted(p))
+                .child(text),
+        ),
+        None => header,
+    };
+    empty_state(p).header(header)
 }
 
 /// 侧栏内的低调空提示（左对齐、不占满屏）。
 pub fn empty_hint(label: impl Into<SharedString>, p: &ResolvedPalette) -> impl IntoElement {
-    div()
+    Label::new(label)
         .p(px(space::MD))
         .text_size(px(font_size::BODY))
         .text_color(muted(p))
-        .child(label.into())
 }

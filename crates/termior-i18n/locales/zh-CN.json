@@ -94,6 +94,8 @@
   "composer.memory.title": "Agent 记忆",
   "composer.memory.updated": "记忆 {id} 已更新",
   "composer.message_agent": "Termior",
+  "composer.latest": "跳转到最新消息",
+  "composer.prompt": "输入消息",
   "composer.message_you": "你",
   "composer.mode.auto_desc": "手动批准门控工具",
   "composer.mode.backend_hint": "审批由外部后端发起",

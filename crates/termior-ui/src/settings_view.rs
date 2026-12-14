@@ -2,13 +2,10 @@ pub struct OpenSshManager;
 impl gpui::EventEmitter<OpenSshManager> for SettingsView {}
 
 use gpui::{
-    canvas, div, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle,
-    Focusable, Font, InputHandler, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, SharedString, StatefulInteractiveElement, TextRun, UTF16Selection,
-    WeakEntity, Window,
+    div, prelude::*, px, AnyElement, App, Context, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, SharedString, Window,
 };
 use std::{
-    ops::Range,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,7 +31,7 @@ use termior_theme::{
     resolve_active_palette, themes_for_native_appearance, NativeAppearance, ThemeLibrary,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum EditField {
     FontFamily,
     FontSize,
@@ -81,20 +78,8 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
     edit_field: Option<EditField>,
     draft: String,
-    cursor: usize,
-    /// 选区锚点（字符下标）。`None` 或与 cursor 重合时视为无选区；
-    /// 有值时选区为 anchor..cursor，方向由二者大小决定。
-    anchor: Option<usize>,
-    /// 鼠标拖拽划选的固定端（字符下标）；仅在按住左键拖拽期间有效。
-    drag_anchor: Option<usize>,
-    /// 当前编辑字段文本内容区的 bounds（paint 期由 canvas 记录，供鼠标命中测试）。
-    edit_bounds: Option<Bounds<Pixels>>,
-    /// 测量编辑文本用的字体；render 期从窗口环境样式捕获，
-    /// 保证与输入框实际渲染继承的字体一致。
-    edit_font: Font,
-    marked_text: String,
-    /// IME 候选窗锚点（编辑中文本字段的探针每帧刷新）。
-    ime_anchor: crate::ime_anchor::ImeAnchor,
+    inputs: std::collections::HashMap<EditField, gpui::component::input::AnyInputState>,
+    api_key_placeholder: String,
     credential_present: bool,
     /// 已输入但尚未写入钥匙串的 API key（需显式 Save API key）。
     pending_api_key: Option<String>,
@@ -126,7 +111,6 @@ pub struct SettingsView {
     discovered_shells: Vec<DiscoveredShell>,
     /// 内容区滚动容器句柄 + 拖拽滚动条状态（配置项多时右侧出现滚动条）。
     scroll: gpui::ScrollHandle,
-    dragging_scroll: bool,
     agent_usage: Option<DiskUsage>,
     agent_usage_error: Option<String>,
     cleanup_running: bool,
@@ -161,8 +145,7 @@ mod hooks_tests;
 #[cfg(test)]
 mod mcp_tests;
 
-use edit::SettingsInputHandler;
-use helpers::{bytes_to_mib, char_to_byte, on_off};
+use helpers::{bytes_to_mib, on_off};
 
 impl SettingsView {
     pub fn new(
@@ -173,6 +156,7 @@ impl SettingsView {
         on_theme_preview: Option<ThemePreviewCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
+        termior_ui_kit::init(cx);
         crate::updater::init(cx);
         let themes = data_dir
             .as_ref()
@@ -192,14 +176,8 @@ impl SettingsView {
             focus_handle: cx.focus_handle(),
             edit_field: None,
             draft: String::new(),
-            cursor: 0,
-            anchor: None,
-            drag_anchor: None,
-            edit_bounds: None,
-            edit_font: Font::default(),
-            marked_text: String::new(),
-            // IME 候选窗锚点（编辑中文本字段的探针每帧刷新）。
-            ime_anchor: crate::ime_anchor::ImeAnchor::new(),
+            inputs: Default::default(),
+            api_key_placeholder: String::new(),
             credential_present: false,
             pending_api_key: None,
             credential_drafts: Default::default(),
@@ -220,7 +198,6 @@ impl SettingsView {
             settings_dirty: false,
             discovered_shells: Vec::new(),
             scroll: gpui::ScrollHandle::new(),
-            dragging_scroll: false,
             agent_usage: None,
             agent_usage_error: None,
             cleanup_running: false,
@@ -260,6 +237,7 @@ impl SettingsView {
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.commit_edit();
         self.schedule_save_if_dirty(cx);
+        self.inputs.clear();
         self.page = page;
         self.select_menu = None;
         self.confirm_agent_removal = false;
@@ -329,21 +307,9 @@ impl Focusable for SettingsView {
 impl gpui::Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.palette = crate::ui::palette(cx);
-        // 捕获环境文本样式里的字体，鼠标命中测试用它做与渲染一致的文本测量。
-        let style = window.text_style();
-        self.edit_font = Font {
-            family: style.font_family.clone(),
-            weight: style.font_weight,
-            style: style.font_style,
-            features: style.font_features.clone(),
-            fallbacks: style.font_fallbacks.clone(),
-        };
+        self.prepare_inputs(window, cx);
         let p = self.palette.clone();
         let focus = self.focus_handle.clone();
-        let input_focus = focus.clone();
-        let handler = SettingsInputHandler {
-            view: cx.entity().downgrade(),
-        };
         let nav = [
             SettingsPage::General,
             SettingsPage::Models,
@@ -382,7 +348,7 @@ impl gpui::Render for SettingsView {
         });
         div()
             .track_focus(&focus)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -391,32 +357,10 @@ impl gpui::Render for SettingsView {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if this.dragging_scroll && e.pressed_button == Some(MouseButton::Left) {
-                    termior_ui_kit::scroll_to_pointer(&this.scroll, e.position.y);
-                    cx.notify();
-                } else {
-                    this.dragging_scroll = false;
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.dragging_scroll = false),
-            )
             .flex()
             .size_full()
             .bg(crate::ui::color(p.background))
             .text_color(crate::ui::color(p.foreground))
-            .child(
-                canvas(
-                    |bounds, _, _| bounds,
-                    move |_, _, window, cx| {
-                        window.handle_input(&input_focus, handler, cx);
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
             .child(
                 div()
                     .w(px(SETTINGS_NAV_WIDTH))
@@ -461,21 +405,10 @@ impl gpui::Render for SettingsView {
                                         ),
                                     ),
                             )
-                            .child(
-                                termior_ui_kit::scrollbar("settings-scrollbar", &self.scroll, &p)
-                                    .debug_selector(|| "settings-scrollbar".into())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                                            this.dragging_scroll = true;
-                                            termior_ui_kit::scroll_to_pointer(
-                                                &this.scroll,
-                                                e.position.y,
-                                            );
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
+                            .child(termior_ui_kit::scrollbar(
+                                "settings-scrollbar",
+                                &self.scroll,
+                            )),
                     )
                     .when(!self.status.is_empty(), |root| {
                         root.child(

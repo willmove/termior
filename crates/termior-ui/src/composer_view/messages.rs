@@ -140,26 +140,32 @@ impl ComposerView {
 
     pub(super) fn render_conversation(
         &mut self,
-        p: &ResolvedPalette,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> impl IntoElement + use<> {
+        use gpui::component::message_scroller::MessageScroller;
         // 工具结果按 call_id 并入发起它的 assistant 消息显示；找不到发起方的结果单独成块。
         let issued_calls: HashSet<&str> = self
             .history
             .iter()
             .flat_map(|message| message.tool_calls.iter().map(|call| call.id.as_str()))
             .collect();
-        let tool_results: HashMap<&str, &termior_ai::ToolResult> = self
+        let tool_results: HashMap<String, usize> = self
             .history
             .iter()
-            .filter_map(|message| message.tool_result.as_ref())
-            .map(|result| (result.call_id.as_str(), result))
+            .enumerate()
+            .filter_map(|(index, message)| {
+                message
+                    .tool_result
+                    .as_ref()
+                    .map(|result| (result.call_id.clone(), index))
+            })
             .collect();
         // 选区坐标以消息在会话中的序号分组：历史只追加，序号在流式更新间保持稳定。
         let conversation = self
             .history
             .iter()
-            .filter(|message| match message.role {
+            .enumerate()
+            .filter(|(_, message)| match message.role {
                 Role::User | Role::Assistant => true,
                 Role::Tool => message
                     .tool_result
@@ -167,13 +173,80 @@ impl ComposerView {
                     .is_some_and(|result| !issued_calls.contains(result.call_id.as_str())),
                 Role::System => false,
             })
-            .enumerate()
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let skipped = conversation
-            .len()
-            .saturating_sub(COMPOSER_RENDERED_MESSAGES);
+        self.selectable_texts.clear();
+        // A final row keeps approvals and edit decisions reachable even in a
+        // short panel. Append above it, preserving a reader's scroll anchor.
+        let count = conversation.len() + 1;
+        let tail = (
+            self.history.len(),
+            self.history.last().map_or(0, |m| m.content.len()),
+            self.expanded_tools.len(),
+            self.awaiting_plan_confirmation,
+        );
+        let changed = self.transcript_tail.replace(tail) != Some(tail);
+        let old = self.transcript.read(cx).item_count();
+        if count != old || changed {
+            self.transcript.update(cx, |state, cx| {
+                if old == 0 || count < old {
+                    state.reset(count, cx);
+                } else if count > old {
+                    state.append(count - old, cx);
+                }
+                if changed {
+                    state.remeasure_items(count.saturating_sub(3)..count, cx);
+                }
+            });
+        }
+        let view = cx.weak_entity();
+        MessageScroller::new(
+            "conversation",
+            self.transcript.clone(),
+            move |index, _, cx| {
+                view.update(cx, |this, cx| {
+                    let p = crate::ui::palette(cx);
+                    let Some(&source) = conversation.get(index) else {
+                        return gpui::component::v_flex()
+                            .px_3()
+                            .gap_2()
+                            .pb_1()
+                            .children(this.render_approval_card(&p, cx))
+                            .children(this.render_edit_review(&p, cx))
+                            .children(this.render_budget_resume(&p, cx))
+                            .children(this.render_plan_review(&p, cx))
+                            .into_any_element();
+                    };
+                    let Some(message) = this.history.get(source) else {
+                        return div().into_any_element();
+                    };
+                    let show_label = message.role == Role::User
+                        || index == 0
+                        || this
+                            .history
+                            .get(conversation[index - 1])
+                            .is_some_and(|m| m.role == Role::User);
+                    this.message_row(index, message, show_label, &tool_results, &p, cx)
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            },
+        )
+        .scrollbar(true)
+        .jump_button(true)
+        .with_jump_button_label(t!("composer.latest"))
+        .size_full()
+    }
+
+    fn message_row(
+        &self,
+        index: usize,
+        message: &Message,
+        show_label: bool,
+        tool_results: &HashMap<String, usize>,
+        p: &ResolvedPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let texts = self.selectable_texts.clone();
-        texts.clear();
         let selection = self.text_selection;
         let selection_background: Hsla = crate::ui::alpha(p.accent, 0.35).into();
         let tool_style = tool_blocks::ToolBlockStyle {
@@ -182,116 +255,106 @@ impl ComposerView {
             selection,
             selection_background,
         };
-        let messages = conversation
-            .iter()
-            .enumerate()
-            .skip(skipped)
-            .map(|(position, &(index, message))| {
-                let is_user = message.role == Role::User;
-                // 同一轮里连续的 Agent 输出（文本与工具调用）只在开头标一次名字。
-                let show_label = is_user
-                    || position == skipped
-                    || conversation[position - 1].1.role == Role::User;
-                let label = if is_user {
-                    t!("composer.message_you")
-                } else {
-                    t!("composer.message_agent")
-                };
-                let label_color = if is_user {
-                    crate::ui::muted(p)
-                } else {
-                    crate::ui::color(p.accent)
-                };
-                // Agent 回复按 Markdown 渲染（复用预览的 pulldown-cmark + GPUI
-                // 管线，见 SDD 依赖决策）；用户消息保持原样，避免输入里的
-                // *、# 等字符被误解析成格式。
-                let body = if is_user {
-                    // 整条消息作为一段多行文本，复制结果与原文一致；
-                    // 空消息用不断行空格占位，避免塌陷成零高度。
-                    let content = message.content.replace("\r\n", "\n");
-                    let content = if content.is_empty() {
-                        "\u{00A0}".to_owned()
-                    } else {
-                        content
-                    };
-                    Some(div().text_xs().cursor_text().children(texts.text(
-                        SegmentKey {
-                            group: index,
-                            seq: 0,
-                        },
-                        content.into(),
-                        None,
-                        Vec::new(),
-                        selection,
-                        selection_background,
-                    )))
-                } else if message.role == Role::Assistant
-                    && (message.tool_calls.is_empty() || !message.content.trim().is_empty())
-                {
-                    // 流式期间每个增量都会重渲染并重新解析；消息量已被
-                    // COMPOSER_RENDERED_MESSAGES 截断，解析成本可接受。
-                    let document = MarkdownDocument::parse(&message.content);
-                    let blocks = crate::markdown_render::render_selectable_blocks(
-                        &document,
-                        crate::markdown_render::Density::CHAT,
-                        &format!("composer-md-{index}"),
-                        p,
-                        crate::markdown_render::Selectable {
-                            texts: &texts,
-                            group: index,
-                            selection,
-                            background: selection_background,
-                        },
-                    );
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(0.0))
-                            .cursor_text()
-                            .text_size(px(crate::markdown_render::Density::CHAT.base))
-                            .line_height(relative(1.5))
-                            // 首个增量到达前内容为空，用占位空行维持行高。
-                            .when(blocks.is_empty(), |body| {
-                                body.child(SharedString::from("\u{00A0}"))
-                            })
-                            .children(blocks),
-                    )
-                } else {
-                    None
-                };
-                let tool_blocks = message
-                    .tool_calls
-                    .iter()
-                    .enumerate()
-                    .map(|(ordinal, call)| {
-                        let result = tool_results.get(call.id.as_str()).copied();
-                        self.tool_block(index, ordinal, call, result, &tool_style, cx)
-                    })
-                    .chain(message.tool_result.as_ref().map(|result| {
-                        let call = termior_ai::ToolCall {
-                            id: result.call_id.clone(),
-                            name: t!("composer.tool.result_label").to_string(),
-                            arguments: String::new(),
-                        };
-                        self.tool_block(index, 0, &call, Some(result), &tool_style, cx)
-                    }))
-                    .collect::<Vec<_>>();
+        let is_user = message.role == Role::User;
+        let label = if is_user {
+            t!("composer.message_you")
+        } else {
+            t!("composer.message_agent")
+        };
+        let label_color = if is_user {
+            crate::ui::muted(p)
+        } else {
+            crate::ui::color(p.accent)
+        };
+        // Agent 回复按 Markdown 渲染（复用预览的 pulldown-cmark + GPUI
+        // 管线，见 SDD 依赖决策）；用户消息保持原样，避免输入里的
+        // *、# 等字符被误解析成格式。
+        let body = if is_user {
+            // 整条消息作为一段多行文本，复制结果与原文一致；
+            // 空消息用不断行空格占位，避免塌陷成零高度。
+            let content = message.content.replace("\r\n", "\n");
+            let content = if content.is_empty() {
+                "\u{00A0}".to_owned()
+            } else {
+                content
+            };
+            Some(div().text_xs().cursor_text().children(texts.text(
+                SegmentKey {
+                    group: index,
+                    seq: 0,
+                },
+                content.into(),
+                None,
+                Vec::new(),
+                selection,
+                selection_background,
+            )))
+        } else if message.role == Role::Assistant
+            && (message.tool_calls.is_empty() || !message.content.trim().is_empty())
+        {
+            // Kit requests only visible rows and a small overscan.
+            let document = MarkdownDocument::parse(&message.content);
+            let blocks = crate::markdown_render::render_selectable_blocks(
+                &document,
+                crate::markdown_render::Density::CHAT,
+                &format!("composer-md-{index}"),
+                p,
+                crate::markdown_render::Selectable {
+                    texts: &texts,
+                    group: index,
+                    selection,
+                    background: selection_background,
+                },
+            );
+            Some(
                 div()
                     .flex()
                     .flex_col()
                     .min_w(px(0.0))
-                    .gap(px(2.0))
-                    .when(show_label, |item| {
-                        item.child(div().text_xs().text_color(label_color).child(label))
+                    .cursor_text()
+                    .text_size(px(crate::markdown_render::Density::CHAT.base))
+                    .line_height(relative(1.5))
+                    // 首个增量到达前内容为空，用占位空行维持行高。
+                    .when(blocks.is_empty(), |body| {
+                        body.child(SharedString::from("\u{00A0}"))
                     })
-                    .children(body)
-                    .children(tool_blocks)
+                    .children(blocks),
+            )
+        } else {
+            None
+        };
+        let tool_blocks = message
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(ordinal, call)| {
+                let result = tool_results
+                    .get(&call.id)
+                    .and_then(|i| self.history.get(*i))
+                    .and_then(|m| m.tool_result.as_ref());
+                self.tool_block(index, ordinal, call, result, &tool_style, cx)
             })
+            .chain(message.tool_result.as_ref().map(|result| {
+                let call = termior_ai::ToolCall {
+                    id: result.call_id.clone(),
+                    name: t!("composer.tool.result_label").to_string(),
+                    arguments: String::new(),
+                };
+                self.tool_block(index, 0, &call, Some(result), &tool_style, cx)
+            }))
             .collect::<Vec<_>>();
-        messages
-            .into_iter()
-            .map(IntoElement::into_any_element)
-            .collect()
+        div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .gap(px(2.0))
+            .px_3()
+            .pt_2()
+            .when(show_label, |item| {
+                item.child(div().text_xs().text_color(label_color).child(label))
+            })
+            .children(body)
+            .children(tool_blocks)
+            .into_any_element()
     }
 }

@@ -170,6 +170,7 @@ fn run_isolated(
     binary: PathBuf,
     data_dir: &std::path::Path,
 ) -> Result<RunPayload, String> {
+    let mut sys = System::new().map_err(|error| format!("initialize process sampler: {error}"))?;
     let launch = Instant::now();
     let mut cmd = Command::new(&binary);
     cmd.env("TERMIOR_NFR_MEASURE", "1");
@@ -203,11 +204,10 @@ fn run_isolated(
     });
 
     // 轮询 RSS：在 dwell 窗口内取最大物理内存作为常驻 RSS（NFR-04）。
-    let mut sys = System::new();
     let mut peak_rss_bytes: u64 = 0;
     let poll_deadline = Instant::now() + std::time::Duration::from_secs(args.dwell_secs);
     while Instant::now() < poll_deadline {
-        sys.refresh_processes(ProcessesToUpdate::All);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
         if let Some(proc_info) = sys.process(pid) {
             if proc_info.memory() > peak_rss_bytes {
                 peak_rss_bytes = proc_info.memory();

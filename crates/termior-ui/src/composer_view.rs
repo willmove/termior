@@ -2,14 +2,12 @@ use crate::text_selection::{SegmentKey, SelectableTexts, TextSelection};
 use crate::{ComposerDock, MAX_COMPOSER_HEIGHT, MIN_COMPOSER_HEIGHT};
 use futures::StreamExt;
 use gpui::{
-    canvas, div, prelude::*, px, relative, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem,
-    Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InputHandler,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, UTF16Selection, WeakEntity, Window,
+    canvas, div, prelude::*, px, relative, AnyElement, App, ClipboardEntry, ClipboardItem, Context,
+    DispatchPhase, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -191,9 +189,8 @@ impl TerminalContextProvider for LiveTerminalContext {
 pub struct ComposerView {
     draft: ComposerDraft,
     cursor: usize,
-    marked_text: String,
-    /// IME 候选窗锚点（输入行文本的探针每帧刷新）。
-    ime_anchor: crate::ime_anchor::ImeAnchor,
+    prompt: Option<gpui::Entity<gpui::component::input::TextareaState>>,
+    prompt_placeholder: String,
     focus_handle: FocusHandle,
     history: Vec<Message>,
     /// 提交模式（Auto/Plan/Yolo）；随会话持久化，见 FR-AGENT-11。
@@ -237,7 +234,8 @@ pub struct ComposerView {
     fill_workspace: bool,
     panel_height: f32,
     /// 会话消息区的滚动容器；贴底时跟随新输出自动下滚。
-    scroll_handle: ScrollHandle,
+    transcript: gpui::Entity<gpui::component::message_scroller::MessageScrollerState>,
+    transcript_tail: Option<(usize, usize, usize, bool)>,
     last_context_plan: Option<ContextPlan>,
     /// 当前展开的检查面板；同一时间至多一个，避免多个面板堆叠挤占对话区。
     open_center: Option<ComposerCenter>,
@@ -282,8 +280,6 @@ pub struct ComposerView {
     automation_disk_used: Option<u64>,
 }
 
-/// 消息区最多渲染的最近消息条数，超出部分丢弃以约束流式期间的重排成本。
-const COMPOSER_RENDERED_MESSAGES: usize = 50;
 /// 面板头高度。
 const COMPOSER_HEADER_HEIGHT: f32 = 28.0;
 /// compact（空对话、底部停靠）时的最小面板高度：面板头 + 两行输入区 + 状态行。

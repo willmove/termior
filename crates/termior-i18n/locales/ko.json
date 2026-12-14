@@ -94,6 +94,8 @@
   "composer.memory.title": "Agent 메모리",
   "composer.memory.updated": "메모리 {id} 업데이트됨",
   "composer.message_agent": "Termior",
+  "composer.latest": "최신 메시지로 이동",
+  "composer.prompt": "메시지 입력",
   "composer.message_you": "나",
   "composer.mode.auto_desc": "승인 필요 도구를 수동으로 승인",
   "composer.mode.backend_hint": "승인은 외부 백엔드에서 요청됩니다",

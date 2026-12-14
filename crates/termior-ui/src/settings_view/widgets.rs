@@ -40,7 +40,7 @@ impl SettingsView {
         label: impl Into<SharedString>,
         id: impl Into<gpui::ElementId>,
         p: &termior_theme::ResolvedPalette,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::component::button::Button {
         crate::ui::button(id, label, crate::ui::ButtonKind::Subtle, p)
             .px_3()
             .py_2()
@@ -53,39 +53,15 @@ impl SettingsView {
         id: impl Into<gpui::ElementId>,
         open: bool,
         p: &termior_theme::ResolvedPalette,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::component::button::Button {
         let label = label.into();
-        div()
-            .id(id)
-            .w(px(360.0))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(if open {
-                crate::ui::color(p.accent)
-            } else {
-                crate::ui::border(p)
-            })
-            .bg(crate::ui::color(p.elevated))
-            .text_sm()
-            .cursor_pointer()
-            .flex()
-            .items_center()
+        Self::button(value, id, p)
+            .w(px(360.))
             .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_color(crate::ui::muted(p)).child(label))
-                    .child(value.into()),
-            )
-            .child(if open { "▴" } else { "▾" })
-            .hover({
-                let wash = crate::ui::hover_wash(p);
-                move |style| style.bg(wash)
-            })
+            .accessibility_label(label.clone())
+            .aria_expanded(open)
+            .dropdown_caret(true)
+            .child(gpui::component::label::Label::new(label).text_color(crate::ui::muted(p)))
     }
 
     pub(super) fn select_option(
@@ -93,24 +69,15 @@ impl SettingsView {
         id: impl Into<gpui::ElementId>,
         selected: bool,
         p: &termior_theme::ResolvedPalette,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
+    ) -> gpui::component::list::ListItem {
+        gpui::component::list::ListItem::new(id)
+            .selected(selected)
+            .confirmed(selected)
             .w_full()
             .px_3()
             .py_2()
-            .rounded_sm()
             .text_sm()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(selected, |option| option.bg(crate::ui::selected_wash(p)))
-            .when(!selected, |option| {
-                let wash = crate::ui::hover_wash(p);
-                option.hover(move |style| style.bg(wash))
-            })
-            .child(if selected { "✓" } else { " " })
-            .child(label.into())
+            .text_color(crate::ui::color(p.foreground))
+            .child(gpui::component::label::Label::new(label))
     }
 }

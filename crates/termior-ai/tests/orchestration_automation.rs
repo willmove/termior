@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::{
@@ -459,15 +458,9 @@ fn local_schedule_handles_dst_gaps_and_overlaps_without_duplicates() {
         minute: 30,
         timezone: "America/New_York".into(),
     };
-    let utc = chrono::Utc;
-    let from = utc
-        .with_ymd_and_hms(2024, 3, 9, 0, 0, 0)
-        .unwrap()
-        .timestamp() as u64;
-    let to = utc
-        .with_ymd_and_hms(2024, 3, 12, 0, 0, 0)
-        .unwrap()
-        .timestamp() as u64;
+    let utc = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
+    let from = utc("2024-03-09T00:00:00Z");
+    let to = utc("2024-03-12T00:00:00Z");
     // March 10 02:30 does not exist because of the spring-forward gap.
     assert_eq!(
         AutomationEngine::default()
@@ -481,21 +474,14 @@ fn local_schedule_handles_dst_gaps_and_overlaps_without_duplicates() {
         minute: 30,
         timezone: "America/New_York".into(),
     };
-    let from = utc
-        .with_ymd_and_hms(2024, 11, 3, 0, 0, 0)
-        .unwrap()
-        .timestamp() as u64;
-    let to = utc
-        .with_ymd_and_hms(2024, 11, 4, 0, 0, 0)
-        .unwrap()
-        .timestamp() as u64;
+    let from = utc("2024-11-03T00:00:00Z");
+    let to = utc("2024-11-04T00:00:00Z");
+    let first = utc("2024-11-03T05:30:00Z");
     // The repeated local time produces one run, at the first occurrence.
-    assert_eq!(
-        AutomationEngine::default()
-            .catch_up_times(&auto, from, to)
-            .len(),
-        1
-    );
+    let engine = AutomationEngine::default();
+    assert_eq!(engine.catch_up_times(&auto, from, to), vec![first]);
+    assert!(engine.catch_up_times(&auto, first, to).is_empty());
+    assert!(engine.catch_up_times(&auto, first, u64::MAX).is_empty());
 }
 
 #[test]

@@ -1428,7 +1428,7 @@ fn random_token(len: usize) -> Result<String, BackendError> {
     let mut out = String::with_capacity(len);
     let mut bytes = [0u8; 64];
     while out.len() < len {
-        getrandom::getrandom(&mut bytes).map_err(|_| {
+        getrandom::fill(&mut bytes).map_err(|_| {
             BackendError::Unavailable("MCP authorization could not generate a random value".into())
         })?;
         for byte in bytes {

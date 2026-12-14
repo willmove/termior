@@ -307,7 +307,7 @@ fn restore_unix_mode(_path: &Path, _mode: Option<u32>) -> Result<(), CheckpointE
     Ok(())
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 #[derive(Debug, Error)]
 pub enum CheckpointError {

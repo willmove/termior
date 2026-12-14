@@ -228,7 +228,7 @@ impl WorkspaceView {
             }
         }
         self.command_mode = CommandMode::Browse;
-        self.command_marked_text.clear();
+        self.command_field = None;
         self.explorer_context_menu = Some(ExplorerContextMenu { target, position });
         window.focus(&self.focus_handle, cx);
         cx.notify();

@@ -1296,7 +1296,7 @@ fn key_hash(key: &str) -> u64 {
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn is_racy(modified: Option<SystemTime>, hashed_at: SystemTime) -> bool {

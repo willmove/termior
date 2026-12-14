@@ -340,7 +340,7 @@ impl WorkspaceView {
             ) {
                 self.command_mode = CommandMode::Browse;
                 self.command_input.clear();
-                self.command_marked_text.clear();
+                self.command_field = None;
             }
         }
         if let Some((tab_id, profile, path)) = self.active_remote_explorer_context() {

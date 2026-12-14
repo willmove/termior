@@ -582,7 +582,7 @@ fn record_hash(
         previous,
         critical,
     ))?;
-    Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+    Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

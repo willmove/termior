@@ -10,8 +10,8 @@
 
 use std::hint::black_box;
 
-use alacritty_terminal::vte::ansi::{Processor as VteProcessor, StdSyncHandler};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use termior_terminal::TerminalParser;
 
 use termior_bench::vte_harness::{new_term, synthetic_pty_output};
 
@@ -26,7 +26,7 @@ fn bench_throughput(criterion: &mut Criterion) {
             |b, bytes| {
                 b.iter(|| {
                     let mut term = new_term();
-                    let mut processor = VteProcessor::<StdSyncHandler>::default();
+                    let mut processor = TerminalParser::default();
                     processor.advance(black_box(&mut term), black_box(bytes));
                 });
             },

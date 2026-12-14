@@ -82,7 +82,10 @@ switch ($Platform) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "assets/icons/termior.ico") -Destination $stage
         $archive = Join-Path $distRoot "$artifactName.zip"
         if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-        Compress-Archive -LiteralPath $stage -DestinationPath $archive -CompressionLevel Optimal
+        # Retain the enclosing folder and standard Deflate ZIP compatibility.
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage, $archive, [System.IO.Compression.CompressionLevel]::SmallestSize, $true
+        )
         Assert-SizeAndChecksum -Path $archive -MaxMiB $MaxArchiveMiB
         $iscc = Find-Iscc
         if (-not $iscc) {

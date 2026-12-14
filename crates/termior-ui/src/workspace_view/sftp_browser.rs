@@ -2,6 +2,7 @@
 //! persistent SFTP client; transfers retain the existing cancellable PTY jobs.
 use super::helpers::{explorer_icon, gpui_color, remote_icon_kind};
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 use termior_ssh::{Connection, Profile, SessionKind, Transfer};
 
 pub(super) fn is_browser_connection(connection: &Connection) -> bool {
@@ -28,8 +29,8 @@ async fn apply_profiles_mutation(
     })();
     let _ = workspace.update(cx, |this, cx| {
         this.reload_ssh_profiles();
-        if let Some(handle) = this.ssh_manager_window {
-            let _ = handle.update(cx, |view, _, cx| view.refresh_saved_profiles(cx));
+        if let Some(handle) = &this.ssh_manager_window {
+            handle.update(cx, |view, cx| view.refresh_saved_profiles(cx));
         }
         this.command_message = Some(result.map(|_| message).unwrap_or_else(|e| e));
         cx.notify();
@@ -454,9 +455,10 @@ impl WorkspaceView {
                                         2 | 3 => {
                                             this.ssh_context_menu = None;
                                             this.open_ssh_manager(window, cx);
-                                            if let Some(handle) = this.ssh_manager_window {
-                                                let _ = handle.update(cx, |view, _, cx| {
-                                                    view.edit_saved(&profile.name, index == 2, cx)
+                                            if let Some(handle) = &this.ssh_manager_window {
+                                                let name = profile.name.clone();
+                                                handle.update(cx, move |view, cx| {
+                                                    view.edit_saved(&name, index == 2, cx)
                                                 });
                                             }
                                         }
@@ -821,8 +823,8 @@ impl WorkspaceView {
             })();
             let _ = workspace.update(cx, |this, cx| {
                 this.reload_ssh_profiles();
-                if let Some(handle) = this.ssh_manager_window {
-                    let _ = handle.update(cx, |view, _, cx| view.refresh_saved_profiles(cx));
+                if let Some(handle) = &this.ssh_manager_window {
+                    handle.update(cx, |view, cx| view.refresh_saved_profiles(cx));
                 }
                 this.ssh_selected = None;
                 this.command_message = Some(
@@ -1515,22 +1517,7 @@ impl WorkspaceView {
                     .child(t!("sftp.disconnected_hint")),
             );
         }
-        if self.command_mode != CommandMode::Browse {
-            browser = browser.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_1()
-                    .border_color(gpui_color(self.palette.accent))
-                    .text_sm()
-                    .child(tf!(
-                        "sftp.command_bar",
-                        "label" => self.command_mode.label(),
-                        "input" => self.command_input,
-                        "marked" => self.command_marked_text
-                    )),
-            );
-        }
+        browser = browser.children(self.command_bar());
         if let Some(message) = &self.command_message {
             browser = browser.child(div().px_2().text_xs().child(message.clone()));
         }
@@ -1546,7 +1533,7 @@ impl WorkspaceView {
         let mut transfers = div()
             .id("sftp-transfer-summary")
             .max_h(px(100.))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .flex_shrink_0();
         for id in state
             .transfers
@@ -1785,7 +1772,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| workspace(cx, root.path().to_path_buf()));
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let bounds = cx.debug_bounds("ssh-saved-0").unwrap();
         cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::default());
@@ -1818,7 +1805,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, cx| workspace(cx, root.path().to_path_buf()));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let bounds = cx.debug_bounds("ssh-saved-0").unwrap();
         cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
@@ -1862,7 +1849,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let ungrouped = cx.debug_bounds("ssh-saved-0").unwrap();
         let empty = cx.debug_bounds("ssh-group-0").expect("空分组也要渲染表头");
@@ -1889,13 +1876,13 @@ mod tests {
         });
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(cx.debug_bounds("ssh-saved-1").is_some());
         let header = cx.debug_bounds("ssh-group-0").unwrap().center();
         cx.simulate_mouse_down(header, MouseButton::Left, Modifiers::default());
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         view.update(cx, |v, _| {
             assert!(v.ssh_collapsed_groups.contains("Web"));
@@ -1907,7 +1894,7 @@ mod tests {
         assert!(cx.debug_bounds("ssh-group-0").is_some(), "折叠后表头保留");
         cx.simulate_mouse_down(header, MouseButton::Left, Modifiers::default());
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         assert!(cx.debug_bounds("ssh-saved-1").is_some(), "再次点击展开");
     }
@@ -1929,7 +1916,7 @@ mod tests {
             cx.add_window_view(|_, cx| disk_workspace(cx, root.path().to_path_buf(), profiles));
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let row = cx.debug_bounds("ssh-saved-0").unwrap().center();
         cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
@@ -1940,7 +1927,7 @@ mod tests {
             );
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let move_item = cx
             .debug_bounds("ssh-menu-item-4")
@@ -1954,7 +1941,7 @@ mod tests {
             );
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         // 目标 0 是「未分组」，1 是 Web。
         let web = cx.debug_bounds("ssh-group-target-1").unwrap().center();
@@ -1985,7 +1972,7 @@ mod tests {
             cx.add_window_view(|_, cx| disk_workspace(cx, root.path().to_path_buf(), profiles));
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let header = cx.debug_bounds("ssh-group-0").unwrap().center();
         cx.simulate_mouse_down(header, MouseButton::Right, Modifiers::default());
@@ -1993,7 +1980,7 @@ mod tests {
             assert_eq!(v.ssh_group_menu.as_ref().unwrap().name, "Web");
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let rename = cx.debug_bounds("ssh-group-action-0").unwrap().center();
         cx.simulate_mouse_down(rename, MouseButton::Left, Modifiers::default());
@@ -2013,12 +2000,12 @@ mod tests {
         });
         // 删除分组：成员归入未分组，分组本身消失。
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let header = cx.debug_bounds("ssh-group-0").unwrap().center();
         cx.simulate_mouse_down(header, MouseButton::Right, Modifiers::default());
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let delete = cx.debug_bounds("ssh-group-action-1").unwrap().center();
         cx.simulate_mouse_down(delete, MouseButton::Left, Modifiers::default());
@@ -2051,7 +2038,7 @@ mod tests {
             cx.add_window_view(|_, cx| disk_workspace(cx, root.path().to_path_buf(), profiles));
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let button = cx.debug_bounds("ssh-new-group").unwrap().center();
         cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
@@ -2084,7 +2071,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let local = cx.debug_bounds("sftp-local-files").unwrap();
         let remote = cx.debug_bounds("sftp-remote-pane").unwrap();
@@ -2162,7 +2149,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let local_file = cx.debug_bounds("sftp-local-file-1").unwrap().center();
         let remote_folder = cx.debug_bounds("remote-file-/folder").unwrap().center();
@@ -2187,7 +2174,7 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         let remote_file = cx.debug_bounds("remote-file-/file.txt").unwrap().center();
         let local_folder = cx.debug_bounds("sftp-local-file-0").unwrap().center();

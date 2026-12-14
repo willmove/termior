@@ -59,6 +59,8 @@ jobs:
           command -v sshd
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
 
       # Cargo registry and build cache. The action used to be spelled
       # "Swatinin/rust-cache", which is not the name of the repository:

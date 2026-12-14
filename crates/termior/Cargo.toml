@@ -4,24 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 
 # GPUI 入口 crate（spec §5.2：入口、窗口、全局 keymap、装配）。
 # 视图层在 `termior-ui` crate；本 crate 只做进程装配、smoke/NFR 探针与崩溃日志。
-# gpui / gpui_platform 锁定到与已验证编译通过的同一 zed rev。
 [dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "3565c49" }
-# gpui_platform 的 default features 为空，且它以 default-features = false 依赖 gpui_linux；
-# 不显式打开 wayland / x11 时，Linux 下 current_platform() 会走到 unreachable!() 而 panic。
-# 这两个 feature 在非 Linux 目标上是空操作（gpui_linux 仅为 Linux target 依赖），与 zed 自身一致。
-# macOS 必须启用 font-kit，否则 GPUI 使用 NoopTextSystem，窗口有控件却没有文字。
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "3565c49", features = ["font-kit", "wayland", "x11"] }
+gpui = { workspace = true }
 termior-ui = { workspace = true }
 termior-ui-kit = { workspace = true }
 termior-i18n = { workspace = true }
 termior-store = { workspace = true }
 serde_json = { workspace = true }
-rfd = "0.17.2"
+rfd.workspace = true
 env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.101", features = ["Win32_Graphics_Gdi"] }
 
 [build-dependencies]
 winresource = "0.1"

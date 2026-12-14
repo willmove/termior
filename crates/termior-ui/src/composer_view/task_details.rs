@@ -341,13 +341,12 @@ impl ComposerView {
                                     crate::ui::ButtonKind::Subtle,
                                     p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.take_over_terminal(&take_id, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             )
                         })
                         .when(can_hand_back, |actions| {
@@ -358,13 +357,12 @@ impl ComposerView {
                                     crate::ui::ButtonKind::Primary,
                                     p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.hand_back_terminal(&back_id, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             )
                         }),
                 )

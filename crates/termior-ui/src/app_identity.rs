@@ -1,5 +1,5 @@
 use gpui::{point, px, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions};
-use termior_ui_kit::{titlebar::MACOS_TRAFFIC_LIGHT_INSET, tokens::height};
+use termior_ui_kit::tokens::height;
 
 pub(crate) const APP_ID: &str = termior_store::paths::BUNDLE_ID;
 
@@ -22,8 +22,8 @@ pub fn main_window_options(bounds: WindowBounds) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Termior".into()),
             appears_transparent: true,
-            // Vertically centre the traffic lights in our titlebar row; the horizontal
-            // offset matches `MACOS_TRAFFIC_LIGHT_INSET`, which reserves the space.
+            // Keep the native controls centred in our row. Kit reserves
+            // their horizontal space, including changes in fullscreen.
             traffic_light_position: Some(point(px(12.0), px((height::TITLE_BAR - 16.0) / 2.0))),
         }),
         window_decorations: Some(WindowDecorations::Client),
@@ -36,15 +36,6 @@ pub fn main_window_options(bounds: WindowBounds) -> WindowOptions {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..window_options(bounds)
-    }
-}
-
-/// Left inset the titlebar content needs so it clears the macOS traffic lights.
-pub(crate) const fn titlebar_leading_inset() -> f32 {
-    if cfg!(target_os = "macos") {
-        MACOS_TRAFFIC_LIGHT_INSET
-    } else {
-        0.0
     }
 }
 

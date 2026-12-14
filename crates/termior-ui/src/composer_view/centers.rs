@@ -191,7 +191,7 @@ impl ComposerView {
         disk_used: u64,
         cx: &mut Context<Self>,
     ) -> Vec<AutomationRun> {
-        self.automation_disk_used = Some(disk_used);
+        let disk_changed = self.automation_disk_used.replace(disk_used) != Some(disk_used);
         let Some(data_dir) = self.data_dir.clone() else {
             return Vec::new();
         };
@@ -220,8 +220,15 @@ impl ComposerView {
                 Vec::new()
             }
         };
+        // The toolbar only shows the rule count. The scheduler also persists
+        // its polling clock, which should not invalidate a hidden panel.
+        let count_changed = self.automations.automations.len() != manager.store.automations.len();
+        let panel_changed = self.center_open(ComposerCenter::Automations)
+            && (disk_changed || self.automations != manager.store);
         self.automations = manager.store;
-        cx.notify();
+        if count_changed || panel_changed {
+            cx.notify();
+        }
         claimed
     }
 
@@ -1333,4 +1340,34 @@ async fn execute_claimed_run(
     )
     .await;
     (run.run_id, outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{FutureExt, StreamExt};
+
+    #[test]
+    fn automation_poll_only_invalidates_visible_changes() {
+        let mut cx = gpui::TestAppContext::single();
+        let directory = tempfile::tempdir().unwrap();
+        let composer = cx.new(ComposerView::new);
+        composer.update(&mut cx, |view, _| {
+            view.data_dir = Some(directory.path().to_path_buf());
+            view.automation_disk_budget = 64 << 20;
+        });
+        let mut notifications = cx.notifications(&composer);
+        let mut poll = |used, open: bool| {
+            composer.update(&mut cx, |view, cx| {
+                view.open_center = open.then_some(ComposerCenter::Automations);
+                assert!(view.claim_automation_runs(used, cx).is_empty());
+            });
+            notifications.next().now_or_never().is_some()
+        };
+
+        assert!(!poll(0, false));
+        assert!(!poll(1 << 20, false));
+        assert!(poll(2 << 20, true));
+        assert!(!poll(2 << 20, true));
+    }
 }

@@ -48,23 +48,18 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .child(
-                Self::button(
-                    tf!(
+                gpui::component::switch::Switch::new("automatic-updates")
+                    .checked(self.settings.automatic_updates)
+                    .label(tf!(
                         "settings.about.automatic_updates",
                         "state" => on_off(self.settings.automatic_updates)
-                    ),
-                    "automatic-updates",
-                    &self.palette,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    ))
+                    .on_change(cx.listener(|this, _, _, cx| {
                         this.settings.automatic_updates = !this.settings.automatic_updates;
                         crate::updater::set_enabled(this.settings.automatic_updates, cx);
                         this.schedule_save(cx);
                         cx.notify();
-                    }),
-                ),
+                    })),
             )
             .child(div().text_sm().child(state.status.clone()))
             .when_some(state.progress.as_ref(), |view, progress| {
@@ -89,18 +84,9 @@ impl SettingsView {
                         .flex_col()
                         .gap_1()
                         .child(
-                            div()
-                                .h(px(6.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(crate::ui::border(&self.palette))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(progress.fraction()))
-                                        .rounded_full()
-                                        .bg(crate::ui::color(self.palette.accent)),
-                                ),
+                            gpui::component::progress::Progress::new("updater-download")
+                                .accessibility_label(detail.clone())
+                                .value(100. * progress.fraction()),
                         )
                         .child(
                             div()
@@ -127,18 +113,15 @@ impl SettingsView {
                         "check-update",
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_, _, _, cx| {
-                            crate::updater::entity(cx).update(cx, |updater, cx| {
-                                if ready {
-                                    updater.install(cx);
-                                } else {
-                                    updater.check(cx);
-                                }
-                            });
-                        }),
-                    ),
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::updater::entity(cx).update(cx, |updater, cx| {
+                            if ready {
+                                updater.install(cx);
+                            } else {
+                                updater.check(cx);
+                            }
+                        });
+                    })),
                 )
             })
             .child(
@@ -147,27 +130,24 @@ impl SettingsView {
                     "release-downloads",
                     &self.palette,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.pending_tasks.push(cx.spawn(async move |this, cx| {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async {
-                                    termior_platform::open_external(
-                                        termior_platform::update::RELEASES_URL,
-                                    )
-                                })
-                                .await;
-                            if let Err(error) = result {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.status = error.to_string();
-                                    cx.notify();
-                                });
-                            }
-                        }));
-                    }),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pending_tasks.push(cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async {
+                                termior_platform::open_external(
+                                    termior_platform::update::RELEASES_URL,
+                                )
+                            })
+                            .await;
+                        if let Err(error) = result {
+                            let _ = this.update(cx, |this, cx| {
+                                this.status = error.to_string();
+                                cx.notify();
+                            });
+                        }
+                    }));
+                })),
             )
             .into_any_element()
     }

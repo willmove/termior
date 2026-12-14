@@ -94,6 +94,8 @@
   "composer.memory.title": "Agenten-Gedächtnis",
   "composer.memory.updated": "Gedächtniseintrag {id} aktualisiert",
   "composer.message_agent": "Termior",
+  "composer.latest": "Zur neuesten Nachricht",
+  "composer.prompt": "Nachricht eingeben",
   "composer.message_you": "Du",
   "composer.mode.auto_desc": "Genehmigungspflichtige Tools manuell genehmigen",
   "composer.mode.backend_hint": "Genehmigungen werden vom externen Backend angefordert",

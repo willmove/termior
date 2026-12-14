@@ -83,18 +83,24 @@ pub struct IconAssets;
 
 impl gpui::AssetSource for IconAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(EMBEDDED
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        if let Some((_, bytes)) = EMBEDDED.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
+        if path.starts_with("icons/ui/") {
+            return Ok(None);
+        }
+        gpui::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(EMBEDDED
-            .iter()
-            .filter(|(name, _)| name.starts_with(path))
-            .map(|(name, _)| SharedString::from(*name))
-            .collect())
+        let mut paths = gpui::assets::Assets.list(path)?;
+        paths.extend(
+            EMBEDDED
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
+        Ok(paths)
     }
 }
 

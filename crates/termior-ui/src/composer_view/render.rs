@@ -1,11 +1,14 @@
 //! Composer 面板骨架：标题栏、对话区装配与底部工具栏。
 
-use super::input::ComposerInputHandler;
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 
 impl Focusable for ComposerView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.prompt
+            .as_ref()
+            .map(|p| p.focus_handle(cx))
+            .unwrap_or_else(|| self.focus_handle.clone())
     }
 }
 
@@ -13,10 +16,6 @@ impl gpui::Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::ui::palette(cx);
         let focus = self.focus_handle.clone();
-        let input_focus = focus.clone();
-        let handler = ComposerInputHandler {
-            view: cx.entity().downgrade(),
-        };
         let external_backend =
             self.orchestrator.backend_choice == AgentBackendChoice::CodexAppServer;
         let environment_id = self
@@ -45,23 +44,16 @@ impl gpui::Render for ComposerView {
             });
         let environment_tooltip = self.environment_capability_line();
         let compact = self.is_compact();
+        // Preserve room for a message above the prompt on short bottom docks.
+        let center_cap = if self.dock == ComposerDock::Bottom && !self.fill_workspace {
+            let spare = (self.panel_height - 158.).max(24.);
+            gpui::Length::from(px(spare.min(self.panel_height * CENTER_DOCK_MAX_FRACTION)))
+        } else {
+            gpui::Length::from(relative(CENTER_DOCK_MAX_FRACTION))
+        };
         let placeholder = self.model_setup_placeholder();
         let show_status_row = placeholder.is_none() && !self.status.is_empty();
-        let placeholder_active = self.draft.input.is_empty() && placeholder.is_some();
-        // 占位态显示引导文案 + 光标；光标是文本内的 `|` 字符，随文本流布局。
-        let input_display = if placeholder_active {
-            format!("{}|", placeholder.unwrap_or_default())
-        } else {
-            self.display_input()
-        };
-        // 贴底时跟随新内容下滚；用户向上翻阅（离开底部）后不再强制滚动。
-        // offset/max 读取的是上一帧布局的值——判定略滞后一帧，对本场景足够。
-        let scroll_offset = self.scroll_handle.offset().y;
-        let scroll_max = self.scroll_handle.max_offset().y;
-        if scroll_max + scroll_offset <= px(8.0) {
-            self.scroll_handle.scroll_to_bottom();
-        }
-        let messages = self.render_conversation(&p, cx);
+        let messages = (!compact).then(|| self.render_conversation(cx));
         // 菜单与任务详情需要 &mut cx 注册监听，须在惰性的 chips 迭代器借用 cx 之前构建。
         let agent_menu = self.agent_menu_open.then(|| {
             self.agent_menu(
@@ -93,8 +85,6 @@ impl gpui::Render for ComposerView {
         let snippet_suggestions = self.render_snippet_suggestions(&p, cx);
         let todo_center = self.render_todo_center(&p, cx);
         let snippet_center = self.render_snippet_center(&p, cx);
-        let approval = self.render_approval_card(&p, cx);
-        let edit_review = self.render_edit_review(&p, cx);
         let context_inspector = self.render_context_inspector(&p, cx);
         let recovery_center = self.render_recovery_center(&p, cx);
         let automation_center = self.render_automation_center(&p, cx);
@@ -102,8 +92,6 @@ impl gpui::Render for ComposerView {
         let checkpoint_center = self.render_checkpoint_center(&p, cx);
         let skill_center = self.render_skill_center(&p, cx);
         let memory_center = self.render_memory_center(&p, cx);
-        let budget_resume = self.render_budget_resume(&p, cx);
-        let plan_review = self.render_plan_review(&p, cx);
         // 模式下拉菜单：浮在工具栏上方（面板底部附近），最后挂载以便盖住下层内容。
         // 锚定面板底缘而非光标位置——菜单向下展开会被 overflow_hidden 裁掉。
         // 偏移 = 工具栏行高（+ 状态行高度），行高变化时需同步这两个值。
@@ -166,7 +154,7 @@ impl gpui::Render for ComposerView {
             .or(task_tree_center)
             .or(recovery_center)
             .or(context_inspector);
-        let prompt_row = self.render_prompt_row(&p, window, placeholder_active, input_display);
+        let prompt_row = self.render_prompt_row(window, cx);
         let toolbar = self.render_toolbar(&p, cx);
         div()
             .flex()
@@ -189,7 +177,7 @@ impl gpui::Render for ComposerView {
             .bg(crate::ui::color(p.elevated))
             .text_color(crate::ui::color(p.foreground))
             .track_focus(&focus)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::handle_key_down))
             // 面板空白处点击收起模式下拉；chip 与菜单项各自 stop_propagation。
             .on_mouse_down(
                 MouseButton::Left,
@@ -458,8 +446,7 @@ impl gpui::Render for ComposerView {
                                             &p,
                                         )
                                         .debug_selector(|| "composer-dock".into())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        .on_click(
                                             cx.listener(|_, _, _, cx| {
                                                 cx.emit(ComposerDockToggle);
                                             }),
@@ -472,8 +459,7 @@ impl gpui::Render for ComposerView {
                                             t!("composer.hide_panel"),
                                             &p,
                                         )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        .on_click(
                                             cx.listener(|_, _, _, cx| {
                                                 cx.emit(ComposerCollapse);
                                             }),
@@ -482,16 +468,6 @@ impl gpui::Render for ComposerView {
                             ),
                     )
                     .child(self.capability_row("composer-environment-capabilities", &p)),
-            )
-            .child(
-                canvas(
-                    |bounds, _, _| bounds,
-                    move |_, _, window, cx| {
-                        window.handle_input(&input_focus, handler, cx);
-                    },
-                )
-                .absolute()
-                .size_full(),
             )
             .when(!compact, |root| {
                 // 消息与审批/评审卡片同属对话流，共享滚动区：面板调矮后
@@ -507,17 +483,8 @@ impl gpui::Render for ComposerView {
                         .flex_col()
                         .flex_1()
                         .min_h(px(0.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .px_3()
-                        .pt_2()
-                        .pb_1()
-                        .gap_2()
-                        .children(messages)
-                        .children(approval)
-                        .children(edit_review)
-                        .children(budget_resume)
-                        .children(plan_review),
+                        .overflow_hidden()
+                        .children(messages),
                 )
                 // 检查面板独立于对话流：限高并自带滚动，展开后最近的回复仍然可见。
                 .when_some(center_panel, |root, panel| {
@@ -528,7 +495,7 @@ impl gpui::Render for ComposerView {
                             .flex()
                             .flex_row()
                             .flex_none()
-                            .max_h(relative(CENTER_DOCK_MAX_FRACTION))
+                            .max_h(center_cap)
                             .mx_3()
                             .mb_1()
                             .gap_1()
@@ -537,7 +504,7 @@ impl gpui::Render for ComposerView {
                                     .id("composer-center-scroll")
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .overflow_y_scroll()
+                                    .overflow_y_scrollbar()
                                     .child(panel),
                             )
                             .child(
@@ -547,14 +514,13 @@ impl gpui::Render for ComposerView {
                                     t!("composer.close_center"),
                                     &p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.open_center = None;
                                         cx.notify();
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     )
                 })

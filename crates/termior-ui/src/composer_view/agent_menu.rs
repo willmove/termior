@@ -4,6 +4,7 @@
 //! 只获得 PTY、附件、diff 审阅与其 hook 显式上报的通知。
 
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 use termior_agent_host::{CliAgentProfile, CLI_AGENTS};
 use termior_theme::ResolvedPalette;
 
@@ -124,7 +125,7 @@ impl ComposerView {
             .bottom(px(bottom))
             .min_w(px(260.0))
             .max_h(px(360.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 div()
                     .flex()
@@ -149,24 +150,25 @@ impl ComposerView {
                                     AgentMenuChoice::Codex => "codex".to_owned(),
                                     AgentMenuChoice::Cli(index) => format!("cli-{index}"),
                                 };
-                                termior_ui_kit::menu_item(p, is_selected(choice), enabled)
-                                    .id(SharedString::from(format!("composer-agent-{id}")))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .text_xs()
-                                    .child(label)
-                                    .child(div().text_color(crate::ui::muted(p)).child(description))
-                                    .when(enabled, |item| {
-                                        item.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.choose_agent(choice, cx);
-                                            }),
-                                        )
-                                    })
-                                    .into_any_element()
+                                termior_ui_kit::menu_item(
+                                    SharedString::from(format!("composer-agent-{id}")),
+                                    p,
+                                    is_selected(choice),
+                                    enabled,
+                                )
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .text_xs()
+                                .child(label)
+                                .child(div().text_color(crate::ui::muted(p)).child(description))
+                                .when(enabled, |item| {
+                                    item.on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.choose_agent(choice, cx);
+                                    }))
+                                })
+                                .into_any_element()
                             },
                         ))
                     })),

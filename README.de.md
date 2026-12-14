@@ -64,8 +64,8 @@ Das neueste getaggte Release ist `v0.2.1`; die Workspace-Version steht in [Cargo
 
 ```text
 crates/
-  termior                  GPUI-Einstiegspunkt, App-Bootstrap und Desktop-Verdrahtung
-  termior-ui               GPUI-View-Schicht, persistenter Tab-/Sidebar-/Workspace-Zustand
+  termior                  GPUI Kit-Einstiegspunkt, App-Bootstrap und Desktop-Verdrahtung
+  termior-ui               GPUI Kit-View-Schicht, persistenter Tab-/Sidebar-/Workspace-Zustand
   termior-ui-kit           geteilte Controls, Pane-Layout und Suchmodelle
   termior-i18n             zur Compile-Zeit eingebettete Übersetzungstabellen und Locale-Fallback
   termior-terminal         PTY-Sitzungen, Prozesslebenszyklus und Byte-Brücke
@@ -180,4 +180,4 @@ Die Oberfläche wird in sieben Sprachen ausgeliefert: English, 简体中文, 繁
 
 ### Lizenz
 
-Das Projekt selbst steht unter der [MIT License](LICENSE). Lizenzen von Drittanbieter-Abhängigkeiten werden mit `cargo deny --exclude termior check` auditiert; [LICENSE-APACHE](LICENSE-APACHE) existiert ausschließlich, um die Upstream-Apache-2.0-Bedingungen des vendored `gpui_windows` zu bewahren; der Upstream-Abhängigkeitsbaum von GPUI wird separat verifiziert.
+Das Projekt selbst steht unter der [MIT License](LICENSE). Lizenzen von Drittanbieter-Abhängigkeiten werden mit `cargo deny --locked check` auditiert. [Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

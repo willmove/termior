@@ -55,7 +55,7 @@ RUN printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99no-ch
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ARG RUST_CHANNEL=1.98.1
+ARG RUST_CHANNEL=1.100.1
 ARG CARGO_DEB_VERSION=3.8.0
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
         | sh -s -- -y --default-toolchain "${RUST_CHANNEL}" --profile minimal --component rustfmt,clippy \

@@ -4,7 +4,13 @@
 
 每个 minor 发布窗口检查直接依赖、Rust 工具链和 GPUI revision。安全修复可提前处理。每次升级独立审查 Cargo.lock、许可与行为变化，运行相关 tests、clippy 和三平台桌面/NFR 门禁后再发布。
 
-Rust 固定在 `rust-toolchain.toml` 的 1.98.1；升级时同时更新 `clippy.toml` 的 `msrv`、CI 与贡献说明，不使用浮动 stable。GPUI 的所有引用和 vendored crate 必须来自同一 revision，遵循 ADR 0003。
+Rust 固定在 `rust-toolchain.toml` 的 1.100.1。升级时同步 `clippy.toml`、CI 和 Linux 镜像。按 [ADR 0008](../adr/0008-gpui-kit.md) 对齐 GPUI Kit、运行时与 [Linux 平台补丁](../../vendor/README.md)。本页带日期的旧记录仅说明当时的依赖图。
+
+## 2026 年 12 月 13 日桌面依赖升级
+
+GPUI Kit 0.13.0 使用 GPUI Pre 0.3.16。依赖解析回到 crates.io，移除旧 Zed Git 源及 Windows、sum_tree 补丁。更新 `notify`、`keyring`、`reqwest`、`sysinfo`、`tree-sitter` 及各语言解析器。本地自动化调度迁到 Jiff 1.1.1，保留 IANA 时区数据。NFR 工具只采样被测子进程。凭据通过 keyring 4 的 v1 接口访问系统后端。
+
+`notify 9` 引入的 `xxhash-rust 0.8.21` 使用 [Boost Software License 1.0](https://www.boost.org/LICENSE_1_0.txt)。许可配置按包处理，三平台声明包含该文本。libgit2-sys 使用内置 PCRE2，打包时读取 `deps/pcre2/LICENCE.md`。运行 `python packaging/release-notices.py <target>` 生成目标清单，Windows 上用文件传递 UTF-8 JSON。
 
 ## 发行资产许可核对（#64）
 

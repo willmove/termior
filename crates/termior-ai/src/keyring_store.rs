@@ -19,8 +19,8 @@ impl KeyringSecretStore {
         Self
     }
 
-    fn entry(&self, key: &str) -> Result<keyring::Entry, SecretStoreError> {
-        keyring::Entry::new(SERVICE, key).map_err(|e| SecretStoreError::Backend(e.to_string()))
+    fn entry(&self, key: &str) -> Result<keyring::v1::Entry, SecretStoreError> {
+        keyring::v1::Entry::new(SERVICE, key).map_err(|e| SecretStoreError::Backend(e.to_string()))
     }
 }
 
@@ -35,7 +35,7 @@ impl SecretStore for KeyringSecretStore {
         let entry = self.entry(key)?;
         match entry.get_password() {
             Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring::v1::Error::NoEntry) => Ok(None),
             Err(e) => Err(SecretStoreError::Backend(e.to_string())),
         }
     }
@@ -51,7 +51,7 @@ impl SecretStore for KeyringSecretStore {
         let entry = self.entry(key)?;
         match entry.delete_credential() {
             Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(keyring::v1::Error::NoEntry) => Ok(()),
             Err(e) => Err(SecretStoreError::Backend(e.to_string())),
         }
     }

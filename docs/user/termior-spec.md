@@ -1,7 +1,7 @@
 # Termior — 终端优先 AI 原生开发工作台（ADE）SDD 规格说明书
 
 > **版本**：v0.2 草案 · 2026-09
-> **架构基线**：Rust + GPUI（核心 UI 单进程原生 GPU 渲染；可选外部 Agent 以受管子进程运行，详见 ADR 0005；Web 预览统一交给系统浏览器，详见 ADR 0002）
+> **架构基线**：Rust + GPUI Kit（核心 UI 单进程原生 GPU 渲染；可选外部 Agent 以受管子进程运行，详见 ADR 0005；Web 预览统一交给系统浏览器，详见 ADR 0002）
 > **产品代号**：`Termior`（占位名，可全局替换；对应 bundle id、配置文件名、记忆文件名等均随之替换）
 
 ---
@@ -67,12 +67,12 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 
 | 领域 | Termior 方案 | 理由 / 备注 |
 |---|---|---|
-| 应用框架 | **GPUI**（zed-industries/gpui） | 单进程原生 GPU 渲染，使用 Entity/Context 构建事件驱动 UI |
-| UI 组件 | **GPUI + `Termior-ui-kit`（自建轻量控件）** | 不采用 gpui-component（ADR 0003）；通用控件与尺寸 token 落在 ui-kit，业务状态不得泄漏进控件层 |
+| 应用框架 | **GPUI Kit**（GPUI Pre 运行时） | 单进程原生 GPU 渲染，使用 Entity/Context 构建事件驱动 UI |
+| UI 组件 | **GPUI Component + `termior-ui-kit`** | 通过 Kit 使用组件，在内部适配主题、图标和控件语义，业务状态保留在各自模块 |
 | 应用状态 | GPUI `Entity`/`Context` 模型 | 每个子系统维护一个核心 Entity，通过事件更新状态 |
 | 终端仿真 | **alacritty_terminal**（VTE 解析 + 网格模型）+ GPUI 自绘 | 解析、网格状态和渲染职责清晰分离，兼顾性能与兼容性 |
 | PTY | **portable-pty** | 提供跨平台 PTY 抽象；Windows 侧补充 Job Object 与 ConPTY 串行化定制 |
-| 编辑器 | **ropey + tree-sitter** 自研 | 最大工作量项，按 6.3 分阶段交付；不依赖第三方 GPUI 编辑器组件 |
+| 编辑器 | **Kit Editor + ropey + tree-sitter** | Kit 负责排版、输入法、折叠和查找替换，Termior 管理文件、历史、语言和补全 |
 | AI SDK | **自研 Provider 抽象层**（reqwest + SSE 解析）+ 原生 Agent 循环 | 统一不同模型服务的流式消息、工具调用和错误语义 |
 | Agent 后端宿主 | **统一 `AgentBackend` 契约** + Codex app-server stdio 适配器 + ACP 适配器 | 把外部 Agent 的会话、Turn、事件、审批与终端能力映射为 Termior 领域模型；可选能力按握手协商，不解析 TUI 文本（ADR 0005） |
 | Agent 扩展 | **Agent Skills 兼容格式** + MCP client + 确定性 Hooks | Skills 描述工作方法，MCP 提供工具/数据，Hooks 在生命周期边界执行；三者不得混同或绕过安全策略 |
@@ -90,19 +90,15 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 | 文件图标 | 内嵌 SVG 资源 + Rust 侧 resolver | 图标集需确认许可后打包 |
 | Markdown 渲染 tab | pulldown-cmark + GPUI 渲染 | 同时服务 AI 消息渲染，避免为单一能力无条件扩大依赖面 |
 
-### 3.1 UI 控件层：不采用 gpui-component（ADR 0003）
+### 3.1 桌面控件与领域模型
 
-**决策**：不引入 gpui-component。通用桌面控件（Icon、IconButton、Tooltip、Input chrome、ListRow、Menu、EmptyState、尺寸 token 等）在内部 crate `Termior-ui-kit` 自建；除该 crate 外，业务 crate 只依赖 GPUI 与 ui-kit，禁止新增对 gpui-component 的依赖。
+按 [ADR 0008](../adr/0008-gpui-kit.md) 使用 GPUI Kit。桌面包通过工作区依赖 `gpui` 引入 `gpui-kit`，由同一套运行时提供窗口、组件、输入和渲染。每个窗口接入 Kit Root，应用初始化一次组件，主题切换时同步色板和语言。
 
-**权衡依据**：gpui-component 将其 gpui 钉在与本仓库不同的 Zed rev，而 Termior 已 vendor 并修补 `gpui_windows`（窗口关闭竞态等）。对齐意味着迁移 gpui rev、重打补丁并长期跟随其升级节奏，成本高于自建当前所需的薄控件面。详见 `docs/adr/0003-no-gpui-component.md`。
-
-**控件层职责边界**：
-
-- `Termior-ui-kit`：无业务状态的可复用控件与 token；可选 `gpui-kit` feature 隔离 GPUI。
-- 不得作为控件层状态边界：终端网格/PTY、最终代码编辑器与 AI diff、Workspace/Agent/会话、中央主题源模型、Web 预览（系统浏览器，ADR 0002）。
+- `termior-ui-kit` 适配图标、主题、通用控件与尺寸。关闭 `gpui-kit` feature 时仍可单测布局与搜索逻辑。
+- `termior-ui` 装配视图、承接 Kit 事件和领域操作。终端 PTY、编辑器缓冲、AI 审批、会话持久化、主题源和浏览器预览各自保留领域边界。
 - 不启用包含全部语法的 `tree-sitter-languages` 聚合 feature，只按实际支持语言逐项引入语法 crate。
 
-**版本与依赖纪律**：gpui 锁定确切 tag/rev；升级集中在显式升级窗口中进行。`cargo tree` 与产物体积报告进入 CI，新增 UI 依赖必须说明其 Release 体积、冷启动和空闲内存影响。
+工作区固定 Kit 的确切版本，并提交 Cargo.lock。升级时一起核对运行时版本、平台补丁与资源许可。`cargo tree` 与产物体积报告进入 CI，新增 UI 依赖必须说明其 Release 体积、冷启动和空闲内存影响。
 
 ---
 
@@ -139,7 +135,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 |---|---|---|
 | `Termior` | 入口、窗口、全局 keymap、装配 | 6.1 |
 | `Termior-ui` | tabs/panes、sidebar、statusbar、header、settings 窗口、composer 视图 | 6.1 / 6.10 / 6.15 |
-| `Termior-ui-kit` | 稳定的通用 UI 接口、Termior 主题 token 适配；唯一允许依赖 gpui-component 的 crate | 3.1 / 6.1 / 6.15 |
+| `Termior-ui-kit` | 稳定的通用 UI 接口、Termior 主题 token 适配；通过 GPUI Kit 提供共享组件 | 3.1 / 6.1 / 6.15 |
 | `Termior-terminal` | PTY 管理、alacritty_terminal 封装、shell integration 注入、渲染元素、agent_detect | 6.2 / 6.13 |
 | `Termior-editor` | rope 缓冲、tree-sitter 高亮、编辑器视图、Vim 层、AI diff 视图 | 6.3 |
 | `Termior-explorer` | 目录树、fs 索引、fuzzy、grep | 6.4 |
@@ -225,7 +221,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 
 **验收标准**：打开 5MB JSON 不卡顿（rope + 增量高亮 + 视口渲染）；AI 提议 5 个 hunk、接受 4 拒 1，落盘结果精确等于接受集；Vim `ciw`、`d2j`、可视块选择行为正确。
 
-**技术要点**：缓冲使用 `ropey`，高亮使用 `tree-sitter` 增量解析并仅渲染视口；diff 计算使用 `similar` crate（hunk 粒度）；Vim 层实现为 GPUI keymap context 状态机。最终编辑器必须直接基于 GPUI 自研；M2 早期若用 gpui-component 编辑器占位，只能封装在 `Termior-editor` 内部，且替换时保持对外 API 不变。
+**技术要点**：缓冲使用 `ropey`，高亮使用 `tree-sitter` 增量解析并仅渲染视口；diff 计算使用 `similar` crate（hunk 粒度）；Vim 层实现为 GPUI keymap context 状态机。Kit Editor 通过增量编辑事件同步 UTF-8 字节区间与缓冲区字符位置。Git 与 AI 复用 Kit Diff，分块操作以原始补丁及审批 ID 为准。
 
 ### 6.4 文件浏览器（FR-EXPL）
 
@@ -276,7 +272,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 | FR-THEME-04 | 自定义主题：基于任意预设在应用内改 token、保存并列展示；JSON 含 `native_appearance` 与单色板；支持导入/导出（旧双色板格式仍可导入） | P1 |
 | FR-THEME-05 | 背景图：任选图片，透明度滑杆（与背景色混合）+ 高斯模糊滑杆（模糊图片不糊前景）；作用于整窗最底层；图片解码一次缓存 | P2 |
 
-**技术要点**：Termior `Theme` + `NativeAppearance` 与全局 Entity 是唯一主题源，切换时广播重绘；`Termior-ui-kit` 把语义 token 映射到自研控件样式；不再做算法推导的浅色变体。背景模糊用离屏一次性高斯模糊缓存纹理，不做逐帧后处理。
+**技术要点**：Termior `Theme` + `NativeAppearance` 与全局 Entity 是唯一主题源，切换时广播重绘；`Termior-ui-kit` 把语义 token 映射到 Kit 主题及终端专用样式；不再做算法推导的浅色变体。背景模糊用离屏一次性高斯模糊缓存纹理，不做逐帧后处理。
 
 ### 6.8 通知（FR-NOTIF）
 
@@ -530,7 +526,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 | NFR-08 | 隐私 | 无遥测、无账号、离线可用（本地 Provider 路径全功能） |
 | NFR-09 | 许可 | 项目以 MIT 发布；所有第三方 crate、图标、字体与其他打包资产均需核验许可并保留必要声明 |
 | NFR-10 | 可测性 | 网格解析、diff/hunk、graph lane、deny-list、SSRF 判定、hooks 安装器均为纯函数/独立模块，单测覆盖率 ≥ 80% |
-| NFR-11 | UI 依赖预算 | 不引入 gpui-component（ADR 0003）；新增 UI 依赖须说明 Release 体积、冷启动与空闲 RSS 影响，并由 NFR-01/04/05 门禁把关；空闲零重绘见 NFR-03 |
+| NFR-11 | UI 依赖预算 | 按 ADR 0008 统一 Kit 运行时。升级记录 Release 体积、冷启动、键入回显、帧率和 RSS，按 NFR-01 至 NFR-05 验收 |
 | NFR-12 | Agent 可靠性 | 固定评测任务集的工具调用不丢失、不重复；所有完成状态均能追溯至验证证据或 unverified 原因 |
 | NFR-13 | 恢复 | 在等待审批、等待变更审阅、命令运行中三个位置模拟崩溃后，任务可重建为确定的等待状态或 unknown，绝不自动重放副作用 |
 | NFR-14 | 协议兼容 | 外部后端以录制 fixture + fake server 做协议回归；记录已验证版本及兼容范围，稳定 CLI 升级经协议握手接入，未知事件可保留且不导致宿主崩溃，可选能力缺省即禁用 |
@@ -543,7 +539,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 
 | 里程碑 | 范围 | 退出标准 |
 |---|---|---|
-| **M0 骨架** | macOS/Linux/Windows 三平台窗口、tab/pane 布局、sidebar/statusbar/header 空壳、主题引擎 + 2 套主题、settings 持久化与迁移框架；完成 3.1 的三组 UI 依赖基准 | 三平台均可启动且布局可交互、主题可热切换、设置重启后保留；gpui-component 满足 NFR-11，或已由 `Termior-ui-kit` 替换超预算组件并重新通过基准 |
+| **M0 骨架** | macOS/Linux/Windows 三平台窗口、tab/pane 布局、sidebar/statusbar/header 空壳、主题引擎 + 2 套主题、settings 持久化与迁移框架；完成 3.1 的 UI 依赖基准 | 三平台均可启动且布局可交互、主题可热切换、设置重启后保留；GPUI Kit 满足 NFR-11 |
 | **M1 终端 MVP** | FR-TERM 全量（P0 项）、shell integration、OSC 7/133 管线、分屏、行内搜索；Windows ConPTY、Job Object 与 pwsh/powershell/cmd 支持 | 三平台终端验收通过；vim/htop/tmux 或对应平台终端程序可用；6.2 验收标准全过 |
 | **M2 浏览器 + 编辑器基础** | FR-EXPL 全量、FR-EDIT-01/02/03、fuzzy/grep | 6.4 验收标准全过；大文件编辑流畅 |
 | **M3 AI 核心** | FR-PROV（P0）、FR-AGENT 全 P0、FR-EDIT-04（ai-diff）、FR-SESS-01/02、FR-SEC 全量 | 端到端：提问 → 工具调用 → 审批 → hunk 审阅 → 落盘；deny-list 与授权注册表红队用例全拦截 |
@@ -564,9 +560,9 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 | R1 | Windows 的 IME、ConPTY、Job Object 与系统集成可能出现平台特有回归 | Windows 与 macOS/Linux 同列 P0；CI 持续运行三平台构建、单测与关键交互验收，所有里程碑均以三平台通过为门槛 |
 | R2 | ~~wry 子 WebView 与 GPUI 合成的 z-order/焦点限制~~（已由 ADR 0002 移除内嵌 WebView 消解） | Web 预览改为系统浏览器打开（FR-PREV-03/04）；若未来重新引入内嵌后端，需重开本风险并恢复浮层规避策略 |
 | R3 | 自研编辑器工作量（最大不确定项） | 分阶段（6.3）；编辑器实现藏在 `Termior-editor` API 后 |
-| R4 | gpui 版本追踪与 API 波动 | 锁定确切 tag/rev，集中升级窗口；Windows 平台补丁维护在 vendor `gpui_windows` |
+| R4 | gpui 版本追踪与 API 波动 | 锁定 Kit 和 Cargo.lock，回归窗口关闭与 Linux 渲染路径，补丁见 `vendor/README.md` |
 | R5 | tokio 与 GPUI executor 双运行时桥接复杂度 | 统一封装 `spawn_net()` 桥接工具，禁止业务代码直接触碰两个运行时 |
-| R6 | 原生 UI、自研控件、语法解析器与内嵌资产可能推高二进制体积 | 同时执行 NFR-05 与 NFR-11；CI 持续输出三平台 `cargo tree`、产物体积与基线差值 |
+| R6 | 原生 UI、Kit 组件、语法解析器与内嵌资产可能推高二进制体积 | 同时执行 NFR-05 与 NFR-11；CI 持续输出三平台 `cargo tree`、产物体积与基线差值 |
 | R7 | 语音输入的跨平台采集与 STT 成本 | 定为 P2；首选复用已配置 Provider 的转写端点 |
 | R8 | 自研 Agent 运行时与外部 Agent 双轨造成状态语义分裂 | 以统一任务/Turn/事件模型和能力档案收口；两个后端必须通过同一契约测试（ADR 0005） |
 | R9 | 用户把审批、worktree 或后端自报权限误认为 OS sandbox | UI 始终分开展示审批与隔离；worktree 明确只隔离代码目录；unknown 能力不作安全承诺 |
@@ -576,7 +572,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 **开放问题**：
 
 - Q1：正式产品名（`Termior` 为占位）与 bundle id 归属。
-- Q2：~~gpui-component 是否满足 NFR-11 / 保留范围~~ — **已关闭**（ADR 0003：不采用 gpui-component，自建 `Termior-ui-kit`）。
+- Q2 已由 [ADR 0008](../adr/0008-gpui-kit.md) 更新。通过 GPUI Kit 使用组件，并持续执行 NFR-11。
 - Q3：会话消息历史膨胀策略（单文件 JSON 何时拆分为每会话一文件）。
 - Q4：Claude Code 之外第二个终端代理（Codex 等）的 hooks 适配排期。
 - Q5：各平台 sandboxed 执行的最低可发布能力矩阵；能力不足的平台必须拒绝相应配置，不以 direct 回退。

@@ -371,7 +371,7 @@ mod tests {
         );
         assert!(copy_verified(&data[..], Vec::new(), 1, digest, |_| {}).is_err());
         assert!(copy_verified(&data[..], Vec::new(), data.len() as u64, [0; 32], |_| {}).is_err());
-        let checksum = format!("{:x}  setup.exe\n", Sha256::digest(data));
+        let checksum = format!("{}  setup.exe\n", hex::encode(Sha256::digest(data)));
         assert_eq!(
             parse_checksum(checksum.as_bytes(), "setup.exe").unwrap(),
             digest

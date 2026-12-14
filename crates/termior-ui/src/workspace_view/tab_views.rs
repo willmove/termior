@@ -124,7 +124,7 @@ impl WorkspaceView {
         }
         self.command_mode = CommandMode::PreviewUrl;
         self.command_input.clear();
-        self.command_marked_text.clear();
+        self.command_field = None;
         self.command_message = Some(t!("ws.no_dev_server").to_string());
         self.model.sidebar_visible = true;
         window.focus(&self.focus_handle, cx);

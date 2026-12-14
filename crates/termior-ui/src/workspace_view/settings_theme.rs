@@ -141,15 +141,10 @@ impl WorkspaceView {
     pub(super) fn open_settings_window(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::WindowHandle<SettingsView>> {
-        if let Some(handle) = self.settings_window.take() {
-            if handle.entity(cx).is_ok() {
-                self.settings_window = Some(handle);
-                Self::activate_settings_window(handle, cx);
-                return Some(handle);
-            }
-            // Closing a window invalidates its handle, including programmatic
-            // remove_window calls that bypass on_window_should_close.
+    ) -> ChildWindow<SettingsView> {
+        if let Some(handle) = self.settings_window.as_ref().filter(|w| w.live(cx)) {
+            handle.activate(cx);
+            return handle.clone();
         }
         let settings = self.settings.clone();
         let migration_error = self.migration_error.clone();
@@ -174,27 +169,10 @@ impl WorkspaceView {
             }
         });
         let bounds = Bounds::centered(None, size(px(880.0), px(560.0)), cx);
-        match cx.open_window(
+        let opening = ChildWindow::open(
             app_identity::window_options(WindowBounds::Windowed(bounds)),
-            |window, cx| {
-                // 接管设置窗口的关闭流程。默认情况下点击标题栏关闭按钮会走
-                // Win32 `DefWindowProcW(WM_CLOSE)` → `DestroyWindow`,随后 GPUI 在
-                // `WindowsWindow::drop` 里又对同一 HWND 调一次 `DestroyWindow`,
-                // 在已销毁的句柄上触发 `无效的窗口句柄`。
-                //
-                // 这里返回 `false` 阻止 Win32 自行销毁窗口,与 Zed 自身
-                // (`zed/src/zed.rs`) 关闭子窗口的做法一致:改由 GPUI 的 `remove_window`
-                // 走它自己的清理路径——`WindowsWindow::drop` 唯一一次 `DestroyWindow`,
-                // 避免对死句柄的二次操作。
-                //
-                // 必须在回调里**同步**调用 `remove_window`:该回调运行在 GPUI 的
-                // `update_window` 内部,返回后 `update_window_id` 的 `trail` 会立即
-                // 检查 `window.removed` 并在同一帧移除窗口。
-                //
-                // 注意:仅靠这一步仍可能打出 `window not found`——`WindowsWindow::drop`
-                // 会异步 `DestroyWindow`,在 HWND 销毁前 `WM_ACTIVATE`/`WM_PAINT` 仍可能
-                // 触发 `handle.update().log_err()`。该竞态需在 GPUI Windows 侧于 Drop
-                // 时先清空 platform callbacks 才能根治(见 vendor/gpui_windows)。
+            cx,
+            move |window, cx| {
                 let view = cx.new(|cx| {
                     SettingsView::new(
                         settings,
@@ -230,30 +208,15 @@ impl WorkspaceView {
                 });
                 view
             },
-        ) {
-            Ok(handle) => {
-                self.settings_window = Some(handle);
-                Self::activate_settings_window(handle, cx);
-                Some(handle)
-            }
-            Err(error) => {
-                // 设置窗口打开失败不致命：记日志并保持工作区可用。
-                log::error!("failed to open settings window: {error}");
-                None
-            }
-        }
-    }
-
-    fn activate_settings_window(handle: gpui::WindowHandle<SettingsView>, cx: &mut Context<Self>) {
-        // Run after the originating mouse/key dispatch. On macOS, creating a
-        // window alone does not keep it in front of the window receiving the
-        // click. Reuse this path when bringing an existing window forward.
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                cx.activate(false);
-                window.activate_window();
-            });
-        });
+            |_, result, _| {
+                if let Err(error) = result {
+                    log::error!("failed to open settings window: {error}");
+                }
+            },
+        );
+        self.settings_window = Some(opening.clone());
+        opening.activate(cx);
+        opening
     }
     fn apply_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
         crate::updater::set_enabled(settings.automatic_updates, cx);
@@ -315,44 +278,45 @@ mod tests {
     fn settings_window_is_reused_activated_and_recreated_after_close(cx: &mut TestAppContext) {
         let (workspace, cx) =
             cx.add_window_view(|_, cx| WorkspaceView::new(std::env::temp_dir(), false, cx));
-        let first =
-            cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx).unwrap()));
+        let first = cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx)));
+        let pending = cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx)));
         cx.run_until_parked();
+        let first = first.handle();
+        assert_eq!(first, pending.handle());
         cx.update(|main, cx| {
             assert_eq!(cx.windows().len(), 2);
-            assert_eq!(cx.active_window(), Some(first.into()));
+            assert_eq!(cx.active_window(), Some(first));
             main.activate_window();
         });
         // Both the toolbar and keyboard shortcut call this shared entry point.
         for _ in 0..3 {
-            let reopened = cx.update(|_, cx| {
-                workspace.update(cx, |ws, cx| ws.open_settings_window(cx).unwrap())
-            });
-            assert_eq!(reopened.window_id(), first.window_id());
+            let reopened =
+                cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx)));
+            assert_eq!(reopened.handle().window_id(), first.window_id());
         }
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(cx.windows().len(), 2);
-            assert_eq!(cx.active_window(), Some(first.into()));
+            assert_eq!(cx.active_window(), Some(first));
             first
                 .update(cx, |_, window, _| window.remove_window())
                 .unwrap();
         });
-        let fresh =
-            cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx).unwrap()));
-        assert_ne!(fresh.window_id(), first.window_id());
+        let fresh = cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.open_settings_window(cx)));
         cx.run_until_parked();
+        let fresh = fresh.handle();
+        assert_ne!(fresh.window_id(), first.window_id());
         cx.update(|_, cx| {
             assert_eq!(cx.windows().len(), 2);
-            assert_eq!(cx.active_window(), Some(fresh.into()));
+            assert_eq!(cx.active_window(), Some(fresh));
         });
     }
 
     #[gpui::test]
     fn settings_toolbar_click_raises_one_window(cx: &mut TestAppContext) {
-        let (_, cx) =
+        let (workspace, cx) =
             cx.add_window_view(|_, cx| WorkspaceView::new(std::env::temp_dir(), false, cx));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let button = cx
             .debug_bounds("workspace-settings")
             .expect("settings button");
@@ -361,13 +325,15 @@ mod tests {
             cx.simulate_click(button.center(), Modifiers::default());
             cx.run_until_parked();
             cx.update(|_, cx| {
-                let settings: Vec<_> = cx
-                    .windows()
-                    .into_iter()
-                    .filter_map(|window| window.downcast::<SettingsView>())
-                    .collect();
-                assert_eq!(settings.len(), 1);
-                assert_eq!(cx.active_window(), Some(settings[0].into()));
+                let handle = workspace
+                    .read(cx)
+                    .settings_window
+                    .as_ref()
+                    .unwrap()
+                    .handle();
+                assert_eq!(cx.windows().len(), 2);
+                assert_eq!(cx.active_window(), Some(handle));
+                assert!(handle.downcast::<gpui::base::Root>().is_some());
             });
         }
     }

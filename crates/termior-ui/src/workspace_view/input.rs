@@ -1,7 +1,6 @@
 //! 键盘事件分发、快捷键映射与输入法（IME）处理。
 
 use super::commands::CommandMode;
-use super::helpers::{explorer_entry_visible, utf16_to_byte};
 use super::*;
 
 impl WorkspaceView {
@@ -184,19 +183,14 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        let mut entries = self
-            .explorer
-            .as_ref()
-            .map(|index| {
-                index
-                    .entries()
-                    .iter()
-                    .filter(|entry| explorer_entry_visible(entry, &self.explorer_tree))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        entries.sort_by(|a, b| a.relative.cmp(&b.relative));
+        let Some(index) = self.explorer.as_ref() else {
+            return false;
+        };
+        let visible = self.visible_explorer_rows().indices.clone();
+        let entries = visible
+            .iter()
+            .map(|&i| &index.entries()[i])
+            .collect::<Vec<_>>();
         if entries.is_empty() {
             return false;
         }
@@ -221,6 +215,7 @@ impl WorkspaceView {
             "right" => {
                 let entry = &entries[selected];
                 if entry.is_dir && !self.explorer_tree.is_expanded(&entry.path) {
+                    self.explorer_rows.take();
                     self.explorer_tree.toggle_expanded(entry.path.clone());
                 } else if entry.is_dir {
                     if let Some(child) = entries
@@ -235,6 +230,7 @@ impl WorkspaceView {
             "left" => {
                 let entry = &entries[selected];
                 if entry.is_dir && self.explorer_tree.is_expanded(&entry.path) {
+                    self.explorer_rows.take();
                     self.explorer_tree.toggle_expanded(entry.path.clone());
                 } else if let Some(parent) = entry.path.parent() {
                     if let Some(parent_entry) = entries.iter().find(|item| item.path == parent) {
@@ -245,12 +241,22 @@ impl WorkspaceView {
             "enter" | "return" | "space" => {
                 let entry = entries[selected].clone();
                 if entry.is_dir {
+                    self.explorer_rows.take();
                     self.explorer_tree.toggle_expanded(entry.path);
                 } else {
                     self.open_editor(entry.path, window, cx);
+                    return true;
                 }
             }
             _ => return false,
+        }
+        if let Some(row) = self
+            .explorer_tree
+            .selected()
+            .and_then(|path| entries.iter().position(|e| e.path == path))
+        {
+            self.explorer_scroll
+                .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
         cx.notify();
         true
@@ -401,153 +407,5 @@ impl WorkspaceView {
 impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl EntityInputHandler for WorkspaceView {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        if self.command_mode == CommandMode::Browse {
-            return None;
-        }
-        let start = utf16_to_byte(&self.command_input, range_utf16.start);
-        let end = utf16_to_byte(&self.command_input, range_utf16.end);
-        actual_range.replace(range_utf16);
-        self.command_input.get(start..end).map(str::to_owned)
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        (self.command_mode != CommandMode::Browse).then(|| {
-            let position = self.command_input.encode_utf16().count();
-            UTF16Selection {
-                range: position..position,
-                reversed: false,
-            }
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        let prefix_len = self
-            .command_input
-            .len()
-            .saturating_sub(self.command_marked_text.len());
-        let start = self.command_input[..prefix_len].encode_utf16().count();
-        let len = self.command_marked_text.encode_utf16().count();
-        (len > 0).then_some(start..start + len)
-    }
-
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.command_marked_text.clear();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.command_mode == CommandMode::Browse {
-            return;
-        }
-        if let Some(range) = range_utf16 {
-            let start = utf16_to_byte(&self.command_input, range.start);
-            let end = utf16_to_byte(&self.command_input, range.end);
-            if start <= end && end <= self.command_input.len() {
-                self.command_input.replace_range(start..end, text);
-            } else {
-                self.command_input.push_str(text);
-            }
-        } else {
-            let keep = self
-                .command_input
-                .len()
-                .saturating_sub(self.command_marked_text.len());
-            self.command_input.truncate(keep);
-            self.command_input.push_str(text);
-        }
-        self.command_marked_text.clear();
-        if self.command_mode == CommandMode::SearchContent {
-            self.content_matches.clear();
-        }
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        _new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.command_mode != CommandMode::Browse {
-            let range = range_utf16
-                .map(|range| {
-                    utf16_to_byte(&self.command_input, range.start)
-                        ..utf16_to_byte(&self.command_input, range.end)
-                })
-                .unwrap_or_else(|| {
-                    self.command_input
-                        .len()
-                        .saturating_sub(self.command_marked_text.len())
-                        ..self.command_input.len()
-                });
-            self.command_input.replace_range(range, new_text);
-            self.command_marked_text = new_text.to_owned();
-            if self.command_mode == CommandMode::SearchContent {
-                self.content_matches.clear();
-            }
-            cx.notify();
-        }
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(
-            Point::new(element_bounds.left(), element_bounds.top()),
-            size(px(1.0), px(18.0)),
-        ))
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        Some(self.command_input.encode_utf16().count())
-    }
-
-    fn text_length_utf16(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        (self.command_mode != CommandMode::Browse)
-            .then(|| self.command_input.encode_utf16().count())
-    }
-
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.command_mode != CommandMode::Browse
     }
 }

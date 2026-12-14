@@ -13,7 +13,7 @@ pub mod pty;
 pub mod service;
 pub mod windows_sandbox;
 
-pub use bridge::{PtyData, TerminalBridge, TerminalEventProxy, WriterHandle};
+pub use bridge::{PtyData, TerminalBridge, TerminalEventProxy, TerminalParser, WriterHandle};
 pub use pty::{
     discover_native_shells, discover_shells, discover_wsl_shells, list_wsl_distributions,
     parse_wsl_list_output, shell_kind_for_program, DiscoveredShell, PtySession, PtySessionConfig,

@@ -1,10 +1,17 @@
-//! GPUI viewport for the rope/tree-sitter editor core, including IME preedit.
-
+//! GPUI Kit owns layout, input, IME, search and viewport rendering. The
+//! editor core remains authoritative for file state, Vim commands and history.
 use gpui::{
-    canvas, div, prelude::*, px, uniform_list, AnyElement, App, Bounds, Context, FocusHandle,
-    Focusable, InputHandler, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollStrategy, SharedString, Task, UTF16Selection,
-    UniformListScrollHandle, WeakEntity, Window,
+    component::{
+        input::{
+            Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEditsEvent,
+            InputHighlighter,
+        },
+        Rope,
+    },
+    div,
+    prelude::*,
+    px, App, Context, Entity, FocusHandle, Focusable, HighlightStyle, KeyDownEvent, SharedString,
+    Task, Window,
 };
 use std::{
     cell::RefCell,
@@ -15,14 +22,9 @@ use std::{
 };
 use termior_ai::{InlineCompleter, InlineCompletionContext, InlineCompletionResult};
 use termior_editor::{
-    builtin_editor_themes, CompletionController, EditorBuffer, EditorTheme, HighlightKind, Motion,
-    SyntaxDocument, SyntaxLanguage, VimCommand, VimEngine, VimMode,
-};
-use termior_ui_kit::SearchOverlay;
-
-use crate::search_bar::{
-    handle_search_bar_event, render_search_bar, search_caret_bounds, search_edit_key,
-    search_utf16_selection, SearchBarOutcome, SearchKeyOutcome,
+    builtin_editor_themes, BufferEdit, CompletionController, EditorBuffer, EditorTheme,
+    HighlightKind, Motion, SyntaxDocument, SyntaxLanguage, TextPoint, VimCommand, VimEngine,
+    VimMode,
 };
 
 /// Editor-side debounce: how long after the last keystroke before a completion request fires
@@ -33,36 +35,122 @@ const COMPLETION_DEBOUNCE_MS: u64 = 300;
 /// 中止，避免拖住后续停顿触发的请求（聊天路径的 300s 超时对补全体验太长）。
 const COMPLETION_REQUEST_TIMEOUT_MS: u64 = 8_000;
 
-/// 编辑器右侧滚动条的布局与拖拽状态。由 render 里一个测量 canvas 在 prepaint 写入（容器高度 /
-/// 顶端坐标），供拖拽与滚动手柄定位使用；跨帧持久（GPUI 的 canvas 是一次性 FnOnce，不能只靠它
-/// 逐帧重绘，所以只用来测量）。
-#[derive(Default)]
-struct ScrollbarLayout {
-    /// 滚动条轨道顶端在窗口坐标系的 Y（用于把指针 Y 映射为本地 Y）。
-    track_top: f32,
-    /// 轨道/容器高度（即视口高度）。
-    viewport_height: f32,
-    dragging: bool,
+/// Reuse the application's grammar registry and the selected editor theme.
+/// No second grammar bundle or full-document copy is needed on each edit.
+struct Highlighter {
+    syntax: SyntaxDocument,
+    theme: Rc<RefCell<EditorTheme>>,
+}
+
+impl Highlighter {
+    fn parse(&mut self, text: &Rope, edits: &[BufferEdit]) {
+        self.syntax.reparse_chunks(edits, |byte| {
+            if byte >= text.len() {
+                return &[];
+            }
+            let (chunk, start) = text.chunk(byte);
+            &chunk.as_bytes()[byte - start..]
+        });
+    }
+}
+
+fn buffer_edit(edit: InputEdit) -> BufferEdit {
+    BufferEdit {
+        start_byte: edit.start_byte,
+        old_end_byte: edit.old_end_byte,
+        new_end_byte: edit.new_end_byte,
+        start_position: TextPoint {
+            row: edit.start_position.row,
+            column: edit.start_position.column,
+        },
+        old_end_position: TextPoint {
+            row: edit.old_end_position.row,
+            column: edit.old_end_position.column,
+        },
+        new_end_position: TextPoint {
+            row: edit.new_end_position.row,
+            column: edit.new_end_position.column,
+        },
+    }
+}
+
+impl InputHighlighter for Highlighter {
+    fn language(&self) -> SharedString {
+        self.syntax.language().id().into()
+    }
+    fn update(
+        &mut self,
+        edit: Option<InputEdit>,
+        text: &Rope,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+        self.parse(text, edit.map(buffer_edit).as_slice());
+    }
+    fn update_batch(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+        if let Some((_, text)) = edits.last() {
+            let changes: Vec<_> = edits.iter().map(|(edit, _)| buffer_edit(*edit)).collect();
+            self.parse(text, &changes);
+        }
+    }
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        _: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut runs = Vec::new();
+        let mut offset = range.start;
+        let theme = self.theme.borrow();
+        let style = |kind| HighlightStyle {
+            color: Some(color_for_highlight(&theme, kind).into()),
+            ..Default::default()
+        };
+        for span in self.syntax.highlight_spans(range.clone()) {
+            let start = span.byte_range.start.max(offset);
+            let end = span.byte_range.end.min(range.end);
+            if start >= end {
+                continue;
+            }
+            if start > offset {
+                runs.push((offset..start, style(None)));
+            }
+            runs.push((start..end, style(Some(span.kind))));
+            offset = end;
+        }
+        if offset < range.end {
+            runs.push((offset..range.end, style(None)));
+        }
+        runs
+    }
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        self.syntax
+            .fold_ranges()
+            .into_iter()
+            .map(|(start, end)| FoldRange::new(start, end))
+            .collect()
+    }
 }
 
 pub struct EditorView {
     buffer: EditorBuffer,
-    syntax: SyntaxDocument,
+    language: SyntaxLanguage,
+    state: Option<Entity<EditorState>>,
+    mirrored_revision: u64,
+    sync_selection: bool,
+    find_on_open: bool,
     focus_handle: FocusHandle,
-    marked_text: String,
-    /// IME 候选窗锚点（光标行文本区的探针每帧刷新）。
-    ime_anchor: crate::ime_anchor::ImeAnchor,
     title: String,
-    theme: EditorTheme,
-    search: SearchOverlay,
-    /// 查找条查询串的 IME 锚点 + 鼠标命中测试基准（文本区探针每帧刷新）。
-    search_ime_anchor: crate::ime_anchor::ImeAnchor,
-    search_matches: Vec<termior_editor::SearchMatch>,
+    theme: Rc<RefCell<EditorTheme>>,
     vim_enabled: bool,
     vim: VimEngine,
     visual_anchor: Option<usize>,
-    scroll_handle: UniformListScrollHandle,
-    scrollbar_layout: Rc<RefCell<ScrollbarLayout>>,
     completion: CompletionController,
     /// 已配置好的补全 Provider（来自 Settings → Models 的 completion profile）。
     /// 为 `None` 时（autocomplete 关闭或未配置补全模型）补全不触发。
@@ -73,27 +161,14 @@ pub struct EditorView {
 
 impl EditorView {
     pub fn untitled(cx: &mut Context<Self>) -> Self {
-        let text = "// Termior editor\n// Open a file from the Explorer or start typing.\n";
-        Self {
-            buffer: EditorBuffer::new(text),
-            syntax: SyntaxDocument::new(SyntaxLanguage::Rust, text),
-            focus_handle: cx.focus_handle(),
-            marked_text: String::new(),
-            ime_anchor: crate::ime_anchor::ImeAnchor::new(),
-            title: t!("editor.untitled").to_string(),
-            theme: default_editor_theme(),
-            search: SearchOverlay::default(),
-            search_ime_anchor: crate::ime_anchor::ImeAnchor::new(),
-            search_matches: Vec::new(),
-            vim_enabled: false,
-            vim: VimEngine::default(),
-            visual_anchor: None,
-            scroll_handle: UniformListScrollHandle::default(),
-            scrollbar_layout: Rc::new(RefCell::new(ScrollbarLayout::default())),
-            completion: CompletionController::new(false),
-            completer: None,
-            pending_completion: None,
-        }
+        Self::from_buffer(
+            EditorBuffer::new(
+                "// Termior editor\n// Open a file from the Explorer or start typing.\n",
+            ),
+            SyntaxLanguage::Rust,
+            t!("editor.untitled").to_string(),
+            cx,
+        )
     }
 
     pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
@@ -105,27 +180,34 @@ impl EditorView {
             }
         };
         let language = SyntaxLanguage::detect(path);
-        let syntax = SyntaxDocument::new(language, &buffer.text());
+        let title = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&t!("editor.fallback_title"))
+            .to_owned();
+        Self::from_buffer(buffer, language, title, cx)
+    }
+
+    fn from_buffer(
+        buffer: EditorBuffer,
+        language: SyntaxLanguage,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        termior_ui_kit::init(cx);
         Self {
             buffer,
-            syntax,
+            language,
+            title,
+            state: None,
+            mirrored_revision: 0,
+            sync_selection: true,
+            find_on_open: false,
             focus_handle: cx.focus_handle(),
-            marked_text: String::new(),
-            ime_anchor: crate::ime_anchor::ImeAnchor::new(),
-            title: path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&t!("editor.fallback_title"))
-                .to_owned(),
-            theme: default_editor_theme(),
-            search: SearchOverlay::default(),
-            search_ime_anchor: crate::ime_anchor::ImeAnchor::new(),
-            search_matches: Vec::new(),
+            theme: Rc::new(RefCell::new(default_editor_theme())),
             vim_enabled: false,
             vim: VimEngine::default(),
             visual_anchor: None,
-            scroll_handle: UniformListScrollHandle::default(),
-            scrollbar_layout: Rc::new(RefCell::new(ScrollbarLayout::default())),
             completion: CompletionController::new(false),
             completer: None,
             pending_completion: None,
@@ -143,7 +225,7 @@ impl EditorView {
             .into_iter()
             .find(|theme| theme.id == theme_id)
         {
-            self.theme = theme;
+            *self.theme.borrow_mut() = theme;
         }
         self.vim_enabled = vim_enabled;
         if !vim_enabled {
@@ -206,31 +288,41 @@ impl EditorView {
     }
 
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
-        self.search.open();
-        self.update_search();
+        if let Some(state) = &self.state {
+            state.update(cx, |state, cx| state.open_search(false, cx));
+        } else {
+            self.find_on_open = true;
+        }
         cx.notify();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.buffer.undo();
-        self.reparse();
-        self.scroll_cursor_into_view();
-        cx.notify();
+        if self.buffer.undo() {
+            self.sync_model(cx);
+        }
+    }
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.buffer.redo() {
+            self.sync_model(cx);
+        }
     }
 
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.buffer.redo();
-        self.reparse();
-        self.scroll_cursor_into_view();
+    fn sync_model(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_completion();
+        self.buffer.take_pending_edits();
+        self.sync_selection = true;
         cx.notify();
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let primary = if cfg!(target_os = "macos") {
@@ -242,145 +334,146 @@ impl EditorView {
             if let Err(error) = self.buffer.save() {
                 log::warn!("save failed: {error}");
             }
-            return;
-        }
-        if self.search.visible {
-            // 查找条打开：编辑按键先给查询框（含 Ctrl+C/V/X/A）；其余按键
-            // 一律吞掉，绝不落进缓冲（Ctrl+S 保存除外，见上）。
-            match search_edit_key(cx, &mut self.search, key, modifiers) {
-                SearchKeyOutcome::Ignored => return,
-                SearchKeyOutcome::QueryChanged => {
-                    self.update_search();
-                }
-                SearchKeyOutcome::SelectionChanged => {}
-                SearchKeyOutcome::Close => {
-                    self.search.close();
-                }
-                SearchKeyOutcome::Submit { backwards } => {
-                    self.search.next(backwards);
-                    self.select_current_search();
-                }
-                SearchKeyOutcome::Paste => {
-                    let entity = cx.entity().downgrade();
-                    cx.defer(move |cx| {
-                        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                        else {
-                            return;
-                        };
-                        let _ = entity.update(cx, |view, cx| {
-                            view.search.insert_text(&text);
-                            view.update_search();
-                            cx.notify();
-                        });
-                    });
-                    return;
-                }
-            }
             cx.notify();
+        } else if state.read(cx).is_composing() || state.read(cx).search_session().open {
             return;
-        }
-        if primary {
-            return;
-        }
-        if self.vim_enabled && self.vim.mode() != VimMode::Insert {
-            let vim_key = if modifiers.control {
-                format!("ctrl-{key}")
+        } else if primary && key == "z" {
+            if modifiers.shift {
+                self.redo(cx);
             } else {
-                key.to_owned()
-            };
-            if let Some(command) = self.vim.feed(&vim_key) {
+                self.undo(cx);
+            }
+        } else if primary && key == "y" {
+            self.redo(cx);
+        } else if primary {
+            return;
+        } else if self.vim_enabled && (self.vim.mode() != VimMode::Insert || key == "escape") {
+            let vim_key = if key == "escape" { "esc" } else { key };
+            if let Some(command) = self.vim.feed(vim_key) {
                 self.execute_vim(command);
             }
-            self.scroll_cursor_into_view();
-            cx.notify();
-            return;
-        }
-        if self.vim_enabled && key == "escape" {
-            if let Some(command) = self.vim.feed("esc") {
-                self.execute_vim(command);
-            }
-            self.scroll_cursor_into_view();
-            cx.notify();
-            return;
-        }
-        // 行内补全：Esc 取消当前 ghost text（FR-EDIT-05）。
-        if !self.search.visible && key == "escape" && self.completion.ghost_text().is_some() {
+            self.sync_model(cx);
+        } else if key == "escape" && self.ghost_text().is_some() {
             self.dismiss_completion();
             cx.notify();
+        } else if key == "tab" && self.ghost_text().is_some() {
+            if let Some(text) = self.completion.accept(self.buffer.revision()) {
+                state.update(cx, |input, cx| input.replace(text, window, cx));
+            }
+        } else {
             return;
         }
-        let cursor = self.buffer.cursor().char_index;
-        let mut mutated = true;
-        match key {
-            "left" => {
-                let _ = self.buffer.set_cursor(cursor.saturating_sub(1));
-                mutated = false;
-            }
-            "right" => {
-                let _ = self
-                    .buffer
-                    .set_cursor((cursor + 1).min(self.buffer.len_chars()));
-                mutated = false;
-            }
-            "up" | "down" => {
-                if let Ok((line, column)) = self.buffer.line_col_for_char(cursor) {
-                    let target = if key == "up" {
-                        line.saturating_sub(1)
-                    } else {
-                        (line + 1).min(self.buffer.len_lines().saturating_sub(1))
-                    };
-                    let target = self.buffer.char_for_line_col(target, column);
-                    let _ = self.buffer.set_cursor(target);
-                }
-                mutated = false;
-            }
-            "backspace" if cursor > 0 => {
-                self.completion.cancel();
-                let _ = self.buffer.delete(cursor - 1..cursor);
-                self.reparse();
-            }
-            "delete" if cursor < self.buffer.len_chars() => {
-                self.completion.cancel();
-                let _ = self.buffer.delete(cursor..cursor + 1);
-                self.reparse();
-            }
-            "enter" | "return" => {
-                self.completion.cancel();
-                let _ = self.buffer.insert("\n");
-                self.reparse();
-            }
-            "tab" => {
-                // 行内补全：Tab 接受当前 ghost text（FR-EDIT-05）；无 ghost text 时回退到缩进。
-                if let Some(accepted) = self
-                    .completion
-                    .accept(self.buffer.revision())
-                    .filter(|text| !text.is_empty())
-                {
-                    self.apply_accepted_completion(&accepted);
-                } else {
-                    let _ = self.buffer.insert("    ");
-                    self.reparse();
-                }
-            }
-            _ => return,
-        }
-        if mutated {
-            // 光标移动不触发补全；文本变更后 debounce 重新调度。
-            self.schedule_completion(cx);
-        } else {
-            self.completion.cancel();
-            self.pending_completion = None;
-        }
-        self.scroll_cursor_into_view();
-        cx.notify();
+        cx.stop_propagation();
     }
 
-    fn reparse(&mut self) {
-        let edits = self.buffer.take_pending_edits();
-        if !edits.is_empty() {
-            self.syntax.reparse_incremental(&self.buffer.text(), &edits);
+    fn sync_cursor(&mut self, state: &EditorState) -> bool {
+        if self.sync_selection
+            || state.is_composing()
+            || self.mirrored_revision != self.buffer.revision()
+            || self.buffer.rope().len_bytes() != state.text().len()
+        {
+            return false;
         }
-        self.update_search();
+        let range = state.selected_range();
+        let start = self.buffer.rope().byte_to_char(range.start);
+        let end = self.buffer.rope().byte_to_char(range.end);
+        let before = (self.buffer.cursor(), self.buffer.selection());
+        if start == end {
+            let _ = self.buffer.set_cursor(start);
+        } else if state.is_selection_reversed() {
+            let _ = self.buffer.set_selection(end, start);
+        } else {
+            let _ = self.buffer.set_selection(start, end);
+        }
+        before != (self.buffer.cursor(), self.buffer.selection())
+    }
+
+    fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+        let state = self
+            .state
+            .get_or_insert_with(|| {
+                let language = self.language;
+                let theme = self.theme.clone();
+                let state = cx.new(|cx| {
+                    let mut state = EditorState::new(window, cx)
+                        .language(language.id())
+                        .line_number(true)
+                        .soft_wrap(false)
+                        .smart_indent(true)
+                        .folding(true)
+                        .default_value(self.buffer.text());
+                    state.set_highlighter_factory(
+                        Rc::new(move |_| {
+                            Some(Box::new(Highlighter {
+                                syntax: SyntaxDocument::new(language, ""),
+                                theme: theme.clone(),
+                            }))
+                        }),
+                        cx,
+                    );
+                    state
+                });
+                cx.subscribe(&state, |this, state, event: &InputEditsEvent, cx| {
+                    for (edit, text) in event.edits() {
+                        // Kit offsets are UTF-8 bytes. The workspace buffer and Vim
+                        // positions are character indices, including non-BMP input.
+                        let rope = this.buffer.rope();
+                        let start = rope.try_byte_to_char(edit.start_byte);
+                        let end = rope.try_byte_to_char(edit.old_end_byte);
+                        if let (Ok(start), Ok(end)) = (start, end) {
+                            let replacement =
+                                text.slice(edit.start_byte..edit.new_end_byte).to_string();
+                            if this.buffer.replace(start..end, &replacement).is_ok() {
+                                continue;
+                            }
+                        }
+                        let _ = this
+                            .buffer
+                            .replace(0..this.buffer.len_chars(), &text.to_string());
+                    }
+                    this.buffer.take_pending_edits();
+                    this.mirrored_revision = this.buffer.revision();
+                    this.sync_cursor(state.read(cx));
+                    this.schedule_completion(cx);
+                    cx.notify();
+                })
+                .detach();
+                cx.observe(&state, |this, state, cx| {
+                    if this.sync_cursor(state.read(cx)) {
+                        this.dismiss_completion();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                if self.focus_handle.is_focused(window) {
+                    let handle = state.focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                state
+            })
+            .clone();
+        if self.sync_selection
+            || self.mirrored_revision != self.buffer.revision()
+            || self.find_on_open
+        {
+            let selection = self.buffer.selection();
+            let head = self.buffer.cursor().char_index;
+            let anchor = selection.map_or(head, |s| s.anchor);
+            let start = self.buffer.rope().char_to_byte(anchor.min(head));
+            let end = self.buffer.rope().char_to_byte(anchor.max(head));
+            state.update(cx, |input, cx| {
+                if self.mirrored_revision != self.buffer.revision() {
+                    input.set_value(self.buffer.text(), window, cx);
+                    self.mirrored_revision = self.buffer.revision();
+                }
+                input.set_selected_range_with_direction(start..end, anchor > head, cx);
+                if std::mem::take(&mut self.find_on_open) {
+                    input.open_search(false, cx);
+                }
+            });
+            self.sync_selection = false;
+        }
+        state
     }
 
     /// Debounce + 发起一次行内补全请求（FR-EDIT-05）。连续输入时旧的 task 被 drop 取消，
@@ -397,21 +490,15 @@ impl EditorView {
             self.pending_completion = None;
             return;
         }
-        if self.buffer.selection().is_some() || !self.marked_text.is_empty() {
+        if self.buffer.selection().is_some()
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.read(cx).is_composing())
+        {
             self.pending_completion = None;
             return;
         }
-        let cursor = self.buffer.cursor().char_index;
-        let context = InlineCompletionContext {
-            prefix: self.buffer.text().chars().take(cursor).collect(),
-            suffix: self.buffer.text().chars().skip(cursor).collect(),
-            language: Some(self.syntax.language().id().to_owned()),
-            path: self
-                .buffer
-                .path()
-                .and_then(|path| path.to_str())
-                .map(str::to_owned),
-        };
         let revision = self.buffer.revision();
         if !self.completion.request(revision) {
             self.pending_completion = None;
@@ -422,6 +509,29 @@ impl EditorView {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(COMPLETION_DEBOUNCE_MS))
                 .await;
+            // Build the prompt after the debounce, and bound the sampled text
+            // even when the cursor is deep inside a large file.
+            let Ok(Some(context)) = editor.update(cx, |editor, _| {
+                let buffer = &editor.buffer;
+                if buffer.revision() != revision {
+                    return None;
+                }
+                let cursor = buffer.cursor().char_index;
+                Some(InlineCompletionContext {
+                    prefix: buffer
+                        .rope()
+                        .slice(cursor.saturating_sub(8192)..cursor)
+                        .to_string(),
+                    suffix: buffer
+                        .rope()
+                        .slice(cursor..(cursor + 2048).min(buffer.len_chars()))
+                        .to_string(),
+                    language: Some(editor.language.id().to_owned()),
+                    path: buffer.path().and_then(Path::to_str).map(str::to_owned),
+                })
+            }) else {
+                return;
+            };
             // 超时静默降级：把请求与一个超时 future 赛跑，先就绪者胜出（FR-EDIT-05）。
             let request = completer.complete(&context);
             futures::pin_mut!(request);
@@ -455,183 +565,9 @@ impl EditorView {
         }
     }
 
-    /// 把接受的 ghost text 插入到光标处（FR-EDIT-05「接受后正确插入到 Rope/缓冲」）。
-    fn apply_accepted_completion(&mut self, text: &str) {
-        let _ = self.buffer.insert(text);
-        self.reparse();
-    }
-
     fn dismiss_completion(&mut self) {
         self.completion.dismiss();
         self.pending_completion = None;
-    }
-
-    fn scroll_cursor_into_view(&self) {
-        if let Ok((line, _)) = self
-            .buffer
-            .line_col_for_char(self.buffer.cursor().char_index)
-        {
-            self.scroll_handle
-                .scroll_to_item(line, ScrollStrategy::Nearest);
-        }
-    }
-
-    /// 把滚动条轨道上的指针 Y 映射为滚动偏移并写入 scroll handle（拖拽/点击跳转共用）。
-    fn set_scroll_from_pointer_y(&self, pointer_y: f32) {
-        let (viewport_height, track_top) = {
-            let l = self.scrollbar_layout.borrow();
-            (l.viewport_height, l.track_top)
-        };
-        let base = self.scroll_handle.0.borrow().base_handle.clone();
-        let max_y: f32 = base.max_offset().y.into();
-        if max_y <= 0.0 || viewport_height <= 0.0 {
-            return;
-        }
-        let content_h = viewport_height + max_y;
-        let thumb_h = (viewport_height * viewport_height / content_h).clamp(24.0, viewport_height);
-        let travel = (viewport_height - thumb_h).max(1.0);
-        let local_y = (pointer_y - track_top - thumb_h / 2.0).clamp(0.0, travel);
-        let offset_y = -(local_y / travel) * max_y;
-        base.set_offset(Point::new(px(0.0), px(offset_y)));
-    }
-
-    fn update_search(&mut self) {
-        self.search_matches = self
-            .buffer
-            .search(&self.search.query, self.search.options.case_sensitive);
-        self.search.set_results(self.search_matches.len());
-    }
-
-    fn select_current_search(&mut self) {
-        if let Some(found) = self.search_matches.get(self.search.current) {
-            let range = found.char_range.clone();
-            let line = found.line;
-            let _ = self.buffer.set_selection(range.start, range.end);
-            self.scroll_handle
-                .scroll_to_item(line, ScrollStrategy::Center);
-        }
-    }
-
-    fn render_visible_lines(
-        &mut self,
-        range: Range<usize>,
-        ime_anchor: &crate::ime_anchor::ImeAnchor,
-    ) -> Vec<AnyElement> {
-        let requested_lines = range.len();
-        let viewport = self.buffer.text_for_lines(range.clone());
-        let global_end = viewport.start_byte + viewport.text.len();
-        let spans = self
-            .syntax
-            .highlight_spans(viewport.start_byte..global_end)
-            .into_iter()
-            .map(|mut span| {
-                span.byte_range = span.byte_range.start.saturating_sub(viewport.start_byte)
-                    ..span.byte_range.end.saturating_sub(viewport.start_byte);
-                span
-            })
-            .collect::<Vec<_>>();
-        let cursor_byte = self
-            .buffer
-            .byte_for_char(self.buffer.cursor().char_index)
-            .ok()
-            .filter(|byte| *byte >= viewport.start_byte && *byte <= global_end)
-            .map(|byte| byte - viewport.start_byte)
-            .unwrap_or(usize::MAX);
-        // 查找条打开时预编辑串显示在查询框里，不再画进缓冲行。
-        let marked_text = if self.search.visible {
-            String::new()
-        } else {
-            self.marked_text.clone()
-        };
-        let theme = self.theme.clone();
-        // Ghost text 只在光标行渲染，且仅当光标落在当前视口内时才有意义。
-        let cursor_line = self
-            .buffer
-            .line_col_for_char(self.buffer.cursor().char_index)
-            .map(|(line, _)| line)
-            .ok();
-        let ghost_text = self
-            .completion
-            .ghost_text()
-            .filter(|_| cursor_byte != usize::MAX)
-            .map(str::to_owned);
-        let selected_lines = self.buffer.selection().map(|selection| {
-            let selection = selection.range();
-            let start = self
-                .buffer
-                .line_col_for_char(selection.start)
-                .map(|value| value.0)
-                .unwrap_or(0);
-            let end = self
-                .buffer
-                .line_col_for_char(selection.end)
-                .map(|value| value.0)
-                .unwrap_or(start);
-            start..=end
-        });
-
-        line_ranges(&viewport.text)
-            .into_iter()
-            .take(requested_lines)
-            .enumerate()
-            .map(|(offset, line_range)| {
-                let line_index = viewport.start_line + offset;
-                let line_ghost = if cursor_line == Some(line_index) {
-                    ghost_text.as_deref()
-                } else {
-                    None
-                };
-                let segments = highlighted_segments(
-                    &viewport.text,
-                    line_range,
-                    &spans,
-                    cursor_byte,
-                    &marked_text,
-                    line_ghost,
-                    &theme,
-                );
-                let is_match = self
-                    .search_matches
-                    .iter()
-                    .any(|found| found.line == line_index);
-                let is_selected = selected_lines
-                    .as_ref()
-                    .is_some_and(|lines| lines.contains(&line_index));
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .px_3()
-                    .bg(if is_selected {
-                        parse_hex(&theme.selection)
-                    } else if is_match {
-                        parse_hex_alpha(&theme.selection, 0x88)
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .child(
-                        div()
-                            .w(px(52.0))
-                            .pr_3()
-                            .text_right()
-                            .text_color(parse_hex_alpha(&theme.foreground, 0x66))
-                            .child(SharedString::from(format!("{}", line_index + 1))),
-                    )
-                    // IME 候选窗锚点探针只挂在光标行的文本区；虚拟化时光标行
-                    // 不在视口则保留上一帧锚点（输入法很少在光标离屏时使用）。
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .relative()
-                            .children(segments)
-                            .when(cursor_line == Some(line_index), |text| {
-                                text.child(crate::ime_anchor::anchor_probe(ime_anchor))
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect()
     }
 
     fn execute_vim(&mut self, command: VimCommand) {
@@ -664,7 +600,6 @@ impl EditorView {
                     .collect();
                 self.vim.set_register('"', text);
                 let _ = self.buffer.delete(range);
-                self.reparse();
             }
             VimCommand::ChangeMotion { motion, count } => {
                 let target = self.motion_target(motion, count);
@@ -682,7 +617,6 @@ impl EditorView {
                 self.vim.set_register('"', text);
                 let _ = self.buffer.delete(range);
                 let _ = self.vim.feed("i");
-                self.reparse();
             }
             VimCommand::YankMotion { motion, count } => {
                 let target = self.motion_target(motion, count);
@@ -701,16 +635,13 @@ impl EditorView {
                     for _ in 0..count {
                         let _ = self.buffer.insert(&text);
                     }
-                    self.reparse();
                 }
             }
             VimCommand::Undo => {
                 self.buffer.undo();
-                self.reparse();
             }
             VimCommand::Redo => {
                 self.buffer.redo();
-                self.reparse();
             }
             VimCommand::EnterMode(mode) => {
                 if matches!(
@@ -803,61 +734,29 @@ impl EditorView {
 }
 
 impl Focusable for EditorView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.state
+            .as_ref()
+            .map(|s| s.focus_handle(cx))
+            .unwrap_or_else(|| self.focus_handle.clone())
     }
 }
 
-impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.focus_handle.clone();
-        let input_focus = focus.clone();
-        let handler = EditorInputHandler {
-            view: cx.entity().downgrade(),
-        };
-        let line_count = self.buffer.len_lines();
-        let ime_anchor = self.ime_anchor.clone();
-        let lines = uniform_list(
-            "editor-lines",
-            line_count,
-            cx.processor(move |this, range: Range<usize>, _window, _cx| {
-                this.render_visible_lines(range, &ime_anchor)
-            }),
-        )
-        .track_scroll(&self.scroll_handle)
-        .size_full();
-
+impl gpui::Render for EditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::ui::palette(cx);
-        let search_overlay = self.search.visible.then(|| {
-            render_search_bar(
-                cx,
-                &self.marked_text,
-                &self.search,
-                &p,
-                &self.search_ime_anchor,
-                |view, event, window, cx| {
-                    match handle_search_bar_event(
-                        event,
-                        &mut view.search,
-                        &view.search_ime_anchor,
-                        &view.focus_handle,
-                        window,
-                        cx,
-                    ) {
-                        SearchBarOutcome::Redraw => {}
-                        SearchBarOutcome::QueryChanged => view.update_search(),
-                        SearchBarOutcome::Prev => {
-                            view.search.next(true);
-                            view.select_current_search();
-                        }
-                        SearchBarOutcome::Next => {
-                            view.search.next(false);
-                            view.select_current_search();
-                        }
-                        SearchBarOutcome::Close => view.search.close(),
-                    }
-                    cx.notify();
-                },
+        let state = self.editor(window, cx);
+        let theme = self.theme.borrow();
+        let ghost = self.ghost_text().and_then(|text| {
+            let (caret, _) = state.read(cx).cursor_layout()?;
+            Some(
+                gpui::anchored().position(caret.origin).child(
+                    div()
+                        .font_family(crate::monospace_font::default_family())
+                        .text_sm()
+                        .text_color(parse_hex(&theme.comment))
+                        .child(SharedString::from(text.to_owned())),
+                ),
             )
         });
         let vim_status = self.vim_enabled.then(|| {
@@ -881,305 +780,28 @@ impl Render for EditorView {
                 .child(SharedString::from(command))
         });
 
-        // 右侧竖向滚动条：轨道拖拽 + 滚动手柄。容器高度由内嵌 canvas 在 prepaint 测量写入
-        // scrollbar_layout（GPUI 的 canvas 是一次性 FnOnce，只作测量、不作逐帧重绘）。
-        let scrollbar = {
-            let layout = self.scrollbar_layout.clone();
-            let scroll = self.scroll_handle.clone();
-            let sb_layout = self.scrollbar_layout.clone();
-            let thumb_color = crate::ui::alpha(p.foreground, 0.5);
-            let track_color = crate::ui::alpha(p.foreground, 0.12);
-            let (thumb_h, thumb_top) = {
-                let l = layout.borrow();
-                let vh = l.viewport_height;
-                let base = scroll.0.borrow().base_handle.clone();
-                let max_y: f32 = base.max_offset().y.into();
-                let off_y: f32 = base.offset().y.into();
-                if max_y > 0.0 && vh > 0.0 {
-                    let content_h = vh + max_y;
-                    let th = (vh * vh / content_h).clamp(24.0, vh);
-                    let travel = (vh - th).max(1.0);
-                    (th, ((-off_y / max_y).clamp(0.0, 1.0)) * travel)
-                } else {
-                    (0.0, 0.0)
-                }
-            };
-            div()
-                .absolute()
-                .right_0()
-                .top_0()
-                .bottom_0()
-                .w(px(8.0))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                        {
-                            let mut l = this.scrollbar_layout.borrow_mut();
-                            l.dragging = true;
-                        }
-                        this.set_scroll_from_pointer_y(event.position.y.into());
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(
-                    cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
-                        let dragging = this.scrollbar_layout.borrow().dragging;
-                        if dragging {
-                            this.set_scroll_from_pointer_y(event.position.y.into());
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event: &MouseUpEvent, _window, _cx| {
-                        this.scrollbar_layout.borrow_mut().dragging = false;
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(1.0))
-                        .right(px(1.0))
-                        .top_0()
-                        .bottom_0()
-                        .rounded_full()
-                        .bg(track_color),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(1.5))
-                        .right(px(1.5))
-                        .top(px(thumb_top))
-                        .h(px(thumb_h))
-                        .rounded_full()
-                        .bg(thumb_color),
-                )
-                .child(
-                    canvas(
-                        move |bounds, _, _| bounds,
-                        move |_bounds, _prepaint, _window, _cx| {
-                            let mut l = sb_layout.borrow_mut();
-                            l.track_top = _bounds.origin.y.into();
-                            l.viewport_height = _bounds.size.height.into();
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-        };
-
         div()
-            .id("editor-view")
             .relative()
-            .track_focus(&focus)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, window, cx| {
-                    // 点击正文即可聚焦，避免打开后看似“只读”。
-                    window.focus(&this.focus_handle, cx);
-                }),
-            )
-            .on_scroll_wheel(cx.listener(|_this, _event, _window, cx| cx.notify()))
             .size_full()
-            .bg(parse_hex(&self.theme.background))
-            .text_color(parse_hex(&self.theme.foreground))
-            .font_family(crate::monospace_font::default_family())
-            .text_sm()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_key_down))
+            .bg(parse_hex(&theme.background))
+            .text_color(parse_hex(&theme.foreground))
             .child(
-                canvas(
-                    |bounds, _, _| bounds,
-                    move |_, _, window, cx| {
-                        window.handle_input(&input_focus, handler, cx);
-                    },
-                )
-                .absolute()
-                .size_full(),
+                Editor::new(&state)
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(self.vim_enabled && self.vim.mode() != VimMode::Insert)
+                    .font_family(crate::monospace_font::default_family())
+                    .text_sm()
+                    .bg(parse_hex(&theme.background))
+                    .text_color(parse_hex(&theme.foreground))
+                    .size_full(),
             )
-            .child(lines)
-            .child(scrollbar)
-            .children(search_overlay)
+            .children(ghost)
             .children(vim_status)
     }
-}
-
-#[derive(Clone)]
-struct EditorInputHandler {
-    view: WeakEntity<EditorView>,
-}
-
-impl InputHandler for EditorInputHandler {
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Option<UTF16Selection> {
-        let view = self.view.upgrade()?;
-        let view = view.read(cx);
-        // 查找条打开时上报查询框的真实选区：IME 组词提交替换选中文字。
-        if view.search.visible {
-            return Some(search_utf16_selection(&view.search));
-        }
-        let text = view.buffer.text();
-        let selection = view
-            .buffer
-            .selection()
-            .map(|selection| selection.range())
-            .unwrap_or_else(|| {
-                let cursor = view.buffer.cursor().char_index;
-                cursor..cursor
-            });
-        Some(UTF16Selection {
-            range: char_range_to_utf16(&text, selection),
-            reversed: false,
-        })
-    }
-
-    fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        let view = self.view.upgrade()?;
-        let view = view.read(cx);
-        (!view.marked_text.is_empty()).then(|| 0..view.marked_text.encode_utf16().count())
-    }
-
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Option<String> {
-        let view = self.view.upgrade()?;
-        let text = view.read(cx).buffer.text();
-        let chars = utf16_range_to_chars(&text, range.clone());
-        *actual_range = Some(range);
-        Some(text.chars().skip(chars.start).take(chars.len()).collect())
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        replacement_range: Option<Range<usize>>,
-        text: &str,
-        _window: &mut Window,
-        cx: &mut App,
-    ) {
-        let Some(view) = self.view.upgrade() else {
-            return;
-        };
-        view.update(cx, |view, cx| {
-            if view.search.visible {
-                view.search.insert_text(text);
-                view.marked_text.clear();
-                view.update_search();
-                cx.notify();
-                return;
-            }
-            if view.vim_enabled && view.vim.mode() != VimMode::Insert {
-                return;
-            }
-            let range = replacement_range
-                .map(|range| utf16_range_to_chars(&view.buffer.text(), range))
-                .or_else(|| view.buffer.selection().map(|selection| selection.range()))
-                .unwrap_or_else(|| {
-                    let cursor = view.buffer.cursor().char_index;
-                    cursor..cursor
-                });
-            let _ = view.buffer.replace(range, text);
-            view.marked_text.clear();
-            view.reparse();
-            view.scroll_cursor_into_view();
-            view.schedule_completion(cx);
-            cx.notify();
-        });
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _replacement_range: Option<Range<usize>>,
-        new_text: &str,
-        _new_marked_range: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(view) = self.view.upgrade() {
-            view.update(cx, |view, cx| {
-                // IME 预编辑开始：预编辑串内联显示，ghost text 让位（FR-EDIT-05 / NFR-07）。
-                view.dismiss_completion();
-                view.marked_text = new_text.to_owned();
-                cx.notify();
-            });
-            // 预编辑串变化时重新上报锚点，候选窗贴住编辑器光标。
-            window.invalidate_character_coordinates();
-        }
-    }
-
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
-        if let Some(view) = self.view.upgrade() {
-            view.update(cx, |view, cx| {
-                view.marked_text.clear();
-                cx.notify();
-            });
-        }
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _range: Range<usize>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Bounds<Pixels>> {
-        // IME 候选窗锚点：光标行文本区 bounds + 光标列前的前缀宽度（探针每帧刷新）。
-        let view = self.view.upgrade()?;
-        let view = view.read(cx);
-        // 查找条打开时候选窗贴住查询框光标，而不是缓冲光标行。
-        if view.search.visible {
-            return search_caret_bounds(&view.search, &view.search_ime_anchor, window);
-        }
-        let (line, col) = view
-            .buffer
-            .line_col_for_char(view.buffer.cursor().char_index)
-            .ok()?;
-        let line_text = view.buffer.text_for_lines(line..line + 1).text;
-        let line_text = line_text.trim_end_matches('\n');
-        let byte: usize = line_text.chars().take(col).map(char::len_utf8).sum();
-        view.ime_anchor.caret_bounds(line_text, byte, window)
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Option<usize> {
-        None
-    }
-}
-
-fn char_range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
-    let start: String = text.chars().take(range.start).collect();
-    let end: String = text.chars().take(range.end).collect();
-    start.encode_utf16().count()..end.encode_utf16().count()
-}
-
-fn utf16_range_to_chars(text: &str, range: Range<usize>) -> Range<usize> {
-    let mut utf16 = 0;
-    let mut start = text.chars().count();
-    for (index, character) in text.chars().enumerate() {
-        if utf16 >= range.start && start == text.chars().count() {
-            start = index;
-        }
-        if utf16 >= range.end {
-            return start..index;
-        }
-        utf16 += character.len_utf16();
-    }
-    if start == text.chars().count() {
-        start = text.chars().count();
-    }
-    start..text.chars().count()
 }
 
 fn default_editor_theme() -> EditorTheme {
@@ -1206,91 +828,6 @@ fn default_editor_theme() -> EditorTheme {
         })
 }
 
-fn line_ranges(source: &str) -> Vec<Range<usize>> {
-    if source.is_empty() {
-        return std::iter::once(0..0).collect();
-    }
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    for line in source.split_inclusive('\n') {
-        let end = start + line.trim_end_matches(['\r', '\n']).len();
-        ranges.push(start..end);
-        start += line.len();
-    }
-    if source.ends_with('\n') {
-        ranges.push(source.len()..source.len());
-    }
-    ranges
-}
-
-fn highlighted_segments(
-    source: &str,
-    line: Range<usize>,
-    spans: &[termior_editor::HighlightSpan],
-    cursor: usize,
-    marked_text: &str,
-    ghost_text: Option<&str>,
-    theme: &EditorTheme,
-) -> Vec<AnyElement> {
-    let ghost_color = parse_hex_alpha(&theme.foreground, 0x55);
-    let ghost = ghost_text.filter(|ghost| !ghost.is_empty());
-    // 光标标记块：ASCII `|` 竖线字符 + IME 预编辑串，其后内联渲染 ghost text
-    // （FR-EDIT-05）。不用 `▏`（字体回退会渲染成宽空白），也不拆成独立
-    // flex 光标元素（真实字体下文本段有被压成逐字换行的先例）。
-    let push_cursor_block = |elements: &mut Vec<AnyElement>| {
-        elements.push(
-            div()
-                .text_color(parse_hex(&theme.cursor))
-                .child(SharedString::from(format!("|{marked_text}")))
-                .into_any_element(),
-        );
-        if let Some(ghost) = ghost {
-            elements.push(
-                div()
-                    .text_color(ghost_color)
-                    .child(SharedString::from(ghost.to_owned()))
-                    .into_any_element(),
-            );
-        }
-    };
-    let mut boundaries = vec![line.start, line.end];
-    for span in spans {
-        if span.byte_range.start < line.end && span.byte_range.end > line.start {
-            boundaries.push(span.byte_range.start.max(line.start));
-            boundaries.push(span.byte_range.end.min(line.end));
-        }
-    }
-    if cursor >= line.start && cursor <= line.end {
-        boundaries.push(cursor);
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    let mut elements = Vec::new();
-    for window in boundaries.windows(2) {
-        let start = window[0];
-        let end = window[1];
-        if cursor == start {
-            push_cursor_block(&mut elements);
-        }
-        if start < end {
-            let kind = spans
-                .iter()
-                .find(|span| span.byte_range.start <= start && span.byte_range.end >= end)
-                .map(|span| span.kind);
-            elements.push(
-                div()
-                    .text_color(color_for_highlight(theme, kind))
-                    .child(SharedString::from(source[start..end].to_owned()))
-                    .into_any_element(),
-            );
-        }
-    }
-    if line.start == line.end || cursor == line.end {
-        push_cursor_block(&mut elements);
-    }
-    elements
-}
-
 fn color_for_highlight(theme: &EditorTheme, kind: Option<HighlightKind>) -> gpui::Rgba {
     parse_hex(match kind {
         Some(HighlightKind::Comment) => &theme.comment,
@@ -1311,63 +848,83 @@ fn parse_hex(value: &str) -> gpui::Rgba {
         .unwrap_or_else(|| gpui::rgba(0xffffffff))
 }
 
-/// 编辑器主题色 + 透明度(行号弱化、搜索命中底色跟随编辑器主题而非应用主题)。
-fn parse_hex_alpha(value: &str, alpha: u32) -> gpui::Rgba {
-    let value = value.trim_start_matches('#');
-    u32::from_str_radix(value, 16)
-        .ok()
-        .map(|rgb| gpui::rgba((rgb << 8) | (alpha & 0xff)))
-        .unwrap_or_else(|| gpui::rgba(0xffffff88))
-}
-
 #[cfg(test)]
-mod ime_tests {
+mod tests {
     use super::*;
-    use gpui::TestAppContext;
 
-    /// IME 候选窗锚点必须落在光标行的文本区：光标下移一行，锚点 y 跟着下移。
-    #[test]
-    fn ime_anchor_tracks_editor_cursor_line() {
-        let mut cx = TestAppContext::single();
+    #[gpui::test]
+    fn edits_selection_and_undo_keep_kit_and_workspace_in_sync(cx: &mut gpui::TestAppContext) {
         let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::untitled(cx));
-
-        let anchor_y = |vcx: &mut gpui::VisualTestContext| {
-            vcx.update(|window, cx| {
-                let mut handler = EditorInputHandler {
-                    view: editor.downgrade(),
-                };
-                handler
-                    .bounds_for_range(0..0, window, cx)
-                    .expect("bounds_for_range must report caret bounds after paint")
-                    .origin
-                    .y
-            })
-        };
-
-        // 光标在第 1 行：先绘制拿到基线锚点。
-        editor.update(vcx, |view, _| {
-            let _ = view.buffer.set_cursor(0);
-        });
         vcx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_selected_range(0..2, cx);
+                s.replace("你好😀", window, cx);
+            });
         });
-        let top = anchor_y(vcx);
-
-        // 光标移到第 2 行（可见范围内），锚点 y 必须下移。
-        editor.update(vcx, |view, _| {
-            let start = view.buffer.text_for_lines(1..2).start_char;
-            let _ = view.buffer.set_cursor(start + 2);
-        });
+        vcx.run_until_parked();
         vcx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
+            window.draw(cx).clear(cx);
+            let view = editor.read(cx);
+            assert!(view.text().starts_with("你好😀 Termior"));
+            assert_eq!(view.cursor_line_col(), (0, 3));
+            assert!(view.is_dirty());
+            editor.update(cx, EditorView::undo);
+            window.draw(cx).clear(cx);
+            let view = editor.read(cx);
+            assert!(view.text().starts_with("// Termior"));
+            assert_eq!(
+                view.state.as_ref().unwrap().read(cx).value().as_ref(),
+                view.text()
+            );
         });
-        let below = anchor_y(vcx);
+    }
 
-        assert!(
-            below > top,
-            "IME anchor must move down with the cursor: top={top:?} below={below:?}"
-        );
+    #[gpui::test]
+    fn edits_crlf_without_shifting_the_next_line_or_losing_undo(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.rs");
+        let original = "abc\r\n中文\r\n";
+        std::fs::write(&path, original).unwrap();
+        let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::open(&path, cx));
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |input, cx| {
+                input.focus(window, cx);
+                let start = input.value().find('中').unwrap();
+                input.set_selected_range(start..start + 3, cx);
+                input.replace("😀", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            editor.update(cx, |view, cx| {
+                assert_eq!(view.text(), "abc\r\n😀文\r\n");
+                view.buffer.save().unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), view.text());
+                view.undo(cx);
+                assert_eq!(view.text(), original);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn ime_anchor_tracks_editor_cursor_line(cx: &mut gpui::TestAppContext) {
+        let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::untitled(cx));
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |s, cx| s.focus(window, cx));
+            window.draw(cx).clear(cx);
+            let top = state.read(cx).cursor_layout().unwrap().0.top();
+            let start = editor.read(cx).buffer.text_for_lines(1..2).start_byte;
+            state.update(cx, |s, cx| s.set_selected_range(start..start, cx));
+            window.draw(cx).clear(cx);
+            let below = state.read(cx).cursor_layout().unwrap().0.top();
+            assert!(below > top, "top={top:?} below={below:?}");
+        });
     }
 }

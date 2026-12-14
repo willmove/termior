@@ -13,10 +13,3 @@ pub(super) fn on_off(value: bool) -> SharedString {
         t!("settings.common.off")
     }
 }
-
-pub(super) fn char_to_byte(text: &str, index: usize) -> usize {
-    text.char_indices()
-        .nth(index)
-        .map(|(byte, _)| byte)
-        .unwrap_or(text.len())
-}

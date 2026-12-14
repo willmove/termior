@@ -2,6 +2,7 @@
 //! 不改动设置里的 Agent 默认模型；选择随会话持久化。
 
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 use termior_theme::ResolvedPalette;
 
 impl ComposerView {
@@ -56,26 +57,27 @@ impl ComposerView {
             .active_chat()
             .map(|profile| format!("{} · {}", profile.display_name, profile.model))
             .unwrap_or_else(|| t!("composer.model_menu.default_unset").to_string());
-        let follow_default = termior_ui_kit::menu_item(p, self.model_choice.is_none(), true)
-            .id("composer-model-default")
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .text_xs()
-            .child(t!("composer.model_menu.follow_default"))
-            .child(
-                div()
-                    .text_color(crate::ui::muted(p))
-                    .child(SharedString::from(default_label)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.choose_model(None, cx);
-                }),
-            )
-            .into_any_element();
+        let follow_default = termior_ui_kit::menu_item(
+            "composer-model-default",
+            p,
+            self.model_choice.is_none(),
+            true,
+        )
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .text_xs()
+        .child(t!("composer.model_menu.follow_default"))
+        .child(
+            div()
+                .text_color(crate::ui::muted(p))
+                .child(SharedString::from(default_label)),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.choose_model(None, cx);
+        }))
+        .into_any_element();
         let mut rows = vec![follow_default];
         let enabled = self
             .model_settings
@@ -125,22 +127,21 @@ impl ComposerView {
                 };
                 let selected = self.model_choice.as_ref() == Some(&choice);
                 rows.push(
-                    termior_ui_kit::menu_item(p, selected, ready)
-                        .id(SharedString::from(format!(
-                            "composer-model-{profile_index}-{model_index}"
-                        )))
-                        .text_xs()
-                        .child(SharedString::from(model))
-                        .when(ready, |item| {
-                            item.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.choose_model(Some(choice.clone()), cx);
-                                }),
-                            )
-                        })
-                        .into_any_element(),
+                    termior_ui_kit::menu_item(
+                        SharedString::from(format!("composer-model-{profile_index}-{model_index}")),
+                        p,
+                        selected,
+                        ready,
+                    )
+                    .text_xs()
+                    .child(SharedString::from(model))
+                    .when(ready, |item| {
+                        item.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.choose_model(Some(choice.clone()), cx);
+                        }))
+                    })
+                    .into_any_element(),
                 );
             }
         }
@@ -151,7 +152,7 @@ impl ComposerView {
             .bottom(px(bottom))
             .min_w(px(260.0))
             .max_h(px(360.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(div().flex().flex_col().gap(px(2.0)).children(rows))
     }
 }

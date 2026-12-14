@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{px, MouseButton, TestAppContext};
+use gpui::{px, TestAppContext};
 
 const SECRET: &str = "sk-testsecretvalue123456";
 
@@ -134,11 +134,7 @@ fn disabling_a_hook_persists_and_the_runner_skips_it(cx: &mut TestAppContext) {
     let toggle = vcx
         .debug_bounds("lifecycle-hook-toggle-0")
         .expect("disable control");
-    vcx.simulate_mouse_down(
-        toggle.center(),
-        MouseButton::Left,
-        gpui::Modifiers::default(),
-    );
+    vcx.simulate_click(toggle.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
 
     let loaded =

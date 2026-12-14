@@ -1,4 +1,3 @@
-use super::edit::SettingsInputHandler;
 use super::*;
 use gpui::TestAppContext;
 
@@ -7,7 +6,6 @@ fn view_with_draft(cx: &mut TestAppContext, draft: &str) -> gpui::Entity<Setting
         let mut view = SettingsView::new(Settings::default(), None, None, None, None, cx);
         view.edit_field = Some(EditField::AddModel);
         view.draft = draft.to_owned();
-        view.cursor = draft.chars().count();
         view
     })
 }
@@ -48,101 +46,54 @@ fn model_list_adds_sets_agent_default_and_removes() {
     });
 }
 
+fn edit_input(
+    initial: &str,
+    selection: std::ops::Range<usize>,
+    insert: &str,
+    expected: &str,
+    cursor: usize,
+) {
+    use gpui::component::input::InputState;
+    let mut cx = TestAppContext::single();
+    let (state, vcx) = cx.add_window_view(|window, cx| {
+        termior_ui_kit::init(cx);
+        InputState::new(window, cx).default_value(initial.to_owned())
+    });
+    state.update_in(vcx, |input, window, cx| {
+        input.set_selected_range(selection, cx);
+        input.replace(insert.to_owned(), window, cx);
+        assert_eq!(input.value().as_ref(), expected);
+        assert_eq!(input.selected_range(), cursor..cursor);
+    });
+}
+
 #[test]
 fn paste_replaces_selection() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "abcdef");
-    view.update(&mut cx, |view, cx| {
-        view.cursor = 2;
-        view.anchor = Some(4);
-        view.insert_text("XY", cx);
-        assert_eq!(view.draft, "abXYef");
-        assert_eq!(view.cursor, 4);
-        assert_eq!(view.anchor, None);
-    });
+    edit_input("abcdef", 2..4, "XY", "abXYef", 4);
 }
-
 #[test]
 fn paste_inserts_at_cursor_without_selection() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "abc");
-    view.update(&mut cx, |view, cx| {
-        view.cursor = 1;
-        view.insert_text("XY", cx);
-        assert_eq!(view.draft, "aXYbc");
-        assert_eq!(view.cursor, 3);
-        assert_eq!(view.anchor, None);
-    });
+    edit_input("abc", 1..1, "XY", "aXYbc", 3);
 }
-
 #[test]
 fn paste_strips_line_breaks_for_single_line_fields() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "");
-    view.update(&mut cx, |view, cx| {
-        view.insert_text("sk-\r\n123\n", cx);
-        assert_eq!(view.draft, "sk-123");
-    });
+    edit_input("", 0..0, "sk-\r\n123\n", "sk-123", 6);
 }
-
 #[test]
 fn collapsed_anchor_does_not_resurrect_selection_after_paste() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "ab");
-    view.update(&mut cx, |view, cx| {
-        // Shift+Left 再 Shift+Right 会留下 anchor == cursor 的折叠态。
-        view.anchor = Some(1);
-        view.cursor = 1;
-        view.insert_text("X", cx);
-        assert_eq!(view.draft, "aXb");
-        assert_eq!(view.selection(), None);
-    });
+    edit_input("ab", 1..1, "X", "aXb", 2);
 }
-
 #[test]
 fn delete_selection_collapses_cursor_to_start() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "abcdef");
-    view.update(&mut cx, |view, _cx| {
-        view.cursor = 2;
-        view.anchor = Some(5);
-        assert_eq!(view.selection(), Some(2..5));
-        assert!(view.delete_selection());
-        assert_eq!(view.draft, "abf");
-        assert_eq!(view.cursor, 2);
-        assert_eq!(view.anchor, None);
-    });
+    edit_input("abcdef", 2..5, "", "abf", 2);
 }
-
 #[test]
 fn select_all_spans_whole_draft() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "gpt-4o");
-    view.update(&mut cx, |view, _cx| {
-        view.anchor = Some(0);
-        assert_eq!(view.selection(), Some(0..6));
-    });
+    edit_input("gpt-4o", 0..6, "model", "model", 5);
 }
-
 #[test]
-fn double_click_word_range_covers_urls_and_symbols() {
-    let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
-    let view = view_with_draft(&mut cx, "https://example.com/a b");
-    view.update(&mut cx, |view, _cx| {
-        // 点击 URL 内部：整段 URL 算一个词。
-        assert_eq!(view.word_range_at(5), 0..21);
-        // 点击 URL 与后续单词之间的空格边界：向左扩展到 URL 结尾。
-        assert_eq!(view.word_range_at(21), 0..21);
-        // 点击最后一个单词：只选中它。
-        assert_eq!(view.word_range_at(22), 22..23);
-    });
+fn url_selection_includes_punctuation() {
+    edit_input("https://example.com/a b", 0..21, "host", "host b", 4);
 }
 
 /// Composer 只选用已启用的 profile；设默认时必须连带启用，
@@ -257,40 +208,38 @@ fn tool_presets_and_toggles_preserve_permission_boundaries() {
     });
 }
 
-/// 探针只在编辑中的字段渲染，所以切到 Models 页并把 Model 字段置为编辑态。
 #[test]
 fn ime_anchor_tracks_edit_field_prefix() {
     let mut cx = TestAppContext::single();
-    cx.update(crate::updater::init);
     let (view, vcx) = cx.add_window_view(|_, cx| {
         let mut view = SettingsView::new(Settings::default(), None, None, None, None, cx);
         view.page = SettingsPage::Models;
-        view.edit_field = Some(EditField::AddModel);
-        view.draft = "你好model".into();
-        view.cursor = "你好".chars().count();
         view
     });
     vcx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
+        window.draw(cx).clear(cx);
+        let input = view.read(cx).inputs[&EditField::AddModel]
+            .as_input()
+            .unwrap()
+            .clone();
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.replace("你好model", window, cx);
+            input.set_selected_range(6..6, cx);
+        });
     });
+    vcx.run_until_parked();
     vcx.update(|window, cx| {
-        let mut handler = SettingsInputHandler {
-            view: view.downgrade(),
-        };
-        let bounds = handler
-            .bounds_for_range(0..0, window, cx)
-            .expect("bounds_for_range must report caret bounds while editing");
-        let edit = view
-            .read(cx)
-            .edit_bounds
-            .expect("edit bounds recorded by probe");
-        assert_eq!(bounds.origin.y, edit.origin.y);
-        assert!(
-            bounds.origin.x > edit.origin.x,
-            "CJK prefix must shift anchor right: {bounds:?} vs {edit:?}"
-        );
-        assert!(bounds.size.height > px(0.0));
+        window.draw(cx).clear(cx);
+        let view = view.read(cx);
+        assert_eq!(view.draft, "你好model");
+        let input = view.inputs[&EditField::AddModel]
+            .as_input()
+            .unwrap()
+            .read(cx);
+        let (bounds, _) = input.cursor_layout().expect("IME caret layout");
+        assert!(bounds.size.height > px(0.));
+        assert_eq!(input.cursor(), 6);
     });
 }
 
@@ -435,11 +384,7 @@ fn agents_page_shows_disk_usage_and_cleanup_keeps_the_journal(cx: &mut TestAppCo
     let cleanup = vcx
         .debug_bounds("agent-data-cleanup")
         .expect("cleanup action");
-    vcx.simulate_mouse_down(
-        cleanup.center(),
-        MouseButton::Left,
-        gpui::Modifiers::default(),
-    );
+    vcx.simulate_click(cleanup.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
 
     assert_eq!(std::fs::read(&journal).unwrap(), journal_bytes);

@@ -238,8 +238,28 @@ impl WorkspaceView {
                 {
                     return;
                 }
+                // Share progress only with terminals in this tab. The first
+                // successful spawn creates the group, regardless of spawn order.
+                let group = workspace
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| {
+                        tab.panes.values().find_map(|pane| match pane {
+                            PaneContent::Terminal(view) => Some(view.read(cx).output_group.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
                 let entity = cx.new(|cx| {
-                    TerminalView::from_bridge(bridge, palette, terminal_settings, keymap, cx)
+                    TerminalView::from_bridge_in_group(
+                        bridge,
+                        palette,
+                        terminal_settings,
+                        keymap,
+                        group,
+                        cx,
+                    )
                 });
                 let register_tunnels = tunnels;
                 let terminal_focus = entity.read(cx).focus_handle(cx);
@@ -465,13 +485,9 @@ impl WorkspaceView {
         cx.notify();
     }
     pub fn open_ssh_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.ssh_manager_window {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
-                return;
-            }
+        if let Some(handle) = self.ssh_manager_window.as_ref().filter(|w| w.live(cx)) {
+            handle.activate(cx);
+            return;
         }
         let workspace = cx.entity().downgrade();
         let main_window = window.window_handle();
@@ -484,9 +500,10 @@ impl WorkspaceView {
             });
         });
         let bounds = Bounds::centered(None, size(px(860.), px(620.)), cx);
-        match cx.open_window(
+        let opening = ChildWindow::open(
             app_identity::window_options(WindowBounds::Windowed(bounds)),
-            |window, cx| {
+            cx,
+            move |window, cx| {
                 let view = cx.new(|cx| crate::ssh_view::SshView::new(dir, connect, cx));
                 window.set_window_title(&t!("ws.ssh_manager_title"));
                 window.on_window_should_close(cx, |window, _| {
@@ -496,9 +513,8 @@ impl WorkspaceView {
                 window.focus(&view.read(cx).focus_handle(cx), cx);
                 view
             },
-        ) {
-            Ok(handle) => {
-                if let Ok(view) = handle.entity(cx) {
+            |this, result, cx| match result {
+                Ok(view) => {
                     cx.subscribe(
                         &view,
                         |this, _, _: &crate::ssh_view::ProfilesChanged, cx| {
@@ -508,13 +524,15 @@ impl WorkspaceView {
                     )
                     .detach();
                 }
-                self.ssh_manager_window = Some(handle);
-            }
-            Err(error) => {
-                self.command_message =
-                    Some(tf!("ws.ssh_manager_error", "error" => error).to_string())
-            }
-        }
+                Err(error) => {
+                    this.command_message =
+                        Some(tf!("ws.ssh_manager_error", "error" => error).to_string());
+                    cx.notify();
+                }
+            },
+        );
+        opening.activate(cx);
+        self.ssh_manager_window = Some(opening);
     }
     /// A terminal's shell exited: close its pane, and the whole tab when the pane
     /// was the tab's last one. Runs regardless of which pane is focused — the shell

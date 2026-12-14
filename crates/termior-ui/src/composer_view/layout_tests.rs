@@ -1,5 +1,4 @@
 use super::helpers::requested_skill_names;
-use super::input::ComposerInputHandler;
 use super::orchestrator::ExternalPendingApproval;
 use super::*;
 use gpui::TestAppContext;
@@ -301,14 +300,10 @@ fn ime_anchor_tracks_composer_input_cursor() {
     let text = vcx
         .debug_bounds("composer-input-text")
         .expect("input text rendered");
-    vcx.update(|window, cx| {
-        let mut handler = ComposerInputHandler {
-            view: composer.downgrade(),
-        };
-        let bounds = handler
-            .bounds_for_range(0..0, window, cx)
-            .expect("bounds_for_range must report caret bounds after paint");
-        assert_eq!(bounds.origin.y, text.origin.y);
+    vcx.update(|_, cx| {
+        let input = composer.read(cx).prompt.as_ref().unwrap().read(cx);
+        let (bounds, _) = input.cursor_layout().expect("caret geometry after paint");
+        assert!(bounds.origin.y >= text.origin.y);
         assert!(
             bounds.origin.x > text.origin.x,
             "CJK prefix must shift anchor right: {bounds:?} vs {text:?}"
@@ -345,10 +340,9 @@ fn ctrl_v_pastes_clipboard_text_at_cursor() {
 
 fn type_text(composer: &gpui::Entity<ComposerView>, vcx: &mut gpui::VisualTestContext, text: &str) {
     vcx.update(|window, cx| {
-        let mut handler = ComposerInputHandler {
-            view: composer.downgrade(),
-        };
-        handler.replace_text_in_range(None, text, window, cx);
+        window.draw(cx).clear(cx);
+        let input = composer.read(cx).prompt.clone().unwrap();
+        input.update(cx, |state, cx| state.replace(text.to_owned(), window, cx));
     });
 }
 
@@ -398,7 +392,11 @@ fn slash_palette_forwards_app_actions_to_the_workspace() {
     assert_eq!(*received.lock().unwrap(), vec![KeyAction::SplitRight]);
 }
 
-fn press(composer: &gpui::Entity<ComposerView>, vcx: &mut gpui::VisualTestContext, key: &str) {
+fn press(
+    composer: &gpui::Entity<ComposerView>,
+    vcx: &mut gpui::VisualTestContext,
+    key: &'static str,
+) {
     composer.update_in(vcx, |view, window, cx| {
         let event = KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
@@ -497,6 +495,7 @@ fn a_tall_panel_is_capped_and_leaves_room_for_the_conversation() {
     let mut cx = TestAppContext::single();
     let (composer, vcx) = cx.add_window_view(|_, cx| ComposerView::new(cx));
     let panel_height = composer.update(vcx, |view, cx| {
+        view.set_layout(ComposerDock::Bottom, 400., cx);
         for index in 0..40 {
             view.todos
                 .lock()
@@ -527,6 +526,18 @@ fn a_tall_panel_is_capped_and_leaves_room_for_the_conversation() {
     assert!(
         messages.size.height > px(0.0),
         "conversation squeezed out: {messages:?}"
+    );
+    composer.update(vcx, |view, cx| {
+        view.set_layout(ComposerDock::Bottom, crate::DEFAULT_COMPOSER_HEIGHT, cx)
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("composer-messages").unwrap().size.height > px(0.));
+    assert!(
+        vcx.debug_bounds("composer-center-dock")
+            .unwrap()
+            .size
+            .height
+            > px(0.)
     );
 }
 

@@ -94,6 +94,8 @@
   "composer.memory.title": "Memoria del agente",
   "composer.memory.updated": "Memoria {id} actualizada",
   "composer.message_agent": "Termior",
+  "composer.latest": "Ir al último mensaje",
+  "composer.prompt": "Escribe un mensaje",
   "composer.message_you": "Tú",
   "composer.mode.auto_desc": "Aprobar manualmente las herramientas restringidas",
   "composer.mode.backend_hint": "Las aprobaciones las solicita el backend externo",

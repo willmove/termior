@@ -193,6 +193,7 @@ impl EglContext {
 
 /// A wrapper around a [`glow::Context`] and the required EGL context that uses locking to guarantee
 /// exclusive access when shared with multiple threads.
+#[derive(Debug)]
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
@@ -266,6 +267,7 @@ struct EglContextLock<'a> {
 }
 
 /// A guard containing a lock to an [`AdapterContext`], while the GL context is kept current.
+#[expect(missing_debug_implementations)]
 pub struct AdapterContextLock<'a> {
     glow: MutexGuard<'a, ManuallyDrop<glow::Context>>,
     egl: Option<EglContextLock<'a>>,
@@ -343,6 +345,11 @@ struct Inner {
     /// Method by which the framebuffer should support srgb
     srgb_kind: SrgbFrameBufferKind,
 }
+
+#[cfg(send_sync)]
+unsafe impl Send for Inner {}
+#[cfg(send_sync)]
+unsafe impl Sync for Inner {}
 
 // Different calls to `eglGetPlatformDisplay` may return the same `Display`, making it a global
 // state of all our `EglContext`s. This forces us to track the number of such context to prevent
@@ -461,17 +468,18 @@ impl Inner {
 
         let mut context_attributes = vec![];
         let mut gl_context_attributes = vec![];
-        let mut legacy_gl_context_attributes = vec![];
         let mut gles_context_attributes = vec![];
-        // Prefer core storage-buffer shader support, with the original 3.3 fallback below.
         gl_context_attributes.push(khronos_egl::CONTEXT_MAJOR_VERSION);
-        gl_context_attributes.push(4);
+        gl_context_attributes.push(3);
         gl_context_attributes.push(khronos_egl::CONTEXT_MINOR_VERSION);
-        gl_context_attributes.push(5);
-        legacy_gl_context_attributes.push(khronos_egl::CONTEXT_MAJOR_VERSION);
-        legacy_gl_context_attributes.push(3);
-        legacy_gl_context_attributes.push(khronos_egl::CONTEXT_MINOR_VERSION);
-        legacy_gl_context_attributes.push(3);
+        gl_context_attributes.push(3);
+        // Termior: try 4.5 for storage buffers, retaining the upstream 3.3 fallback.
+        let mut preferred_gl_context_attributes = vec![
+            khronos_egl::CONTEXT_MAJOR_VERSION,
+            4,
+            khronos_egl::CONTEXT_MINOR_VERSION,
+            5,
+        ];
         if supports_opengl && force_gles_minor_version != wgt::Gles3MinorVersion::Automatic {
             log::warn!("Ignoring specified GLES minor version as OpenGL is used");
         }
@@ -504,8 +512,8 @@ impl Inner {
             context_attributes.push(khr_context_flags);
         }
 
+        preferred_gl_context_attributes.extend(&context_attributes);
         gl_context_attributes.extend(&context_attributes);
-        legacy_gl_context_attributes.extend(&context_attributes);
         gles_context_attributes.extend(&context_attributes);
 
         let context = {
@@ -590,18 +598,14 @@ impl Inner {
             };
 
             let result = if supports_opengl {
-                create_context(khronos_egl::OPENGL_API, &gl_context_attributes)
-                    .or_else(|gl_error| {
-                        log::debug!("Failed to create OpenGL 4.5 context: {gl_error}, retrying with OpenGL 3.3");
-                        create_context(
-                            khronos_egl::OPENGL_API,
-                            &legacy_gl_context_attributes,
-                        )
-                    })
-                    .or_else(|gl_error| {
+                create_context(khronos_egl::OPENGL_API, &preferred_gl_context_attributes)
+                    .or_else(|_| create_context(khronos_egl::OPENGL_API, &gl_context_attributes))
+                    .or_else(
+                    |gl_error| {
                         log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
                         create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
-                    })
+                    },
+                )
             } else {
                 create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
             };
@@ -688,6 +692,7 @@ struct WindowSystemInterface {
     kind: WindowKind,
 }
 
+#[derive(Debug)]
 pub struct Instance {
     wsi: WindowSystemInterface,
     flags: wgt::InstanceFlags,
@@ -720,8 +725,8 @@ impl Instance {
     }
 }
 
-unsafe impl Send for Instance {}
-unsafe impl Sync for Instance {}
+#[cfg(send_sync)]
+static_assertions::assert_impl_all!(Instance: Send, Sync);
 
 impl crate::Instance for Instance {
     type A = super::Api;
@@ -848,6 +853,7 @@ impl crate::Instance for Instance {
                 .map_err(instance_err("failed to get XCB display"))?;
                 (display, WindowKind::X11)
             }
+            // Termior: present XCB windows on Mesa versions without EGL_EXT_platform_xcb.
             (Some(Rdh::Xcb(_)), Some(_))
                 if client_ext_str.contains("EGL_EXT_platform_x11") =>
             {
@@ -864,8 +870,10 @@ impl crate::Instance for Instance {
                 log::debug!(
                     "No (or unknown) windowing system ({x:?}) present. Using surfaceless platform"
                 );
-                #[allow(clippy::unnecessary_literal_unwrap)]
-                // This is only a literal on Emscripten
+                #[allow(
+                    clippy::unnecessary_literal_unwrap,
+                    reason = "this is only a literal on Emscripten"
+                )]
                 // TODO: This extension is also supported on EGL 1.4 with EGL_EXT_platform_base: https://registry.khronos.org/EGL/extensions/MESA/EGL_MESA_platform_surfaceless.txt
                 let egl = egl1_5.expect("Failed to get EGL 1.5 for surfaceless");
                 let display = unsafe {

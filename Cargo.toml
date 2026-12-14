@@ -26,7 +26,7 @@ members = [
     "crates/termior-bench",
     "crates/termior",
 ]
-exclude = ["vendor/sum_tree"]
+exclude = ["vendor/gpui_wgpu", "vendor/wgpu-hal"]
 
 [workspace.package]
 version = "0.3.2"
@@ -37,41 +37,41 @@ repository = "https://github.com/willmove/termior"
 
 # 统一版本管理（对齐 Spec §3.1「版本与依赖纪律」）
 [workspace.dependencies]
+# Kit re-exports its pinned GPUI runtime, including the procedural macro paths.
+gpui = { package = "gpui-kit", version = "=0.13.0" }
 termior-ssh = { path = "crates/termior-ssh" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 # 跨 crate 共享的逻辑与运行时依赖统一在此锁定版本；各 crate 只声明实际使用项。
-similar = "1"
-nucleo = "0.5"
+similar = "3.3"
 nucleo-matcher = "0.3"
-dirs = "6"
+dirs = "7"
 tempfile = "3"
 globset = "0.4"
 ignore = "0.4"
-keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 
 # 终端运行时依赖（spec §3.1：portable-pty / alacritty_terminal）。
 portable-pty = "0.9"
 alacritty_terminal = "0.26"
-vte = "0.13"
 futures = "0.3"
 log = "0.4"
 ropey = "1.6"
-tree-sitter = "0.25"
+tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
-tree-sitter-python = "0.23"
-tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
 tree-sitter-typescript = "0.23"
-tree-sitter-go = "0.23"
+tree-sitter-go = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-html = "0.23"
-tree-sitter-css = "0.23"
+tree-sitter-css = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-md = "0.5"
-notify = "8.2"
+notify = "9"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
@@ -79,18 +79,20 @@ git2 = "0.21"
 regex = "1"
 url = "2"
 pulldown-cmark = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+base64 = "0.23"
+rfd = "0.18"
 wait-timeout = "0.2"
 winapi-util = "0.1"
-sha2 = "0.10"
+hex = "0.4"
+sha2 = "0.11"
 zeroize = "1"
 semver = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-chrono-tz = { version = "0.10", features = ["serde"] }
-criterion = { version = "0.5", default-features = false }
+# Keep IANA schedule support available on hosts without a system zoneinfo database.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+criterion = { version = "0.8", default-features = false }
 # NFR 基准 harness 用：进程级 RSS / 冷启动测量（spec §8 NFR-01/04）。
-sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 termior-theme = { path = "crates/termior-theme" }
 termior-store = { path = "crates/termior-store" }
@@ -110,26 +112,29 @@ termior-agent-host = { path = "crates/termior-agent-host" }
 termior-hooks = { path = "crates/termior-hooks" }
 termior-terminal = { path = "crates/termior-terminal" }
 termior-editor = { path = "crates/termior-editor" }
-termior-bench = { path = "crates/termior-bench" }
-termior = { path = "crates/termior" }
 
 [profile.release]
-# 对齐 Spec NFR-05 / NFR-11：Release 产物体积与启动时间门槛
-opt-level = 3
-lto = "thin"
+# Optimize the desktop binary as a unit; keep unwinding for worker recovery.
+opt-level = "s"
+lto = "fat"
 strip = true
 codegen-units = 1
 
-[patch.crates-io]
-# gpui-wry must share the exact GPUI source/revision with the application.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "3565c49" }
-# Legacy Mesa X11 and software-rendering compatibility. See vendor/README.md.
-wgpu-hal = { path = "vendor/wgpu-hal" }
+# Preserve throughput in the byte parser, terminal grid and syntax engine.
+[profile.release.package.vte]
+opt-level = 3
 
-# Windows secondary-window close race fix (clear callbacks in Drop). See vendor/README.md.
-[patch."https://github.com/zed-industries/zed"]
-gpui_windows = { path = "vendor/gpui_windows" }
-# Software OpenGL backend selection and path-rendering compatibility.
-gpui_wgpu = { path = "vendor/gpui_wgpu" }
-# Keep the pinned GPUI's sum tree without its Zed profiling dependencies.
-sum_tree = { path = "vendor/sum_tree" }
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+# Term<TerminalEventProxy> is monomorphized in this crate, not in vte.
+[profile.release.package.termior-terminal]
+opt-level = 3
+
+[profile.release.package.tree-sitter]
+opt-level = 3
+
+# Linux software OpenGL compatibility. See vendor/README.md.
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui_wgpu" }
+wgpu-hal = { path = "vendor/wgpu-hal" }

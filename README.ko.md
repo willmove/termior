@@ -64,8 +64,8 @@ xattr -cr /Applications/Termior.app
 
 ```text
 crates/
-  termior                  GPUI 진입점, 앱 부트스트랩, 데스크톱 배선
-  termior-ui               GPUI 뷰 레이어, 탭/사이드바/워크스페이스 영속 상태
+  termior                  GPUI Kit 진입점, 앱 부트스트랩, 데스크톱 배선
+  termior-ui               GPUI Kit 뷰 레이어, 탭/사이드바/워크스페이스 영속 상태
   termior-ui-kit           공유 컨트롤, 패인 레이아웃, 검색 모델
   termior-i18n             컴파일 시간 내장 번역 테이블과 로케일 폴백
   termior-terminal         PTY 세션, 프로세스 수명 주기, 바이트 브리지
@@ -180,4 +180,4 @@ Windows는 Inno Setup, macOS는 DMG를 열어 앱을 드래그로 교체, Linux�
 
 ### 라이선스
 
-프로젝트 자체는 [MIT License](LICENSE) 하에 배포됩니다. 제3자 의존성 라이선스는 `cargo deny --exclude termior check`로 감사합니다. [LICENSE-APACHE](LICENSE-APACHE)는 vendored `gpui_windows`의 업스트림 Apache-2.0 조항을 보존하기 위해서만 존재하며, GPUI 업스트림 의존성 트리는 별도로 검증됩니다.
+프로젝트 자체는 [MIT License](LICENSE) 하에 배포됩니다. 제3자 의존성 라이선스는 `cargo deny --locked check`로 감사합니다. [Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

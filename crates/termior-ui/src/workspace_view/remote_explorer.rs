@@ -2,9 +2,7 @@
 
 use super::commands::CommandMode;
 use super::explorer_actions::{ExplorerContextAction, ExplorerContextTarget};
-use super::helpers::{
-    explorer_icon, explorer_tool_button, gpui_color, remote_icon_kind, scroll_thumb_geometry,
-};
+use super::helpers::{explorer_icon, explorer_tool_button, gpui_color, remote_icon_kind};
 use super::*;
 
 pub(super) struct RemoteExplorerState {
@@ -102,58 +100,67 @@ impl WorkspaceView {
         }
         let dir = self.data_dir.clone();
         let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(620.), px(440.)), cx));
-        match cx.open_window(app_identity::window_options(bounds), |window, cx| {
-            let view = cx.new(|cx| crate::ssh_view::SshView::new_shared_prompt(challenge, dir, cx));
-            window.set_window_title(&t!("ws.ssh_auth_window_title"));
-            window.on_window_should_close(cx, |window, _| {
-                window.remove_window();
-                false
-            });
-            window.focus(&view.read(cx).focus_handle(cx), cx);
-            window.activate_window();
-            view
-        }) {
-            Ok(handle) => {
-                if let Ok(view) = handle.entity(cx) {
-                    cx.subscribe(
-                        &view,
-                        |this, _, _: &crate::ssh_view::ProfilesChanged, cx| {
-                            this.reload_ssh_profiles();
-                            cx.notify();
-                            if let Some(manager) = this.ssh_manager_window {
-                                let _ = manager.update(cx, |view, _, cx| {
-                                    view.refresh_credential_preferences(cx)
-                                });
-                            }
-                        },
-                    )
-                    .detach();
+        let opening = gpui::open_window(
+            app_identity::window_options(bounds),
+            cx,
+            move |window, cx| {
+                let view =
+                    cx.new(|cx| crate::ssh_view::SshView::new_shared_prompt(challenge, dir, cx));
+                window.set_window_title(&t!("ws.ssh_auth_window_title"));
+                window.on_window_should_close(cx, |window, _| {
+                    window.remove_window();
+                    false
+                });
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+                window.activate_window();
+                view
+            },
+        );
+        cx.spawn(async move |workspace, cx| {
+            let (handle, view) = match opening.await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = workspace.update(cx, |ws, cx| {
+                        ws.command_message =
+                            Some(tf!("ws.ssh_auth_window_failed", "error" => error).to_string());
+                        cx.notify();
+                    });
+                    return;
                 }
-                cx.spawn(async move |_, cx| loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
-                    let cancelled = cancelled.load(Ordering::Acquire);
-                    if handle
-                        .update(cx, |_, window, _| {
-                            if cancelled {
-                                window.remove_window();
-                            }
-                        })
-                        .is_err()
-                        || cancelled
-                    {
-                        break;
-                    }
-                })
+            };
+            let _ = workspace.update(cx, |_, cx| {
+                cx.subscribe(
+                    &view,
+                    |this, _, _: &crate::ssh_view::ProfilesChanged, cx| {
+                        this.reload_ssh_profiles();
+                        cx.notify();
+                        if let Some(manager) = &this.ssh_manager_window {
+                            manager.update(cx, |view, cx| view.refresh_credential_preferences(cx));
+                        }
+                    },
+                )
                 .detach();
+            });
+            drop(view);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let cancelled = cancelled.load(Ordering::Acquire);
+                if handle
+                    .update(cx, |_, window, _| {
+                        if cancelled {
+                            window.remove_window();
+                        }
+                    })
+                    .is_err()
+                    || cancelled
+                {
+                    break;
+                }
             }
-            Err(error) => {
-                self.command_message =
-                    Some(tf!("ws.ssh_auth_window_failed", "error" => error).to_string());
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
     fn ensure_remote_explorer(
         &mut self,
@@ -330,59 +337,6 @@ impl WorkspaceView {
         self.remote_auth_sessions.remove(&tab_id);
         self.remote_explorer_paths.remove(&tab_id);
         self.remote_terminal_cwds.remove(&tab_id);
-        if self
-            .remote_explorer_scroll_drag
-            .is_some_and(|(drag_tab, _)| drag_tab == tab_id)
-        {
-            self.remote_explorer_scroll_drag = None;
-        }
-    }
-    fn begin_remote_explorer_scroll_drag(&mut self, tab_id: TabId, pointer_y: Pixels) {
-        let Some(scroll) = self
-            .remote_explorers
-            .get(&tab_id)
-            .map(|state| state.scroll.clone())
-        else {
-            return;
-        };
-        let bounds = scroll.bounds();
-        let (thumb_top, thumb_height) = scroll_thumb_geometry(
-            f32::from(bounds.size.height).max(1.0),
-            f32::from(scroll.max_offset().y),
-            f32::from(scroll.offset().y),
-        );
-        let pointer = f32::from(pointer_y - bounds.top());
-        let pointer_offset = if pointer >= thumb_top && pointer <= thumb_top + thumb_height {
-            pointer - thumb_top
-        } else {
-            thumb_height / 2.0
-        };
-        self.remote_explorer_scroll_drag = Some((tab_id, pointer_offset));
-        self.scroll_remote_explorer_to_pointer(tab_id, pointer_y, pointer_offset);
-    }
-    fn scroll_remote_explorer_to_pointer(
-        &self,
-        tab_id: TabId,
-        pointer_y: Pixels,
-        pointer_offset: f32,
-    ) {
-        let Some(scroll) = self
-            .remote_explorers
-            .get(&tab_id)
-            .map(|state| &state.scroll)
-        else {
-            return;
-        };
-        let bounds = scroll.bounds();
-        let viewport_height = f32::from(bounds.size.height).max(1.0);
-        let max_offset = f32::from(scroll.max_offset().y).max(0.0);
-        let (_, thumb_height) =
-            scroll_thumb_geometry(viewport_height, max_offset, f32::from(scroll.offset().y));
-        let pointer = f32::from(pointer_y - bounds.top());
-        let ratio = ((pointer - pointer_offset) / (viewport_height - thumb_height).max(1.0))
-            .clamp(0.0, 1.0);
-        let offset = scroll.offset();
-        scroll.set_offset(gpui::point(offset.x, px(-max_offset * ratio)));
     }
     pub(super) fn active_remote_explorer_context(
         &self,
@@ -975,43 +929,7 @@ impl WorkspaceView {
         } else {
             format!("{}@{}", profile.user, profile.host)
         };
-        let scrollbar_scroll = scroll.clone();
-        let scrollbar_thumb = ui::alpha(self.palette.foreground, 0.55);
-        let scrollbar = div()
-            .id("remote-explorer-scrollbar")
-            .debug_selector(|| "remote-explorer-scrollbar".into())
-            .w(px(10.0))
-            .h_full()
-            .flex_shrink_0()
-            .cursor_pointer()
-            .bg(ui::alpha(self.palette.foreground, 0.08))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.begin_remote_explorer_scroll_drag(tab_id, event.position.y);
-                    cx.notify();
-                }),
-            )
-            .child(
-                canvas(
-                    |bounds, _, _| bounds,
-                    move |bounds, _, window, _| {
-                        let (top, height) = scroll_thumb_geometry(
-                            f32::from(bounds.size.height),
-                            f32::from(scrollbar_scroll.max_offset().y),
-                            f32::from(scrollbar_scroll.offset().y),
-                        );
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                bounds.origin + gpui::point(px(2.0), px(top)),
-                                size(px(6.0), px(height)),
-                            ),
-                            scrollbar_thumb,
-                        ));
-                    },
-                )
-                .size_full(),
-            );
+        let scrollbar = termior_ui_kit::scrollbar("remote-explorer-scrollbar", &scroll);
         Some(
             div()
                 .flex()
@@ -1083,28 +1001,6 @@ impl WorkspaceView {
                         .flex_1()
                         .min_h(px(0.0))
                         .min_w(px(0.0))
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            if event.pressed_button == Some(MouseButton::Left) {
-                                if let Some((drag_tab, pointer_offset)) =
-                                    this.remote_explorer_scroll_drag
-                                {
-                                    if drag_tab == tab_id {
-                                        this.scroll_remote_explorer_to_pointer(
-                                            tab_id,
-                                            event.position.y,
-                                            pointer_offset,
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            } else if event.pressed_button != Some(MouseButton::Left) {
-                                this.remote_explorer_scroll_drag = None;
-                            }
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| this.remote_explorer_scroll_drag = None),
-                        )
                         .child(
                             div()
                                 .id("remote-explorer-scroll")
@@ -1114,7 +1010,6 @@ impl WorkspaceView {
                                 .overflow_x_scroll()
                                 .overflow_y_scroll()
                                 .track_scroll(&scroll)
-                                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {

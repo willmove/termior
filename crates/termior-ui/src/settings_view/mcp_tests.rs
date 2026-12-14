@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{px, MouseButton, TestAppContext};
+use gpui::{px, TestAppContext};
 use termior_agent_host::{
     mcp_servers_path, McpLoginStatus, McpRemoteServer, McpServerCatalog,
     MCP_AUTH_DETAIL_REFRESH_REJECTED,
@@ -66,11 +66,7 @@ fn mcp_page_shows_login_status_and_logout_clears_it(cx: &mut TestAppContext) {
         .is_some());
     assert!(vcx.debug_bounds("mcp-sign-in-wiki").is_some());
     let logout = vcx.debug_bounds("mcp-logout-docs").expect("logout action");
-    vcx.simulate_mouse_down(
-        logout.center(),
-        MouseButton::Left,
-        gpui::Modifiers::default(),
-    );
+    vcx.simulate_click(logout.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
     draw(vcx);
 

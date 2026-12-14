@@ -37,7 +37,7 @@ Neither right-click → Open nor System Settings → Privacy & Security → Open
 
 ### Current desktop milestone
 
-The workspace has moved from a pure-logic prototype to a buildable GPUI desktop workbench. It currently includes:
+The workspace has moved from a pure-logic prototype to a buildable GPUI Kit desktop workbench. It currently includes:
 
 - Persistent workspaces, 8 tab kinds, splits, Explorer / Source Control / History sidebars, a status bar, and a separate settings window;
 - A real terminal built on portable-pty and alacritty_terminal: shell integration (bash/zsh/fish/PowerShell), OSC 7/133/777, IME, search, scrollback, URL and localhost detection, and Windows Job Objects; a Settings default-shell picker (system default / detected shells incl. Git Bash and WSL distros / manual path) plus an optional ask-on-new-terminal shell menu; a copy/paste/select-all context menu;
@@ -66,8 +66,8 @@ The latest tagged release is `v0.2.1`; the workspace version lives in [Cargo.tom
 
 ```text
 crates/
-  termior                  GPUI entry point, application bootstrap, and desktop wiring
-  termior-ui               GPUI view layer, persisted tab / sidebar / workspace state
+  termior                  GPUI Kit entry point, application bootstrap, and desktop wiring
+  termior-ui               GPUI Kit view layer, persisted tab / sidebar / workspace state
   termior-ui-kit           shared controls, pane layout, and search models
   termior-i18n             compile-time embedded translation tables and locale fallback
   termior-terminal         PTY sessions, process lifecycle, and the byte bridge
@@ -91,7 +91,7 @@ crates/
 
 ### Build and verify
 
-Stable Rust, the platform-native build toolchain, and GPUI's system dependencies are required.
+Use Rust 1.100.1 from `rust-toolchain.toml`, the native build toolchain and the platform dependencies for GPUI Kit 0.13.0. See [ADR 0008](docs/adr/0008-gpui-kit.md) for the runtime pin and measurements.
 
 #### Windows: activate the MSVC environment first
 
@@ -158,7 +158,7 @@ cargo run -p termior
 
 A release tag (`v<workspace-version>`) triggers a three-platform release build that produces portable ZIP/TAR archives with SHA-256 checksums plus per-platform installers: an Inno Setup `*-setup.exe` on Windows, a drag-to-install `.dmg` on macOS, and a `cargo-deb`-generated `.deb` on Linux. The Linux binary is linked in an Ubuntu 20.04 container so the executable and the `.deb` `Depends` line target glibc 2.31; the release job fails if any `GLIBC_` symbol version is newer than that. The pipeline enforces the 60 MiB single-binary limit and the 100 MiB archive/installer limit from Spec NFR-05. When the Apple Developer secrets listed in `release.yml` are configured on the repository, macOS packaging additionally code-signs the app bundle and DMG, notarizes and staples the DMG, and regenerates its checksum; without them the artifacts are published unsigned. Locally you can reproduce the check and packaging with `scripts/check-release-binary.ps1` and `scripts/package-release.ps1` (the Windows installer requires Inno Setup 6 on the machine; pass `-MacosSigningIdentity` to sign a local macOS build).
 
-Release size comes mainly from the GPUI native rendering stack, the terminal/VTE layer, per-language tree-sitter grammars, and TLS, keychain, and provider clients. Web preview hands off to the system browser instead of embedding a WebView (ADR 0002), which keeps the dependency surface identical across platforms; PNG decoding and tree-sitter languages use explicit minimal features, so new UI, preview, or grammar capabilities must be evaluated against the CI dependency-tree and size reports.
+Release size comes mainly from GPUI Kit components, the GPUI native rendering stack, the terminal/VTE layer, per-language tree-sitter grammars, and TLS, keychain, and provider clients. Web preview hands off to the system browser instead of embedding a WebView (ADR 0002), which keeps the dependency surface identical across platforms; PNG decoding and tree-sitter languages use explicit minimal features, so new UI, preview, or grammar capabilities must be evaluated against the CI dependency-tree and size reports.
 
 Provider endpoints, models, and enablement live in `Termior-settings.json`; API keys are written to the OS keychain through the settings window only, and are never serialized into settings or session files.
 
@@ -182,7 +182,7 @@ The interface ships in seven languages: English, Simplified Chinese, Traditional
 
 ### License
 
-The project itself is under the [MIT License](LICENSE). Third-party dependency licences are audited with `cargo deny --exclude termior check`; [LICENSE-APACHE](LICENSE-APACHE) exists only to preserve the upstream Apache-2.0 terms of the vendored `gpui_windows`, and the GPUI upstream dependency tree is verified separately.
+The project itself is under the [MIT License](LICENSE). Third-party dependency licences are audited with `cargo deny --locked check`. [Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)
 
 ---
 
@@ -215,7 +215,7 @@ xattr -cr /Applications/Termior.app
 
 ### 当前桌面里程碑
 
-当前分支已经从纯逻辑原型推进到可编译的 GPUI 桌面工作台，主要包含：
+当前分支已经从纯逻辑原型推进到可编译的 GPUI Kit 桌面工作台，主要包含：
 
 - 持久化工作区、8 类 tab、分栏、Explorer/Source Control/History 侧栏、状态栏、独立设置窗口；
 - portable-pty + alacritty_terminal 真终端，shell integration（bash/zsh/fish/PowerShell）、OSC 7/133/777、IME、搜索、回滚滚动、URL/localhost 检测和 Windows Job Object；设置页可选默认 Shell（系统默认 / 探测到的 shell，含 Git Bash 与 WSL 发行版 / 手动路径），并可开启「新建终端时选择 Shell」；提供复制/粘贴/全选的上下文菜单；
@@ -250,8 +250,8 @@ xattr -cr /Applications/Termior.app
 
 ```text
 crates/
-  termior                  GPUI 入口、应用启动与桌面接线
-  termior-ui               GPUI 视图层与 tab/sidebar/workspace 持久状态
+  termior                  GPUI Kit 入口、应用启动与桌面接线
+  termior-ui               GPUI Kit 视图层与 tab/sidebar/workspace 持久状态
   termior-ui-kit           通用控件、pane 布局与共享搜索模型
   termior-i18n             编译期内嵌翻译表与语言回退
   termior-terminal         PTY 会话、进程生命周期和字节桥
@@ -275,7 +275,7 @@ crates/
 
 ### 构建与验证
 
-需要 stable Rust、平台原生编译工具，以及 GPUI 对应的系统依赖。
+使用 `rust-toolchain.toml` 固定的 Rust 1.100.1、平台原生编译工具及 GPUI Kit 0.13.0 所需的系统依赖。运行时选择和实测数据见 [ADR 0008](docs/adr/0008-gpui-kit.md)。
 
 #### Windows：先加载 MSVC 开发环境
 
@@ -346,7 +346,7 @@ cargo run -p termior
 
 发布 tag（`v<workspace-version>`）会触发三平台 release 构建，产出 portable ZIP/TAR 与 SHA-256 校验文件，并附带各平台安装包：Windows 为 Inno Setup 安装器 `*-setup.exe`，macOS 为拖拽安装的 `.dmg`，Linux 为 `cargo-deb` 生成的 `.deb`。Linux 二进制在 Ubuntu 20.04 容器中链接，使可执行文件与 `.deb` 的 `Depends` 面向 glibc 2.31；若出现高于该版本的 `GLIBC_` 符号，发布任务会失败。流水线按 Spec NFR-05 将单二进制限制为 60 MiB，并将压缩包/安装包限制为 100 MiB；仓库配置了 `release.yml` 中列出的 Apple Developer secrets 时，macOS 打包会额外对 app bundle 与 DMG 代码签名、对 DMG 公证并 staple、并重新生成其校验文件，否则产物以未签名形式发布；本地可用 `scripts/check-release-binary.ps1` 和 `scripts/package-release.ps1` 复现检查与打包（Windows 安装器需本机装有 Inno Setup 6，本地 macOS 打包可传 `-MacosSigningIdentity` 完成签名）。
 
-Release 体积主要来自 GPUI 原生渲染栈、终端/VTE、按语言引入的 tree-sitter grammar，以及 TLS、钥匙串和 Provider 客户端。Web 预览统一交系统浏览器打开、不内嵌 WebView（ADR 0002），三平台依赖面一致；PNG 解码和 tree-sitter 语言均采用显式最小 feature，新增 UI、预览或语法能力时须结合 CI 的依赖树和体积报告评估增量。
+Release 体积主要来自 GPUI Kit 组件、GPUI 原生渲染栈、终端/VTE、按语言引入的 tree-sitter grammar，以及 TLS、钥匙串和 Provider 客户端。Web 预览统一交系统浏览器打开、不内嵌 WebView（ADR 0002），三平台依赖面一致；PNG 解码和 tree-sitter 语言均采用显式最小 feature，新增 UI、预览或语法能力时须结合 CI 的依赖树和体积报告评估增量。
 
 Provider 的 endpoint、模型和启用状态保存在 `Termior-settings.json`；API key 只通过设置窗口写入 OS 钥匙串，绝不会序列化进设置或会话文件。
 
@@ -370,4 +370,4 @@ Windows 使用 Inno Setup，macOS 打开 DMG 后拖拽替换应用，Linux 使�
 
 ### 许可
 
-项目本身采用 [MIT License](LICENSE)。第三方依赖许可由 `cargo deny --exclude termior check` 审计；[LICENSE-APACHE](LICENSE-APACHE) 仅为 vendored `gpui_windows` 保留其上游 Apache-2.0 条款，GPUI 上游依赖树另行核验。
+项目本身采用 [MIT License](LICENSE)。第三方依赖许可由 `cargo deny --locked check` 审计。[Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

@@ -1,6 +1,6 @@
 # ADR 0003 — 不采用 gpui-component，自建轻量控件层
 
-- 状态：已采纳（Accepted）
+- 2026-12-13 起由 [ADR 0008](0008-gpui-kit.md) 取代。以下内容保留当时的依赖约束和决策背景。
 - 日期：2026-07-25
 - 决策者：Termior 维护者（经 OpenSpec change `ui-design-system-overhaul` / design D1）
 - 取代：`termior-spec.md` v0.1 §3.1「有限采用 gpui-component」与开放问题 Q2

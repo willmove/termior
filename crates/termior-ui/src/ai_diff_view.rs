@@ -1,5 +1,8 @@
 use crate::ui::{self, ButtonKind};
-use gpui::{div, prelude::*, px, Context, EventEmitter, MouseButton, SharedString, Window};
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::{
+    component::Disableable, div, prelude::*, px, Context, EventEmitter, SharedString, Window,
+};
 use std::collections::HashMap;
 use termior_ai::EditProposalSummary;
 
@@ -15,6 +18,7 @@ pub enum AiDiffAction {
 }
 
 pub struct AiDiffView {
+    presentation: Option<crate::patch_view::PatchView>,
     summary: EditProposalSummary,
     decisions: HashMap<usize, bool>,
     result: Option<Result<String, String>>,
@@ -23,6 +27,7 @@ pub struct AiDiffView {
 impl AiDiffView {
     pub fn new(summary: EditProposalSummary) -> Self {
         Self {
+            presentation: None,
             summary,
             decisions: HashMap::new(),
             result: None,
@@ -72,6 +77,10 @@ impl EventEmitter<AiDiffAction> for AiDiffView {}
 impl gpui::Render for AiDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
+        let patch = self
+            .presentation
+            .get_or_insert_with(|| crate::patch_view::PatchView::new(&self.summary.patch, cx))
+            .render("ai-diff-patch");
         let controls = self.summary.hunk_ids.iter().map(|id| {
             let accept_id = *id;
             let reject_id = *id;
@@ -97,10 +106,8 @@ impl gpui::Render for AiDiffView {
                         },
                         &p,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.decide(accept_id, true, cx)),
-                    ),
+                    .disabled(self.result.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept_id, true, cx))),
                 )
                 .child(
                     ui::button(
@@ -113,26 +120,9 @@ impl gpui::Render for AiDiffView {
                         },
                         &p,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.decide(reject_id, false, cx)),
-                    ),
+                    .disabled(self.result.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(reject_id, false, cx))),
                 )
-        });
-        let patch_lines = self.summary.patch.lines().map(|line| {
-            let color = if line.starts_with('+') && !line.starts_with("+++") {
-                ui::color(p.diff[0])
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                ui::color(p.diff[1])
-            } else if line.starts_with("@@") {
-                ui::color(p.accent)
-            } else {
-                ui::alpha(p.foreground, 0.75)
-            };
-            div()
-                .px_3()
-                .text_color(color)
-                .child(SharedString::from(line.to_owned()))
         });
         let complete = self.decisions.len() == self.summary.hunk_ids.len();
         let result = self.result.as_ref().map(|result| match result {
@@ -195,11 +185,8 @@ impl gpui::Render for AiDiffView {
                                     },
                                     &p,
                                 )
-                                .when(!complete, |button| button.opacity(0.6))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.apply(cx)),
-                                ),
+                                .disabled(!complete || self.result.is_some())
+                                .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
                             )
                             .child(
                                 ui::button(
@@ -208,26 +195,23 @@ impl gpui::Render for AiDiffView {
                                     ButtonKind::Danger,
                                     &p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.reject_all(cx)),
-                                ),
+                                .disabled(self.result.is_some())
+                                .on_click(cx.listener(|this, _, _, cx| this.reject_all(cx))),
                             ),
                     ),
             )
-            .child(div().flex().flex_wrap().gap_2().p_3().children(controls))
-            .children(result)
             .child(
                 div()
-                    .id("ai-diff-patch")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_x_scroll()
-                    .overflow_y_scroll()
+                    .id("ai-hunk-controls")
+                    .max_h(px(140.))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .p_3()
-                    .font_family(crate::monospace_font::default_family())
-                    .text_sm()
-                    .children(patch_lines),
+                    .children(controls),
             )
+            .children(result)
+            .child(patch)
     }
 }

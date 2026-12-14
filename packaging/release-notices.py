@@ -27,8 +27,7 @@ NATIVE_NOTICES = {
         "libgit2/COPYING",
         "libgit2/AUTHORS",
         "libgit2/deps/llhttp/LICENSE-MIT",
-        "libgit2/deps/pcre/LICENCE",
-        "libgit2/deps/pcre/COPYING",
+        "libgit2/deps/pcre2/LICENCE.md",
         "libgit2/deps/winhttp/COPYING.LGPL",
         "libgit2/deps/xdiff/xdiffi.c",
         "libgit2/deps/xdiff/xhistogram.c",
@@ -107,11 +106,13 @@ def generate(target, collect_sources):
     # Windows scanners can retain a handle to the tool after it has exited.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=os.name == "nt") as temp:
         tool = cargo_about(Path(temp))
-        report = json.loads(run(
+        report_path = Path(temp) / "licenses.json"
+        run(
             str(tool), "about", "generate", "--locked", "--offline", "--fail", "--target", target,
             "--manifest-path", "crates/termior/Cargo.toml",
-            "--config", "packaging/about.toml", "--format", "json",
-        ))
+            "--config", "packaging/about.toml", "--format", "json", "-o", str(report_path),
+        )
+        report = json.loads(report_path.read_text(encoding="utf-8"))
     lock = {(entry["name"], entry["version"]): entry
             for entry in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
     sections = [

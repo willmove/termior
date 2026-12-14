@@ -1,4 +1,5 @@
 use crate::{editor_view::EditorView, markdown_render, ui};
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::{
     div, prelude::*, px, relative, Context, Entity, FontWeight, Render, SharedString, Window,
 };
@@ -123,7 +124,7 @@ impl Render for MarkdownPreviewView {
                     .id("markdown-preview-scroll")
                     .flex_1()
                     .min_h(px(0.0))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         div().flex().justify_center().w_full().child(
                             div()

@@ -12,6 +12,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # nfr-pty 二进制与 bench 共用 VTE 解析路径（spec NFR-02）。
 alacritty_terminal = { workspace = true }
+termior-terminal = { workspace = true }
 # nfr-context 测的是真实的仓库地图服务（Agent 上下文延迟）。
 termior-ai = { workspace = true }
 termior-security = { workspace = true }

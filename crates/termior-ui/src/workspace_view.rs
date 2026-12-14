@@ -1,3 +1,5 @@
+mod child_window;
+use child_window::ChildWindow;
 mod sftp_browser;
 use sftp_browser::{GroupMenu, LocalBrowserState, SessionMenu};
 
@@ -27,16 +29,14 @@ use futures::{
     StreamExt,
 };
 use gpui::{
-    actions, anchored, canvas, div, ease_in_out, prelude::*, px, relative, size, Animation,
-    AnimationExt as _, AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, Decorations,
-    Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, HitboxBehavior,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    PromptButton, PromptLevel, ResizeEdge, Role, ScrollHandle, SharedString, Size, Stateful, Task,
-    Tiling, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowControlArea,
+    actions, anchored, div, ease_in_out, prelude::*, px, relative, size, Animation,
+    AnimationExt as _, AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, PromptButton, PromptLevel, Role, ScrollHandle, SharedString, Size, Stateful, Task,
+    Window, WindowAppearance, WindowBounds,
 };
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::Range,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -66,7 +66,6 @@ use termior_theme::{
 };
 use termior_ui_kit::{
     empty_hint, empty_state_message, icon, menu_panel, menu_separator,
-    titlebar::{draws_own_window_controls, handles_own_window_control_clicks, window_controls},
     tokens::{self, icon_size},
     Icon, LayoutNode, PaneId, SplitDirection, Tooltip,
 };
@@ -97,11 +96,6 @@ const WORKSPACE_HEADER_HEIGHT: f32 = tokens::height::TITLE_BAR;
 /// 标题栏拖拽区的最小宽度。标签页再多也要留下能抓住窗口的地方。
 const TITLE_BAR_DRAG_MIN_WIDTH: f32 = 48.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
-/// CSD 窗口四周的环带宽度：既是不可见缩放手柄的命中带，也是阴影/圆角的留白
-/// （对齐 Zed 的 `CLIENT_SIDE_DECORATION_SHADOW`）。见 `render_window_frame`。
-const WINDOW_RESIZE_BAND: Pixels = px(10.0);
-/// CSD 窗口圆角半径（对齐 Zed 的 `CLIENT_SIDE_DECORATION_ROUNDING`）。
-const WINDOW_ROUNDING: Pixels = px(10.0);
 /// Composer 拖拽手柄厚度，与 pane 分隔条一致。
 const COMPOSER_RESIZE_HANDLE_SIZE: f32 = 5.0;
 /// 多 pane 时非活动 pane 的不透明度——压暗可辨，终端文本仍可读。
@@ -194,13 +188,13 @@ enum NewTabAction {
     Ssh,
 }
 
-#[derive(Debug, Clone)]
-struct PaneResizeState {
-    path: Vec<usize>,
-    direction: SplitDirection,
-    start_position: Point<Pixels>,
-    start_ratio: f32,
-    extent: f32,
+/// Kit uses this payload to route a drag to the owning split, including nested splits.
+#[derive(Clone)]
+struct PaneDrag(Vec<usize>);
+impl Render for PaneDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +208,7 @@ enum SplitMenuAction {
 pub struct WorkspaceView {
     pending_terminals: std::collections::HashSet<(TabId, PaneId)>,
     main_window: Option<gpui::AnyWindowHandle>,
-    settings_window: Option<gpui::WindowHandle<SettingsView>>,
+    settings_window: Option<ChildWindow<SettingsView>>,
     ssh_profiles: termior_ssh::Profiles,
     ssh_profiles_error: Option<String>,
     ssh_selected: Option<String>,
@@ -223,7 +217,7 @@ pub struct WorkspaceView {
     /// 运行时的分组折叠状态（按分组名记忆，不持久化；默认全展开）。
     ssh_collapsed_groups: std::collections::HashSet<String>,
     sftp_browsers: HashMap<TabId, LocalBrowserState>,
-    ssh_manager_window: Option<gpui::WindowHandle<crate::ssh_view::SshView>>,
+    ssh_manager_window: Option<ChildWindow<crate::ssh_view::SshView>>,
     model: WorkspaceState,
     tabs: Vec<AppTab>,
     themes: Vec<Theme>,
@@ -232,6 +226,10 @@ pub struct WorkspaceView {
     focus_handle: FocusHandle,
     composer: Entity<ComposerView>,
     explorer: Option<FileIndex>,
+    explorer_rows: std::cell::OnceCell<render::ExplorerRows>,
+    explorer_scroll: gpui::component::VirtualListScrollHandle,
+    changes_scroll: gpui::component::VirtualListScrollHandle,
+    history_scroll: gpui::component::VirtualListScrollHandle,
     explorer_tree: TreeState,
     explorer_watcher: Option<WorkspaceWatcher>,
     remote_explorers: HashMap<TabId, RemoteExplorerState>,
@@ -248,7 +246,6 @@ pub struct WorkspaceView {
     remote_explorer_paths: HashMap<TabId, String>,
     remote_terminal_cwds: HashMap<TabId, String>,
     remote_explorer_selected: Option<String>,
-    remote_explorer_scroll_drag: Option<(TabId, f32)>,
     remote_explorer_generation: u64,
     remote_pending_name_parent: Option<String>,
     remote_pending_rename_target: Option<String>,
@@ -270,7 +267,7 @@ pub struct WorkspaceView {
     _background_task: Option<Task<()>>,
     command_mode: CommandMode,
     command_input: String,
-    command_marked_text: String,
+    command_field: Option<Entity<gpui::component::input::InputState>>,
     command_message: Option<String>,
     pending_name_parent: Option<PathBuf>,
     pending_rename_target: Option<PathBuf>,
@@ -290,13 +287,7 @@ pub struct WorkspaceView {
     sidebar_resizing: bool,
     /// Composer 面板拖拽调整尺寸进行中（方向取决于当前停靠位置）。
     composer_resizing: bool,
-    /// 标题栏拖拽已按下、等待首个移动事件（Linux/BSD 自管窗口移动，见
-    /// [`Self::start_titlebar_move`]）。Windows 走 HTCAPTION 命中测试，不用它。
-    titlebar_move_armed: bool,
-    /// 鼠标当前悬停的 CSD 缩放边，用于光标提示的增量重绘（见
-    /// [`Self::render_window_frame`]）。
-    resize_edge_hint: Option<ResizeEdge>,
-    pane_resizing: Option<PaneResizeState>,
+    pane_resizing: bool,
     content_matches: Vec<ContentMatch>,
     content_search_generation: u64,
     content_searching: bool,
@@ -327,11 +318,19 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(root: PathBuf, system_is_dark: bool, cx: &mut Context<Self>) -> Self {
-        let (settings, data_dir, migration_error) = load_settings();
-        // 界面语言要在任何视图渲染前确定：显式设置优先，其次系统语言。
-        // 测试二进制跳过（保持默认英文槽位），避免断言依赖宿主机语言。
+        let loaded = load_settings();
         #[cfg(not(test))]
-        termior_i18n::init(settings.language.as_deref());
+        termior_i18n::init(loaded.0.language.as_deref());
+        Self::from_startup(root, system_is_dark, loaded, cx)
+    }
+
+    /// Use the same snapshot that configured the platform, locale and startup dialog.
+    pub fn from_startup(
+        root: PathBuf,
+        system_is_dark: bool,
+        (settings, data_dir, migration_error): (Settings, Option<PathBuf>, Option<String>),
+        cx: &mut Context<Self>,
+    ) -> Self {
         let completion_completer = build_completer_from_settings(&settings);
         let completion_enabled = settings.autocomplete_enabled && completion_completer.is_some();
         let themes = data_dir
@@ -363,7 +362,7 @@ impl WorkspaceView {
             &settings.dark_theme_id,
             system_is_dark,
         );
-        cx.set_global(ui::ActiveTheme(palette.clone()));
+        ui::set_palette(cx, palette.clone());
         let mut model = data_dir
             .as_ref()
             .and_then(
@@ -629,6 +628,10 @@ impl WorkspaceView {
             focus_handle: cx.focus_handle(),
             composer,
             explorer: None,
+            explorer_rows: Default::default(),
+            explorer_scroll: gpui::component::VirtualListScrollHandle::new(),
+            changes_scroll: gpui::component::VirtualListScrollHandle::new(),
+            history_scroll: gpui::component::VirtualListScrollHandle::new(),
             explorer_tree,
             explorer_watcher: None,
             remote_explorers: HashMap::new(),
@@ -641,7 +644,6 @@ impl WorkspaceView {
             remote_explorer_paths: HashMap::new(),
             remote_terminal_cwds: HashMap::new(),
             remote_explorer_selected: None,
-            remote_explorer_scroll_drag: None,
             remote_explorer_generation: 0,
             remote_pending_name_parent: None,
             remote_pending_rename_target: None,
@@ -657,7 +659,7 @@ impl WorkspaceView {
             _background_task: None,
             command_mode: CommandMode::Browse,
             command_input: String::new(),
-            command_marked_text: String::new(),
+            command_field: None,
             command_message: None,
             pending_name_parent: None,
             pending_rename_target: None,
@@ -670,9 +672,7 @@ impl WorkspaceView {
             pane_context_menu: None,
             sidebar_resizing: false,
             composer_resizing: false,
-            titlebar_move_armed: false,
-            resize_edge_hint: None,
-            pane_resizing: None,
+            pane_resizing: false,
             content_matches: Vec::new(),
             content_search_generation: 0,
             content_searching: false,
@@ -882,9 +882,14 @@ impl WorkspaceView {
             let samples = terminal
                 .read_with(cx, |terminal, _| terminal.nfr_echo_samples().to_vec())
                 .unwrap_or_default();
+            let (grid, wait) = terminal
+                .read_with(cx, |terminal, _| terminal.nfr_echo_phases())
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             match crate::nfr::percentile(&samples, 0.99) {
                 Some(p99) => crate::nfr::emit(&format!(
-                    "TERMIOR_NFR_ECHO_P99_MS={p99:.1} samples={}",
+                    "TERMIOR_NFR_ECHO_P99_MS={p99:.1} samples={} grid_p99_ms={grid:.2} frame_wait_p99_ms={wait:.2}",
                     samples.len()
                 )),
                 None => crate::nfr::emit("TERMIOR_NFR_ECHO_UNAVAILABLE"),
@@ -898,12 +903,14 @@ impl WorkspaceView {
     /// title-bar close button, so CI / local smoke can assert no `window not found` log.
     /// Used by `scripts/settings-close-smoke.ps1`; normal launches never call this method.
     pub fn start_settings_close_smoke(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.open_settings_window(cx) else {
-            return;
-        };
-        // Exercise the shared updater subscription and About controls before closing.
-        let _ = handle.update(cx, |settings, _, cx| settings.show_about(cx));
+        let opening = self.open_settings_window(cx);
         cx.spawn(async move |_, cx| {
+            let Some((handle, settings)) = opening.ready().await else {
+                eprintln!("TERMIOR_SETTINGS_CLOSE_SMOKE_FAILED: failed to open settings");
+                cx.update(|cx| cx.quit());
+                return;
+            };
+            let _ = settings.update(cx, |settings, cx| settings.show_about(cx));
             // Let the settings window paint at least once (matches real title-bar close timing).
             cx.background_executor()
                 .timer(Duration::from_millis(200))
@@ -925,6 +932,31 @@ impl WorkspaceView {
             cx.update(|cx| cx.quit());
         })
         .detach();
+    }
+
+    /// Use the real split path and a balanced layout for concurrent NFR replay.
+    pub fn prepare_bulk_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = crate::nfr::bulk_panes();
+        if count == 1 {
+            return;
+        }
+        let Some(first) = self.model.active_tab().map(|tab| tab.layout.focused) else {
+            return;
+        };
+        self.model.composer_visible = false;
+        self.model.sidebar_visible = false;
+        self.split_active(SplitDirection::Right, window, cx);
+        if count == 4 {
+            self.split_active(SplitDirection::Down, window, cx);
+            if let Some(tab) = self.model.active_tab_mut() {
+                let _ = tab.layout.focus(first);
+            }
+            self.split_active(SplitDirection::Down, window, cx);
+        }
+        if self.active_pane_count() != count {
+            eprintln!("NFR could not create {count} terminal panes");
+            cx.quit();
+        }
     }
 
     /// Splits the active tab to the right, then quits. Used by CI to prove a
@@ -1017,11 +1049,8 @@ impl WorkspaceView {
     }
 
     /// UI screenshot helper (`TERMIOR_OPEN_SETTINGS`): open settings without SendKeys.
-    pub fn open_settings_for_ui_shot(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::WindowHandle<SettingsView>> {
-        self.open_settings_window(cx)
+    pub fn open_settings_for_ui_shot(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_window(cx);
     }
 
     /// Idle zero-redraw probe (`TERMIOR_IDLE_REDRAW_PROBE=<secs>`).
@@ -1137,7 +1166,7 @@ use explorer_actions::ExplorerContextMenu;
 #[cfg(test)]
 use explorer_actions::{ExplorerContextAction, ExplorerContextTarget};
 #[cfg(test)]
-use helpers::{explorer_context_actions, paired_tab_layout, scroll_thumb_geometry, utf16_to_byte};
+use helpers::{explorer_context_actions, paired_tab_layout};
 use helpers::{map_appearance, new_preview_view};
 #[cfg(test)]
 use remote_explorer::coalesce_remote_scan;
@@ -1180,32 +1209,50 @@ mod explorer_ui_tests {
         );
     }
 
-    #[test]
-    fn remote_explorer_scrollbar_thumb_tracks_scroll_range() {
-        let (top, height) = scroll_thumb_geometry(400.0, 1200.0, 0.0);
-        assert_eq!(top, 0.0);
-        assert_eq!(height, 100.0);
-
-        let (top, height) = scroll_thumb_geometry(400.0, 1200.0, -600.0);
-        assert_eq!(top, 150.0);
-        assert_eq!(height, 100.0);
-
-        let (top, height) = scroll_thumb_geometry(400.0, 1200.0, -1200.0);
-        assert_eq!(top, 300.0);
-        assert_eq!(height, 100.0);
-
-        let (top, height) = scroll_thumb_geometry(400.0, 0.0, 0.0);
-        assert_eq!((top, height), (0.0, 400.0));
+    #[gpui::test]
+    fn explorer_renders_and_reveals_items_beyond_the_former_limit(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..512 {
+            std::fs::write(dir.path().join(format!("file-{index:03}.rs")), "").unwrap();
+        }
+        let (workspace, vcx) =
+            cx.add_window_view(|_, cx| WorkspaceView::new(dir.path().to_owned(), false, cx));
+        workspace.update(vcx, |ws, cx| {
+            ws.model.sidebar_visible = true;
+            ws.model.sidebar_panel = SidebarPanel::Explorer;
+            ws.explorer_tree.set_root(dir.path());
+            ws.explorer = Some(FileIndex::build(dir.path(), true).unwrap());
+            assert_eq!(ws.explorer.as_ref().unwrap().entries().len(), 512);
+            ws.explorer_rows.take();
+            assert_eq!(ws.visible_explorer_rows().indices.len(), 512);
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scroll = &workspace.read(cx).explorer_scroll;
+            scroll.scroll_to_item(511, gpui::ScrollStrategy::Bottom);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(workspace.read(cx).explorer_scroll.offset().y < px(-10000.));
+        });
     }
 
-    #[test]
-    fn utf16_offsets_never_split_a_code_point() {
-        let text = "a😀中";
-        assert_eq!(utf16_to_byte(text, 0), 0);
-        assert_eq!(utf16_to_byte(text, 1), 1);
-        assert_eq!(utf16_to_byte(text, 2), 5);
-        assert_eq!(utf16_to_byte(text, 3), 5);
-        assert_eq!(utf16_to_byte(text, 4), text.len());
+    #[gpui::test]
+    fn command_input_accepts_unicode_and_replaces_selection(cx: &mut gpui::TestAppContext) {
+        let (workspace, vcx) =
+            cx.add_window_view(|_, cx| WorkspaceView::new(std::env::temp_dir(), false, cx));
+        workspace.update(vcx, |ws, cx| ws.begin_command(CommandMode::FindFile, cx));
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let input = workspace.read(cx).command_field.clone().unwrap();
+            input.update(cx, |s, cx| {
+                s.replace("a😀中", window, cx);
+                s.set_selected_range(1..5, cx);
+                s.replace("文", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(workspace.read(cx).command_input, "a文中"));
     }
 
     #[test]
@@ -1298,7 +1345,7 @@ mod tab_focus_tests {
         cx.run_until_parked();
         // 首帧：让 tab 头进入 hit-test 树。
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         // 焦点先落在 tab A 的编辑器里，模拟「正在 A 里打字，然后点 B 的 tab 头」。
@@ -1310,7 +1357,7 @@ mod tab_focus_tests {
         let root_focus = cx.update(|_window, cx| workspace.read(cx).focus_handle.clone());
 
         let bounds = tab_header_bounds(tab_b, cx);
-        cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_click(bounds.center(), Modifiers::default());
 
         let focused = cx.update(|window, cx| window.focused(cx));
         assert_eq!(
@@ -1323,6 +1370,34 @@ mod tab_focus_tests {
             Some(root_focus),
             "workspace root must not steal focus back from the activated pane"
         );
+    }
+
+    #[gpui::test]
+    fn kit_tab_close_button_does_not_activate_the_removed_tab(cx: &mut TestAppContext) {
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            crate::updater::init(cx);
+            WorkspaceView::new(std::env::temp_dir(), false, cx)
+        });
+        let (first, second) = vcx.update(|window, cx| {
+            ws.update(cx, |this, cx| {
+                this.create_editor(window, cx);
+                let first = this.model.active.unwrap();
+                this.create_editor(window, cx);
+                (first, this.model.active.unwrap())
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let selector = Box::leak(format!("tab-close-{}", first.0).into_boxed_str());
+        let close = vcx
+            .debug_bounds(selector)
+            .expect("close button on the inactive tab");
+        vcx.simulate_click(close.center(), Modifiers::default());
+        vcx.update(|_, cx| {
+            let model = &ws.read(cx).model;
+            assert!(model.tab(first).is_none());
+            assert_eq!(model.active, Some(second));
+        });
     }
 
     #[gpui::test]
@@ -1343,7 +1418,7 @@ mod tab_focus_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let handle_a = cx.update(|_window, cx| editor_focus_handle(workspace.read(cx), tab_a, cx));
@@ -1385,10 +1460,9 @@ mod tab_focus_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
-        let handle_a = cx.update(|_window, cx| editor_focus_handle(workspace.read(cx), tab_a, cx));
         let handle_b = cx.update(|_window, cx| editor_focus_handle(workspace.read(cx), tab_b, cx));
         cx.update(|window, cx| {
             window.focus(&handle_b, cx);
@@ -1398,6 +1472,8 @@ mod tab_focus_tests {
         let bounds = tab_header_bounds(tab_b, cx);
         cx.simulate_mouse_down(bounds.center(), MouseButton::Middle, Modifiers::default());
 
+        // A was never rendered. Its first mount hands the pending focus to the Kit editor.
+        let handle_a = cx.update(|_, cx| editor_focus_handle(workspace.read(cx), tab_a, cx));
         let focused = cx.update(|window, cx| window.focused(cx));
         assert_eq!(
             focused,
@@ -1436,7 +1512,7 @@ mod tab_focus_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         let focused = cx.update(|window, cx| {

@@ -35,19 +35,16 @@ impl SettingsView {
         let shell_menu_open = self.select_menu == Some(SelectMenu::Shell);
         let selection = shell_select::selected_option(&self.settings, &self.discovered_shells);
         let shell_menu = shell_menu_open.then(|| {
-            let mut items: Vec<gpui::Stateful<gpui::Div>> = vec![Self::select_option(
+            let mut items: Vec<gpui::component::list::ListItem> = vec![Self::select_option(
                 t!("settings.terminal.shell.auto"),
                 "shell-option-default",
                 selection == ShellOption::Default,
                 &self.palette,
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.select_shell(ShellOption::Default, cx);
-                }),
-            )];
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.select_shell(ShellOption::Default, cx);
+            }))];
             for (index, shell) in self.discovered_shells.iter().enumerate() {
                 let option = ShellOption::from(shell);
                 let selected = option == selection;
@@ -58,13 +55,10 @@ impl SettingsView {
                         selected,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_shell(option.clone(), cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_shell(option.clone(), cx);
+                    })),
                 );
             }
             items.push(
@@ -74,13 +68,10 @@ impl SettingsView {
                     selection == ShellOption::Manual,
                     &self.palette,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.select_shell(ShellOption::Manual, cx);
-                    }),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_shell(ShellOption::Manual, cx);
+                })),
             );
             div()
                 .w(px(360.0))
@@ -106,13 +97,10 @@ impl SettingsView {
                     shell_menu_open,
                     &self.palette,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_select_menu(SelectMenu::Shell, cx);
-                    }),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_select_menu(SelectMenu::Shell, cx);
+                })),
             )
             .when_some(shell_menu, |select, menu| select.child(menu))
             .into_any_element()];
@@ -175,23 +163,18 @@ impl SettingsView {
                         .child(t!("settings.terminal.shell_prompt_description")),
                 )
                 .child(
-                    Self::button(
-                        tf!(
+                    gpui::component::switch::Switch::new("shell-prompt-toggle")
+                        .checked(shell_prompt)
+                        .label(tf!(
                             "settings.terminal.shell_prompt",
                             "state" => on_off(shell_prompt)
-                        ),
-                        "shell-prompt-toggle",
-                        &self.palette,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        ))
+                        .on_change(cx.listener(|this, _, _, cx| {
                             this.settings.terminal.shell_prompt =
                                 !this.settings.terminal.shell_prompt;
                             this.schedule_save(cx);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element(),
         );
@@ -239,13 +222,10 @@ impl SettingsView {
                         current_language.is_none(),
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_language(None, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_language(None, cx);
+                    })),
                 )
                 .children(termior_i18n::available_locales().iter().map(|locale| {
                     let id = locale.id;
@@ -255,13 +235,10 @@ impl SettingsView {
                         current_language == Some(id),
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.select_language(Some(id), cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_language(Some(id), cx);
+                    }))
                 }))
         });
         div()
@@ -284,9 +261,7 @@ impl SettingsView {
                                 language_menu_open,
                                 &self.palette,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.toggle_select_menu(SelectMenu::Language, cx);
                                 }),
@@ -326,13 +301,7 @@ impl SettingsView {
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                Self::button(
-                                    tf!("settings.editor.autocomplete", "state" => on_off(autocomplete)),
-                                    "autocomplete",
-                                    &self.palette,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
+                                gpui::component::switch::Switch::new("autocomplete").checked(autocomplete).label(tf!("settings.editor.autocomplete", "state" => on_off(autocomplete))).on_change(
                                     cx.listener(|this, _, _, cx| {
                                         this.settings.autocomplete_enabled =
                                             !this.settings.autocomplete_enabled;
@@ -342,13 +311,7 @@ impl SettingsView {
                                 ),
                             )
                             .child(
-                                Self::button(
-                                    tf!("settings.editor.vim", "state" => on_off(vim)),
-                                    "vim",
-                                    &self.palette,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
+                                gpui::component::switch::Switch::new("vim").checked(vim).label(tf!("settings.editor.vim", "state" => on_off(vim))).on_change(
                                     cx.listener(|this, _, _, cx| {
                                         this.settings.vim_mode = !this.settings.vim_mode;
                                         this.schedule_save(cx);
@@ -357,13 +320,7 @@ impl SettingsView {
                                 ),
                             )
                             .child(
-                                Self::button(
-                                    tf!("settings.editor.dotfiles", "state" => on_off(dotfiles)),
-                                    "dotfiles",
-                                    &self.palette,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
+                                gpui::component::switch::Switch::new("dotfiles").checked(dotfiles).label(tf!("settings.editor.dotfiles", "state" => on_off(dotfiles))).on_change(
                                     cx.listener(|this, _, _, cx| {
                                         this.settings.show_dotfiles = !this.settings.show_dotfiles;
                                         this.schedule_save(cx);

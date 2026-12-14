@@ -486,9 +486,6 @@ impl ToolExecutor {
                 hunk_ids.push(next_hunk_id);
                 next_hunk_id += 1;
             }
-            if !patch.is_empty() {
-                patch.push('\n');
-            }
             patch.push_str(&format!("--- {}\n+++ {}\n", path.display(), path.display()));
             patch.push_str(&render_unified(&old, &hunks));
             files.push(ProposedFile { path, old, hunks });

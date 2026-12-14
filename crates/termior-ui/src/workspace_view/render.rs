@@ -5,13 +5,48 @@ use super::explorer_actions::ExplorerContextTarget;
 use super::helpers::{
     change_group_label, explorer_content_width, explorer_context_action_label,
     explorer_context_actions, explorer_entry_visible, explorer_icon, explorer_tool_button,
-    gpui_color, gpui_color_alpha, new_tab_menu_item, paired_tab_layout, resize_edge,
-    rounded_client_corners, shell_menu_item, sidebar_button, split_menu_item, status_color,
-    status_label, terminal_menu_item, TerminalMenuAction,
+    gpui_color, gpui_color_alpha, new_tab_menu_item, paired_tab_layout, shell_menu_item,
+    sidebar_button, split_menu_item, status_color, status_label, terminal_menu_item,
+    TerminalMenuAction,
 };
 use super::*;
 
+use gpui::component::{scroll::Scrollbar, v_virtual_list};
+use std::rc::Rc;
+
+pub(super) struct ExplorerRows {
+    pub(super) indices: Rc<Vec<usize>>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    width: f32,
+}
+
 impl WorkspaceView {
+    // Reuse the filtered order on redraw and for keyboard navigation.
+    // The index is invalidated only when scanning a root or expanding a folder.
+    pub(super) fn visible_explorer_rows(&self) -> &ExplorerRows {
+        self.explorer_rows.get_or_init(|| {
+            let entries = self
+                .explorer
+                .as_ref()
+                .map(|i| i.entries())
+                .unwrap_or_default();
+            let mut rows: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| {
+                    explorer_entry_visible(entry, &self.explorer_tree).then_some(i)
+                })
+                .collect();
+            rows.sort_unstable_by(|&a, &b| entries[a].relative.cmp(&entries[b].relative));
+            let width = explorer_content_width(rows.iter().map(|&i| &entries[i]));
+            ExplorerRows {
+                width,
+                sizes: Rc::new(vec![size(px(0.), px(26.)); rows.len()]),
+                indices: Rc::new(rows),
+            }
+        })
+    }
+
     fn layout_element(
         &self,
         node: &LayoutNode,
@@ -105,100 +140,139 @@ impl WorkspaceView {
                 let first = self.layout_element_at(first, panes, focused, first_path, cx);
                 let second = self.layout_element_at(second, panes, focused, second_path, cx);
                 let ratio = ratio.clamp(0.1, 0.9);
-                let resize_path = path.clone();
-                let resize_direction = *direction;
-                let resize_handle = div()
-                    .id(SharedString::from(format!(
-                        "pane-divider-{}",
-                        path.iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join("-")
-                    )))
-                    .flex_shrink_0()
-                    .bg(ui::border(&self.palette))
-                    .hover({
-                        let accent = gpui_color(self.palette.accent);
-                        move |style| style.bg(accent)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |workspace, event, window, cx| {
-                            workspace.start_pane_resize(
-                                resize_path.clone(),
-                                resize_direction,
-                                ratio,
-                                event,
-                                window,
-                                cx,
-                            )
-                        }),
-                    );
-                match direction {
-                    SplitDirection::Right => div()
-                        .flex()
-                        .flex_row()
-                        .size_full()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(ratio))
-                                .flex_shrink_0()
-                                .child(first),
-                        )
-                        .child(
-                            resize_handle
-                                .w(px(5.0))
-                                .h_full()
-                                .cursor(CursorStyle::ResizeColumn),
-                        )
-                        .child(div().h_full().flex_1().child(second))
-                        .into_any_element(),
-                    SplitDirection::Down => div()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(relative(ratio))
-                                .flex_shrink_0()
-                                .child(first),
-                        )
-                        .child(
-                            resize_handle
-                                .w_full()
-                                .h(px(5.0))
-                                .cursor(CursorStyle::ResizeRow),
-                        )
-                        .child(div().w_full().flex_1().child(second))
-                        .into_any_element(),
-                }
+                let horizontal = *direction == SplitDirection::Right;
+                let axis = if horizontal {
+                    gpui::Axis::Horizontal
+                } else {
+                    gpui::Axis::Vertical
+                };
+                let handle = gpui::component::resize_handle("pane-divider", axis)
+                    .on_drag(PaneDrag(path.clone()), |drag, _, _, cx| {
+                        cx.new(|_| drag.clone())
+                    });
+                // The model persists ratios, so use the split's own measured rectangle.
+                // In particular a nested split must not divide a drag by the entire viewport.
+                div()
+                    .size_full()
+                    .flex()
+                    .when(!horizontal, |el| el.flex_col())
+                    .on_drag_move(cx.listener(
+                        move |ws, event: &gpui::DragMoveEvent<PaneDrag>, _, cx| {
+                            if event.drag(cx).0 != path {
+                                return;
+                            }
+                            let offset = event.event.position - event.bounds.origin;
+                            let size = event.bounds.size;
+                            let (delta, extent) = if horizontal {
+                                (offset.x, size.width)
+                            } else {
+                                (offset.y, size.height)
+                            };
+                            if extent > px(0.) {
+                                ws.resize_split_at(&path, f32::from(delta) / f32::from(extent), cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when(horizontal, |el| el.h_full().w(relative(ratio)))
+                            .when(!horizontal, |el| el.w_full().h(relative(ratio)))
+                            .child(first),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(second)
+                            .child(handle),
+                    )
+                    .into_any_element()
             }
         }
     }
-    fn sidebar_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let command_bar = (self.command_mode != CommandMode::Browse).then(|| {
-            div()
-                .px_2()
-                .py_1()
-                .mb_1()
-                .rounded_md()
-                .border_1()
-                .border_color(gpui_color(self.palette.accent))
-                .bg(gpui_color(self.palette.elevated))
-                .text_xs()
-                .child(SharedString::from(format!(
-                    "{}: {}{}|",
-                    self.command_mode.label(),
-                    self.command_input,
-                    if self.command_marked_text.is_empty() {
-                        ""
+    fn explorer_row(
+        &self,
+        index: usize,
+        active_path: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::component::list::ListItem> {
+        let entry = self.explorer.as_ref()?.entries().get(index)?;
+        let path = entry.path.clone();
+        let right_path = path.clone();
+        let selected = self.explorer_tree.selected() == Some(path.as_path());
+        let active = active_path == Some(path.as_path());
+        let expanded = self.explorer_tree.is_expanded(&path);
+        let is_dir = entry.is_dir;
+        let icon = entry.icon;
+        let label = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&entry.relative)
+            .to_owned();
+        Some(
+            termior_ui_kit::list_row(
+                SharedString::from(format!("file-{}", entry.relative)),
+                &self.palette,
+                selected,
+                0,
+            )
+            .h(px(26.))
+            .pl(px(4. + entry.depth as f32 * 12.))
+            .text_xs()
+            .when(active, |row| row.bg(ui::alpha(self.palette.accent, 0.35)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .whitespace_nowrap()
+                    .child(explorer_icon(icon, expanded, &self.palette))
+                    .child(SharedString::from(label)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    this.explorer_context_menu = None;
+                    this.explorer_tree.select(path.clone());
+                    if is_dir {
+                        this.explorer_rows.take();
+                        this.explorer_tree.toggle_expanded(path.clone());
+                        window.focus(&this.focus_handle, cx);
                     } else {
-                        "…"
+                        this.open_editor(path.clone(), window, cx);
                     }
-                )))
-        });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_explorer_context_menu(
+                        if is_dir {
+                            ExplorerContextTarget::Directory(right_path.clone())
+                        } else {
+                            ExplorerContextTarget::File(right_path.clone())
+                        },
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        )
+    }
+    fn sidebar_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let command_bar = if self.active_is_sftp_browser() {
+            None
+        } else {
+            self.command_bar()
+        };
         let message = self.command_message.clone().map(|message| {
             div()
                 .px_2()
@@ -276,24 +350,6 @@ impl WorkspaceView {
                         .active_tab()
                         .and_then(|tab| tab.resource.as_deref())
                         .map(PathBuf::from);
-                    let (visible_entries, visible_entry_count) = self
-                        .explorer
-                        .as_ref()
-                        .map(|index| {
-                            let mut entries = index
-                                .entries()
-                                .iter()
-                                .filter(|entry| explorer_entry_visible(entry, &self.explorer_tree))
-                                .collect::<Vec<_>>();
-                            entries.sort_by(|a, b| a.relative.cmp(&b.relative));
-                            let count = entries.len();
-                            let visible =
-                                entries.into_iter().take(500).cloned().collect::<Vec<_>>();
-                            (visible, count)
-                        })
-                        .unwrap_or_else(|| (Vec::new(), 0));
-                    let tree_content_width = explorer_content_width(&visible_entries);
-
                     let rows = if self.command_mode == CommandMode::FindFile {
                         self.explorer
                             .as_ref()
@@ -320,6 +376,9 @@ impl WorkspaceView {
                                     .collect::<Vec<_>>()
                             })
                             .unwrap_or_default()
+                            .into_iter()
+                            .map(IntoElement::into_any_element)
+                            .collect::<Vec<_>>()
                     } else if self.command_mode == CommandMode::SearchContent {
                         self.content_matches
                             .iter()
@@ -350,87 +409,41 @@ impl WorkspaceView {
                                         }),
                                     )
                             })
+                            .map(IntoElement::into_any_element)
                             .collect()
                     } else {
-                        visible_entries
-                            .into_iter()
-                            .map(|entry| {
-                                let path = entry.path.clone();
-                                let right_path = path.clone();
-                                let selected =
-                                    self.explorer_tree.selected() == Some(path.as_path());
-                                let active = active_path.as_ref() == Some(&path);
-                                let expanded = self.explorer_tree.is_expanded(&path);
-                                let is_dir = entry.is_dir;
-                                let icon = entry.icon;
-                                let label = entry
-                                    .path
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or(&entry.relative)
-                                    .to_owned();
-                                div()
-                                    .id(SharedString::from(format!("file-{}", entry.relative)))
-                                    .ml(px(entry.depth as f32 * 12.0))
-                                    .w_full()
-                                    .min_w(px(tree_content_width))
-                                    .px_1()
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .when(selected, |row| row.bg(ui::selected_wash(&self.palette)))
-                                    .when(active, |row| {
-                                        row.bg(ui::alpha(self.palette.accent, 0.35))
+                        let layout = self.visible_explorer_rows();
+                        let indices = layout.indices.clone();
+                        let rows = v_virtual_list(
+                            cx.entity(),
+                            "explorer-rows",
+                            layout.sizes.clone(),
+                            move |ws, range, _, cx| {
+                                range
+                                    .filter_map(|row| {
+                                        ws.explorer_row(
+                                            *indices.get(row)?,
+                                            active_path.as_deref(),
+                                            cx,
+                                        )
                                     })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .whitespace_nowrap()
-                                            .child(explorer_icon(icon, expanded, &self.palette))
-                                            .child(SharedString::from(label)),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _event, window, cx| {
-                                            this.explorer_context_menu = None;
-                                            this.explorer_tree.select(path.clone());
-                                            if is_dir {
-                                                this.explorer_tree.toggle_expanded(path.clone());
-                                                window.focus(&this.focus_handle, cx);
-                                            } else {
-                                                this.open_editor(path.clone(), window, cx);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |this, event: &MouseDownEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                this.show_explorer_context_menu(
-                                                    if is_dir {
-                                                        ExplorerContextTarget::Directory(
-                                                            right_path.clone(),
-                                                        )
-                                                    } else {
-                                                        ExplorerContextTarget::File(
-                                                            right_path.clone(),
-                                                        )
-                                                    },
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    )
-                            })
-                            .collect::<Vec<_>>()
+                                    .collect()
+                            },
+                        )
+                        .track_scroll(&self.explorer_scroll)
+                        .size_full();
+                        if layout.indices.is_empty() {
+                            vec![]
+                        } else {
+                            vec![div()
+                                .relative()
+                                .w_full()
+                                .h_full()
+                                .min_w(px(layout.width))
+                                .child(rows)
+                                .child(Scrollbar::vertical(&self.explorer_scroll))
+                                .into_any_element()]
+                        }
                     };
                     let background_target = ExplorerContextTarget::Workspace;
                     div()
@@ -448,8 +461,6 @@ impl WorkspaceView {
                                     format!("{root_label}{}", t!("ws.explorer_footer_indexing"))
                                 } else if self.explorer_index_incomplete {
                                     format!("{root_label}{}", t!("ws.explorer_footer_incomplete"))
-                                } else if visible_entry_count > 500 {
-                                    format!("{root_label}{}", t!("ws.explorer_footer_truncated"))
                                 } else {
                                     root_label.clone()
                                 })),
@@ -480,7 +491,13 @@ impl WorkspaceView {
                                 .flex_1()
                                 .min_h(px(0.0))
                                 .overflow_x_scroll()
-                                .overflow_y_scroll()
+                                .when(
+                                    matches!(
+                                        self.command_mode,
+                                        CommandMode::FindFile | CommandMode::SearchContent
+                                    ),
+                                    |el| el.overflow_y_scroll(),
+                                )
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -570,58 +587,83 @@ impl WorkspaceView {
                         cx,
                         |this, cx| this.begin_command(CommandMode::GitSwitchBranch, cx),
                     ));
-                let rows = self
-                    .vcs_status
-                    .iter()
-                    .take(80)
-                    .map(|file| {
-                        let path = file.path.clone();
-                        let group = file.group;
-                        div()
-                            .id(SharedString::from(format!("git-{group:?}-{path}")))
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .cursor_pointer()
-                            .child(SharedString::from(format!(
-                                "{}  {}",
-                                change_group_label(file.group),
-                                file.path
-                            )))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_git_diff(path.clone(), group, cx)
-                                }),
-                            )
+                let sizes = Rc::new(vec![size(px(0.), px(28.)); self.vcs_status.len()]);
+                let rows =
+                    v_virtual_list(cx.entity(), "sidebar-changes", sizes, |ws, range, _, cx| {
+                        range
+                            .filter_map(|i| {
+                                let file = ws.vcs_status.get(i)?;
+                                let path = file.path.clone();
+                                let group = file.group;
+                                Some(
+                                    termior_ui_kit::list_row(
+                                        SharedString::from(format!("git-{group:?}-{path}")),
+                                        &ws.palette,
+                                        false,
+                                        0,
+                                    )
+                                    .h(px(28.))
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(SharedString::from(format!(
+                                        "{}  {}",
+                                        change_group_label(group),
+                                        path
+                                    )))
+                                    .on_click(cx.listener(
+                                        move |ws, _, _, cx| {
+                                            ws.open_git_diff(path.clone(), group, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .collect()
                     })
-                    .collect::<Vec<_>>();
+                    .track_scroll(&self.changes_scroll)
+                    .size_full();
                 div()
                     .flex()
                     .flex_col()
+                    .size_full()
                     .child(tf!("ws.branch_label", "branch" => branch))
                     .child(toolbar)
-                    .children(rows)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(rows)
+                            .child(Scrollbar::vertical(&self.changes_scroll)),
+                    )
                     .into_any_element()
             }
             SidebarPanel::GitHistory => {
-                let rows = self
-                    .vcs_history
-                    .iter()
-                    .take(60)
-                    .map(|commit| {
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .child(SharedString::from(format!(
-                                "{}  {}",
-                                &commit.id[..7.min(commit.id.len())],
-                                commit.summary
-                            )))
+                let sizes = Rc::new(vec![size(px(0.), px(28.)); self.vcs_history.len()]);
+                let rows =
+                    v_virtual_list(cx.entity(), "sidebar-history", sizes, |ws, range, _, _| {
+                        range
+                            .filter_map(|i| {
+                                let commit = ws.vcs_history.get(i)?;
+                                Some(
+                                    gpui::component::label::Label::new(SharedString::from(
+                                        format!(
+                                            "{}  {}",
+                                            &commit.id[..7.min(commit.id.len())],
+                                            commit.summary
+                                        ),
+                                    ))
+                                    .h(px(28.))
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden(),
+                                )
+                            })
+                            .collect()
                     })
-                    .collect::<Vec<_>>();
-                let empty = rows.is_empty().then(|| {
+                    .track_scroll(&self.history_scroll)
+                    .size_full();
+                let empty = self.vcs_history.is_empty().then(|| {
                     empty_hint(t!("empty.no_git_history"), &self.palette).into_any_element()
                 });
                 div()
@@ -634,7 +676,17 @@ impl WorkspaceView {
                         cx,
                         |this, cx| this.open_git_history(cx),
                     ))
-                    .children(rows)
+                    .size_full()
+                    .when(empty.is_none(), |view| {
+                        view.child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .child(rows)
+                                .child(Scrollbar::vertical(&self.history_scroll)),
+                        )
+                    })
                     .children(empty)
                     .into_any_element()
             }
@@ -642,6 +694,8 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
+            .size_full()
+            .min_h_0()
             .children(command_bar)
             .children(message)
             .child(content)
@@ -842,6 +896,7 @@ impl gpui::Render for WorkspaceView {
                 self.recompute_palette(cx);
             }
         }
+        self.prepare_command_field(window, cx);
         self.process_agent_updates(window, cx);
         for action in std::mem::take(&mut self.pending_composer_actions) {
             cx.defer_in(window, move |this, window, cx| {
@@ -870,258 +925,85 @@ impl gpui::Render for WorkspaceView {
             .and_then(|editor| editor.read(cx).path())
             .filter(|path| is_html_path(path))
             .map(|path| path.to_path_buf());
+        use gpui::component::{
+            tab::{Tab, TabBar},
+            Selectable, Sizable, TitleBar,
+        };
+        let selected_index = self
+            .model
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id) == active)
+            .unwrap_or_default();
         let tab_buttons = self
             .model
             .tabs
             .iter()
-            .enumerate()
-            .map(|(index, tab)| {
+            .map(|tab| {
                 let id = tab.id;
-                let selected = active == Some(id);
-                let next_selected = self
-                    .model
-                    .tabs
-                    .get(index + 1)
-                    .is_some_and(|next| active == Some(next.id));
-                let close_hover = ui::hover_wash(&p);
-                div()
-                    .id(SharedString::from(format!("tab-{}", id.0)))
-                    // 测试里用 debug_bounds 定位 tab 头（release 构建下为 no-op）。
+                let close_id = SharedString::from(format!("tab-close-{}", id.0));
+                let close = ui::icon_button(close_id, Icon::Close, t!("chrome.close_tab"), &p)
+                    .xsmall()
+                    .debug_selector(move || format!("tab-close-{}", id.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(id, window, cx);
+                    }));
+                Tab::new()
                     .debug_selector(move || format!("tab-header-{}", id.0))
-                    .relative()
-                    .h_full()
-                    .pl_3()
-                    .pr_2()
-                    .min_w(px(110.0))
-                    .max_w(px(210.0))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .rounded_tl(px(tokens::radius::MD))
-                    .rounded_tr(px(tokens::radius::MD))
-                    // 激活 tab 与下方内容区同色（连成一体），非激活 tab 沉入标题栏底色。
-                    .bg(if selected {
-                        gpui_color(p.background)
-                    } else {
-                        gpui_color(p.chrome)
-                    })
-                    .text_color(if selected {
-                        gpui_color(p.foreground)
-                    } else {
-                        gpui_color_alpha(p.foreground, 0.55)
-                    })
-                    .when(!selected, |d| {
-                        d.hover(move |style| style.bg(gpui_color(p.elevated)))
-                    })
-                    // 高亮线避开顶部圆角，底部保持直角以衔接内容区。
-                    .when(selected, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(tokens::radius::MD))
-                                .right(px(tokens::radius::MD))
-                                .h(px(2.0))
-                                .rounded(px(1.0))
-                                .bg(gpui_color(p.accent)),
-                        )
-                    })
-                    // 激活 tab 两侧不画分隔线，避免边缘出现一像素的凹口。
-                    .when(!selected && !next_selected, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px(10.0))
-                                .bottom(px(10.0))
-                                .w(px(1.0))
-                                .bg(gpui_color_alpha(p.foreground, 0.12)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_sm()
-                            .child(SharedString::from(tab.title.clone())),
-                    )
-                    .child({
-                        let close_id = SharedString::from(format!("tab-close-{}", id.0));
-                        div()
-                            .id(close_id.clone())
-                            .group(close_id.clone())
-                            .aria_label(t!("chrome.close_tab"))
-                            .flex_shrink_0()
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .mr_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .hover(move |style| style.bg(close_hover))
-                            .child(
-                                ui::icon(
-                                    Icon::Close,
-                                    icon_size::XS,
-                                    gpui_color_alpha(p.foreground, 0.5),
-                                )
-                                .group_hover(close_id, move |style| {
-                                    style.text_color(gpui_color(p.foreground))
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(id, window, cx);
-                                }),
-                            )
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, window, cx| {
-                            this.activate_runtime(id, cx);
-                            this.focus_active_pane(window, cx);
-                            // 抑制 GPUI 对可聚焦祖先（workspace-root 的 track_focus）
-                            // 的鼠标按下自动聚焦：否则它会在冒泡后期把刚交给新
-                            // tab pane 的焦点抢回去，用户切完 tab 还得再点一下终端。
-                            window.prevent_default();
-                            cx.notify();
-                        }),
-                    )
-                    // 中键关闭：桌面端标签页的通用约定。
+                    .label(SharedString::from(tab.title.clone()))
+                    .suffix(close)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_runtime(id, cx);
+                        this.focus_active_pane(window, cx);
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _event, window, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.close_tab(id, window, cx);
                         }),
                     )
             })
             .collect::<Vec<_>>();
-        let new_tab_hover = ui::hover_wash(&p);
-        let new_tab_button = div()
-            .flex_shrink_0()
+        let new_tab_button = gpui::component::h_flex()
+            .flex_none()
             .ml_1()
-            .my_auto()
-            .flex()
-            .items_center()
-            .rounded_md()
             .child(
-                div()
-                    .id("new-tab")
-                    .group("new-tab")
-                    .aria_label(t!("chrome.new_terminal_tab"))
-                    .tooltip({
-                        let palette = p.clone();
-                        move |_window, cx| {
-                            Tooltip::view(t!("chrome.new_terminal_tab"), &palette, cx)
-                        }
-                    })
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_l_md()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(new_tab_hover))
-                    .child(
-                        ui::icon(
-                            Icon::Plus,
-                            icon_size::SM,
-                            gpui_color_alpha(p.foreground, 0.7),
-                        )
-                        .group_hover("new-tab", move |style| {
-                            style.text_color(gpui_color(p.foreground))
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.request_new_terminal(Some(event.position), window, cx);
-                        }),
-                    ),
+                ui::icon_button("new-tab", Icon::Plus, t!("chrome.new_terminal_tab"), &p).on_click(
+                    cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.request_new_terminal(Some(event.position()), window, cx);
+                    }),
+                ),
             )
             .child(
-                div()
-                    .id("new-tab-menu-toggle")
-                    .aria_label(t!("ws.open_new_tab_menu"))
-                    .aria_expanded(self.new_tab_menu.is_some())
-                    .w(px(18.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_r_md()
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(new_tab_hover))
-                    .child("▾")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.explorer_context_menu = None;
-                            this.pane_context_menu = None;
-                            this.new_tab_menu = if this.new_tab_menu.is_some() {
-                                None
-                            } else {
-                                Some(event.position)
-                            };
-                            cx.notify();
-                        }),
-                    ),
+                ui::icon_button(
+                    "new-tab-menu-toggle",
+                    Icon::ChevronDown,
+                    t!("ws.open_new_tab_menu"),
+                    &p,
+                )
+                .aria_expanded(self.new_tab_menu.is_some())
+                .xsmall()
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.explorer_context_menu = None;
+                    this.pane_context_menu = None;
+                    this.new_tab_menu = this.new_tab_menu.is_none().then(|| event.position());
+                    cx.notify();
+                })),
             );
-
-        let toggle_sidebar_button = {
-            let sidebar_visible = self.model.sidebar_visible;
-            let button_id = "titlebar-toggle-sidebar";
-            let tooltip_palette = p.clone();
-            let hover_bg = ui::hover_wash(&p);
-            let selected_bg = ui::selected_wash(&p);
-            let muted = ui::muted(&p);
-            let accent = gpui_color(p.accent);
-            let foreground = gpui_color(p.foreground);
-            div()
-                .id(button_id)
-                .group(button_id)
-                .aria_label(t!("ws.toggle_sidebar"))
-                .tooltip(move |_window, cx| {
-                    Tooltip::view(t!("ws.toggle_sidebar_hint"), &tooltip_palette, cx)
-                })
-                .size(px(tokens::height::REGULAR))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(tokens::radius::MD))
-                .cursor_pointer()
-                .when(sidebar_visible, |this| this.bg(selected_bg))
-                .when(!sidebar_visible, |this| {
-                    this.hover(move |style| style.bg(hover_bg))
-                })
-                .child(
-                    ui::icon(
-                        Icon::PanelLeft,
-                        icon_size::SM,
-                        if sidebar_visible { accent } else { muted },
-                    )
-                    .group_hover(button_id, move |style| style.text_color(foreground)),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_sidebar(cx);
-                    }),
-                )
-        };
+        let toggle_sidebar_button = ui::icon_button(
+            "titlebar-toggle-sidebar",
+            Icon::PanelLeft,
+            t!("ws.toggle_sidebar_hint"),
+            &p,
+        )
+        .accessibility_label(t!("ws.toggle_sidebar"))
+        .selected(self.model.sidebar_visible)
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
 
         // 源码/预览上下文按钮：按当前文档类型出现在标题栏右上方，而非藏在“+”下拉里。
         let preview_controls = {
@@ -1344,15 +1226,14 @@ impl gpui::Render for WorkspaceView {
                         .child(self.sidebar_content(cx)),
                 )
                 .child(
-                    div()
-                        .id("sidebar-resize-handle")
-                        .w(px(5.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .border_r_1()
-                        .border_color(ui::border(&p))
-                        .cursor(CursorStyle::ResizeColumn)
+                    div().relative().w(px(5.0)).h_full().flex_shrink_0().child(
+                        gpui::component::resize_handle::<(), PaneDrag>(
+                            "sidebar-resize-handle",
+                            gpui::Axis::Horizontal,
+                        )
+                        .inside(gpui::component::resizable::HandleEdge::Trailing)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::start_sidebar_resize)),
+                    ),
                 )
                 .with_animation(
                     "sidebar-fade-in",
@@ -1767,8 +1648,6 @@ impl gpui::Render for WorkspaceView {
                     ),
             )
         });
-        let input_focus = self.focus_handle.clone();
-        let input_entity = cx.entity();
         // Composer 停靠区：右侧停靠挂在内容行末尾，底部停靠排在内容行之下；
         // 分隔线由拖拽手柄承担，手柄双击恢复默认尺寸。
         let terminal_hidden = self.terminal_area_hidden();
@@ -1779,7 +1658,6 @@ impl gpui::Render for WorkspaceView {
             && self.model.composer_visible
             && self.model.composer_dock == ComposerDock::Right)
             .then(|| {
-                let wash = ui::hover_wash(&p);
                 div()
                     .flex()
                     .flex_row()
@@ -1787,17 +1665,20 @@ impl gpui::Render for WorkspaceView {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .id("composer-resize-handle")
+                            .relative()
                             .w(px(COMPOSER_RESIZE_HANDLE_SIZE))
                             .h_full()
                             .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(ui::border(&p))
-                            .cursor(CursorStyle::ResizeColumn)
-                            .hover(move |style| style.bg(wash))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::start_composer_resize),
+                            .child(
+                                gpui::component::resize_handle::<(), PaneDrag>(
+                                    "composer-resize-handle",
+                                    gpui::Axis::Horizontal,
+                                )
+                                .inside(gpui::component::resizable::HandleEdge::Trailing)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::start_composer_resize),
+                                ),
                             ),
                     )
                     .child(
@@ -1812,40 +1693,45 @@ impl gpui::Render for WorkspaceView {
             && self.model.composer_visible
             && self.model.composer_dock == ComposerDock::Bottom)
             .then(|| {
-                let wash = ui::hover_wash(&p);
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .child(
                         div()
-                            .id("composer-resize-handle")
+                            .relative()
                             .w_full()
                             .h(px(COMPOSER_RESIZE_HANDLE_SIZE))
                             .flex_shrink_0()
-                            .border_t_1()
-                            .border_color(ui::border(&p))
-                            .cursor(CursorStyle::ResizeRow)
-                            .hover(move |style| style.bg(wash))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::start_composer_resize),
+                            .child(
+                                gpui::component::resize_handle::<(), PaneDrag>(
+                                    "composer-resize-handle",
+                                    gpui::Axis::Vertical,
+                                )
+                                .inside(gpui::component::resizable::HandleEdge::Trailing)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::start_composer_resize),
+                                ),
                             ),
                     )
                     .child(self.composer.clone())
             });
-        let root = div()
+        div()
             .id("workspace-root")
             .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &OpenWorkspace, window, cx| {
                 this.open_workspace(window, cx);
             }))
+            .capture_key_down(cx.listener(|ws, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && ws.handle_command_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(Self::global_key))
             .on_mouse_move(cx.listener(Self::resize_panels))
-            .on_mouse_move(cx.listener(Self::move_titlebar))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::stop_panel_resizes))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::stop_titlebar_move))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
@@ -1873,76 +1759,47 @@ impl gpui::Render for WorkspaceView {
             .size_full()
             .bg(gpui_color(p.background))
             .text_color(gpui_color(p.foreground))
-            .child(
-                canvas(
-                    |bounds, _, _| bounds,
-                    move |bounds, _, window, cx| {
-                        window.handle_input(
-                            &input_focus,
-                            ElementInputHandler::new(bounds, input_entity.clone()),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
             .when_some(
                 background_layer_element(background_layer),
                 |root, element| root.child(element),
             )
             .child(
-                // 标题栏：系统标题栏已关闭，这一行自己承担标签页、操作区与窗口
-                // 控制按钮。窗口控制按钮不自己处理点击 —— 平台层认得
-                // `WindowControlArea`，于是 Snap Layouts、双击最大化、系统菜单
-                // 都还是原生行为。
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                // Kit owns platform hit testing, drag, double click and window controls.
+                // Occlude the interactive groups and keep a dedicated drag gap.
+                TitleBar::new()
                     .h(px(WORKSPACE_HEADER_HEIGHT))
                     .bg(gpui_color(p.chrome))
-                    // macOS 的红绿灯由系统画在左上角，内容得给它让位。
-                    .pl(px(app_identity::titlebar_leading_inset()))
-                    .child(toggle_sidebar_button)
+                    // On macOS preserve Kit's native traffic-light and fullscreen insets.
+                    .when(!cfg!(target_os = "macos"), |bar| bar.pl_0())
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .min_w(px(0.0))
+                        gpui::component::h_flex()
+                            .occlude()
+                            .flex_none()
+                            .child(toggle_sidebar_button),
+                    )
+                    .child(
+                        gpui::component::h_flex()
+                            .occlude()
+                            .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .children(tab_buttons)
+                            .when(!tab_buttons.is_empty(), |el| {
+                                el.child(
+                                    TabBar::new("workspace-tabs")
+                                        .folder()
+                                        .menu(tab_buttons.len() > 5)
+                                        .max_width(px(210.))
+                                        .selected_index(selected_index)
+                                        .children(tab_buttons),
+                                )
+                            })
                             .child(new_tab_button),
                     )
-                    // 唯一的拖拽区。只覆盖标签页与操作区之间的空隙，而不是整条
-                    // 标题栏：命中测试按绘制顺序返回第一个匹配，父级先于子级插入，
-                    // 若把拖拽区铺满整行，里面每个控件都得 `occlude()` 才不会被
-                    // 吞掉，而 `occlude()` 又会让根节点收不到"点空白处关菜单"的点击。
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(TITLE_BAR_DRAG_MIN_WIDTH))
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag)
-                            // Windows：HTCAPTION 命中测试原生处理拖拽与双击。
-                            // macOS 的自绘标题栏和 Linux/BSD：拖拽
-                            // 与双击最大化由应用自己处理（对齐 Zed
-                            // platform_title_bar 的 Linux 路径）。
-                            .when(
-                                handles_own_window_control_clicks() || cfg!(target_os = "macos"),
-                                |gap| {
-                                    gap.on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::start_titlebar_move),
-                                    )
-                                },
-                            ),
-                    )
+                    .child(div().flex_1().min_w(px(TITLE_BAR_DRAG_MIN_WIDTH)).h_full())
                     .child(
                         // 标题栏操作区：打开工作区 + 通知 + 设置。
                         div()
+                            .occlude()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1957,50 +1814,24 @@ impl gpui::Render for WorkspaceView {
                                     t!("ws.open_workspace_hint"),
                                     &p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(Self::open_workspace_picker),
-                                ),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.open_workspace(window, cx),
+                                )),
                             )
                             .child({
-                                // 需要注意时用状态色着色，而不是把整个按钮刷成实底 ——
-                                // 一个提醒不该盖过它旁边的所有东西。
-                                let tint = if bell_needs_attention {
-                                    gpui_color(p.status[2])
-                                } else {
-                                    gpui_color_alpha(p.foreground, 0.72)
-                                };
-                                let wash = ui::hover_wash(&p);
-                                div()
-                                    .id("agent-bell")
-                                    .aria_label(t!("chrome.agent_activity"))
-                                    .tooltip({
-                                        let palette = p.clone();
-                                        move |_window, cx| {
-                                            Tooltip::view(t!("chrome.agent_activity"), &palette, cx)
-                                        }
-                                    })
-                                    .h(px(tokens::height::REGULAR))
-                                    .px(px(tokens::space::SM))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(tokens::space::XS))
-                                    .rounded(px(tokens::radius::MD))
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(wash))
-                                    .child(ui::icon(Icon::Bell, icon_size::SM, tint))
-                                    .when(bell_count > 0, |bell| {
-                                        bell.child(
-                                            div()
-                                                .text_size(px(tokens::font_size::MICRO))
-                                                .text_color(tint)
-                                                .child(SharedString::from(bell_count.to_string())),
-                                        )
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::toggle_bell),
-                                    )
+                                ui::icon_button(
+                                    "agent-bell",
+                                    Icon::Bell,
+                                    t!("chrome.agent_activity"),
+                                    &p,
+                                )
+                                .when(bell_needs_attention, |button| {
+                                    button.text_color(gpui_color(p.status[2]))
+                                })
+                                .when(bell_count > 0, |button| {
+                                    button.label(SharedString::from(bell_count.to_string()))
+                                })
+                                .on_click(cx.listener(Self::toggle_bell))
                             })
                             .child(
                                 ui::icon_button(
@@ -2023,19 +1854,13 @@ impl gpui::Render for WorkspaceView {
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            if let Some(handle) = this.open_settings_window(cx) {
-                                                let _ = handle.update(cx, |settings, _, cx| {
-                                                    settings.show_about(cx)
-                                                });
-                                            }
+                                            this.open_settings_window(cx)
+                                                .update(cx, |settings, cx| settings.show_about(cx));
                                         },
                                     )),
                                 )
                             }),
-                    )
-                    .when(draws_own_window_controls(), |bar| {
-                        bar.child(window_controls(&p, window.is_maximized()))
-                    }),
+                    ),
             )
             .children(bell_panel)
             .children(toast_elements)
@@ -2276,12 +2101,11 @@ impl gpui::Render for WorkspaceView {
                                         ButtonKind::Subtle,
                                         &p,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |workspace, _, window, cx| {
+                                    .on_click(cx.listener(
+                                        move |workspace, _, window, cx| {
                                             workspace.create_preview_url(url.clone(), window, cx)
-                                        }),
-                                    ),
+                                        },
+                                    )),
                                 )
                             })
                             .when(
@@ -2301,8 +2125,7 @@ impl gpui::Render for WorkspaceView {
                                             },
                                             &p,
                                         )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.toggle_terminal_area(window, cx);
                                             }),
@@ -2325,9 +2148,8 @@ impl gpui::Render for WorkspaceView {
                                     },
                                     &p,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.close_chrome_menus();
                                         this.set_composer_visible(
@@ -2335,8 +2157,8 @@ impl gpui::Render for WorkspaceView {
                                             window,
                                             cx,
                                         );
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -2346,138 +2168,6 @@ impl gpui::Render for WorkspaceView {
             .children(explorer_context_menu)
             .children(new_tab_menu)
             .children(shell_menu)
-            .children(pane_context_menu);
-        self.render_window_frame(root, &p, window, cx)
-    }
-}
-
-impl WorkspaceView {
-    /// CSD 窗口框（对齐 Zed `workspace::client_side_decorations`，仅 Linux/BSD
-    /// 且平台报告 [`Decorations::Client`] 时启用）：合成器下窗口管理器不画任何
-    /// 边框，缩放手柄（环带命中 + `start_window_resize`）、resize 光标、阴影、
-    /// 圆角全部由应用自绘。环带是布局内边距而非覆盖层，不会抢内容的点击——
-    /// 这也是必须用环带而不是贴边覆盖层的原因：覆盖层无法在内容处理器之前
-    /// 拦截按下事件。tiled/maximized 的边不留环带也不可缩放。
-    ///
-    /// Windows（WS_THICKFRAME/命中测试）与 macOS（系统边框）原样返回；X11 无
-    /// 合成器时 gpui 自动回退 [`Decorations::Server`]，同样原样返回。
-    fn render_window_frame(
-        &mut self,
-        content: impl IntoElement,
-        p: &ResolvedPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        const BORDER: Pixels = px(1.0);
-        if !handles_own_window_control_clicks() {
-            return div().id("window-frame").size_full().child(content);
-        }
-        let Decorations::Client { tiling } = window.window_decorations() else {
-            window.set_client_inset(px(0.0));
-            return div().id("window-frame").size_full().child(content);
-        };
-        // 告诉 WM 真实内容内缩（X11 写 _GTK_FRAME_EXTENTS）：最大化时窗口可以
-        // 铺到显示器边缘，内容仍落在工作区内。
-        window.set_client_inset(WINDOW_RESIZE_BAND);
-
-        div()
-            .id("window-frame")
-            .map(|frame| rounded_client_corners(frame, &tiling))
-            .when(!tiling.top, |frame| frame.pt(WINDOW_RESIZE_BAND))
-            .when(!tiling.bottom, |frame| frame.pb(WINDOW_RESIZE_BAND))
-            .when(!tiling.left, |frame| frame.pl(WINDOW_RESIZE_BAND))
-            .when(!tiling.right, |frame| frame.pr(WINDOW_RESIZE_BAND))
-            // resize 光标登记在渲染帧上，鼠标位置变化不会自动重算样式；进入/
-            // 离开/切换缩放边时刷一帧，下方 canvas 才会为新位置登记光标。
-            .on_mouse_move(
-                cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
-                    let edge = resize_edge(
-                        event.position,
-                        WINDOW_RESIZE_BAND,
-                        window.window_bounds().get_bounds().size,
-                        tiling,
-                    );
-                    if edge != this.resize_edge_hint {
-                        this.resize_edge_hint = edge;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_down(MouseButton::Left, move |event, window, _| {
-                if let Some(edge) = resize_edge(
-                    event.position,
-                    WINDOW_RESIZE_BAND,
-                    window.window_bounds().get_bounds().size,
-                    tiling,
-                ) {
-                    window.start_window_resize(edge);
-                }
-            })
-            .size_full()
-            .child(
-                div()
-                    .cursor(CursorStyle::Arrow)
-                    .map(|inner| rounded_client_corners(inner, &tiling))
-                    .border_color(ui::border(p))
-                    .when(!tiling.top, |inner| inner.border_t(BORDER))
-                    .when(!tiling.bottom, |inner| inner.border_b(BORDER))
-                    .when(!tiling.left, |inner| inner.border_l(BORDER))
-                    .when(!tiling.right, |inner| inner.border_r(BORDER))
-                    .when(!tiling.is_tiled(), |inner| {
-                        inner.shadow(vec![gpui::BoxShadow::new(
-                            px(0.0),
-                            px(0.0),
-                            gpui::Hsla {
-                                h: 0.0,
-                                s: 0.0,
-                                l: 0.0,
-                                a: 0.4,
-                            },
-                        )
-                        .blur_radius(WINDOW_RESIZE_BAND / 2.0)])
-                    })
-                    .size_full()
-                    .child(content),
-            )
-            .child(
-                // 全窗口命中盒：按当前鼠标位置把 resize 光标登记到渲染帧上。
-                // 只有光标登记，没有鼠标监听，不会影响内容的命中测试。
-                canvas(
-                    |_bounds, window, _| {
-                        window.insert_hitbox(
-                            Bounds::new(
-                                Point::new(px(0.0), px(0.0)),
-                                window.window_bounds().get_bounds().size,
-                            ),
-                            HitboxBehavior::Normal,
-                        )
-                    },
-                    move |_bounds, hitbox, window, _cx| {
-                        let mouse = window.mouse_position();
-                        let size = window.window_bounds().get_bounds().size;
-                        let Some(edge) = resize_edge(mouse, WINDOW_RESIZE_BAND, size, tiling)
-                        else {
-                            return;
-                        };
-                        window.set_cursor_style(
-                            match edge {
-                                ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
-                                ResizeEdge::Left | ResizeEdge::Right => {
-                                    CursorStyle::ResizeLeftRight
-                                }
-                                ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
-                                    CursorStyle::ResizeUpLeftDownRight
-                                }
-                                ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
-                                    CursorStyle::ResizeUpRightDownLeft
-                                }
-                            },
-                            &hitbox,
-                        );
-                    },
-                )
-                .size_full()
-                .absolute(),
-            )
+            .children(pane_context_menu)
     }
 }

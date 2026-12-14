@@ -94,6 +94,8 @@
   "composer.memory.title": "Agent 記憶",
   "composer.memory.updated": "記憶 {id} 已更新",
   "composer.message_agent": "Termior",
+  "composer.latest": "跳到最新訊息",
+  "composer.prompt": "輸入訊息",
   "composer.message_you": "您",
   "composer.mode.auto_desc": "手動核准受管制工具",
   "composer.mode.backend_hint": "核准請求由外部後端發出",

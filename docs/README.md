@@ -20,6 +20,7 @@
 - [`adr/0005-hybrid-agent-host-architecture.md`](adr/0005-hybrid-agent-host-architecture.md)
 - [`adr/0006-openssh-sessions-and-sftp.md`](adr/0006-openssh-sessions-and-sftp.md)
 - [`adr/0007-i18n-embedded-json-tables.md`](adr/0007-i18n-embedded-json-tables.md)
+- [`adr/0008-gpui-kit.md`](adr/0008-gpui-kit.md) · 桌面组件迁移、依赖与实测结果
 
 领域词汇在仓库根目录的 `CONTEXT.md`。
 
@@ -27,9 +28,13 @@
 
 仍在使用的 runbook、路线和阶段验收：
 
+- [终端长帧与分屏调度复测](process/terminal-fairness-2026-12-14.md)记录单窗格、双分屏和四分屏的帧间隔、吞吐、进度差与回显复测。
+- [终端吞吐与高频绘制复测](process/terminal-throughput-2026-12-13.md)记录 50 MiB 日志回放、真实 PTY 验证、重绘压力与启动和体积复测。
+- [GPUI Kit 桌面性能复测](process/gpui-kit-performance-2026-12-13.md)记录启动、回显、图形兼容性和安装体积的优化前后对比。
+- [Termior 与 Terax 对比及改进建议](process/terax-gap-analysis-2026-12-13.md)整理了功能差距、性能测量、优化顺序和对测方法。
 - [`process/release-process.md`](process/release-process.md)：GitHub Release 发布流程。已发布说明的归档位置见该文第 7 节。
 - [`process/nightly-integration.md`](process/nightly-integration.md)：ignored 集成测试与 nightly 步骤。
-- [`process/desktop-license-review.md`](process/desktop-license-review.md)：Issue #64 的上游授权证据、完整 Windows 图核对、局部修复与待决 GPL 路径。
+- [`process/desktop-license-review.md`](process/desktop-license-review.md) 保留了 Issue #64 中旧版 Zed 依赖的许可核对记录。当前依赖见 [ADR 0008](adr/0008-gpui-kit.md)。
 - [`process/dependency-maintenance.md`](process/dependency-maintenance.md)：依赖升级节奏、GPUI 补丁核对与许可门禁。
 - [`process/github-issue-review-2026-10-26.md`](process/github-issue-review-2026-10-26.md)：全部开放 issue 的处理结果与人工验收清单。
 - [`process/agent-acceptance-2026-10-26.md`](process/agent-acceptance-2026-10-26.md)：桌面自动操作、真实后端、故障模拟与三平台 CI 的验收证据。

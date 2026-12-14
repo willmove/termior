@@ -104,13 +104,10 @@ impl SettingsView {
                         &palette,
                     )
                     .debug_selector(move || format!("lifecycle-hook-toggle-{index}"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_lifecycle_hook(&hook_id, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_lifecycle_hook(&hook_id, cx);
+                    })),
                 )
                 .into_any_element()
         });

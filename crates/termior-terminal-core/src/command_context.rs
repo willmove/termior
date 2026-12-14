@@ -220,7 +220,24 @@ enum StripState {
 
 impl ControlStripper {
     fn feed(&mut self, bytes: &[u8], mut out: Option<&mut Vec<u8>>) {
-        for &byte in bytes {
+        let mut rest = bytes;
+        while let Some((&byte, next)) = rest.split_first() {
+            if out.is_none() && self.state == StripState::Ground && byte != 0x1b {
+                // Outside a tracked command, plain text can affect only the
+                // pending CR. Keep the last meaningful character's effect,
+                // including ignored controls at the end of a split read.
+                let end = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
+                if let Some(last) = rest[..end]
+                    .iter()
+                    .rev()
+                    .find(|&&b| matches!(b, b'\t' | b'\r' | b'\n') || !b.is_ascii_control())
+                {
+                    self.pending_cr = *last == b'\r';
+                }
+                rest = &rest[end..];
+                continue;
+            }
+            rest = next;
             match self.state {
                 StripState::Ground => match byte {
                     0x1b => self.state = StripState::Escape,
@@ -279,5 +296,25 @@ impl ControlStripper {
             self.pending_cr = false;
         }
         out.push(byte);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_stream_tracks_the_same_control_state_as_capture() {
+        let input = b"abcd\r\x01\x7f\x1b[31m\r\n\x1b]0;text\x1b\\x\ry\r\t\x00\x1b[33mend\r";
+        for split in 0..=input.len() {
+            let mut skip = ControlStripper::default();
+            let mut capture = ControlStripper::default();
+            for part in [&input[..split], &input[split..]] {
+                skip.feed(part, None);
+                capture.feed(part, Some(&mut Vec::new()));
+                assert_eq!(skip.state, capture.state);
+                assert_eq!(skip.pending_cr, capture.pending_cr);
+            }
+        }
     }
 }

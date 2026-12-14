@@ -290,28 +290,28 @@ pub fn render_unified(old: &str, hunks: &[Hunk]) -> String {
     let old_lines: Vec<&str> = split_keep_newlines(old);
     let mut out = String::new();
     for h in hunks {
-        // hunk 头：行号 1-based
+        // In unified diff a zero-length range starts *after* the given line.
+        let old_start = h.old_start + usize::from(h.old_len != 0);
+        let new_start = h.new_start + usize::from(h.new_len != 0);
         out.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            h.old_start + 1,
-            h.old_len,
-            h.new_start + 1,
-            h.new_len
+            "@@ -{old_start},{} +{new_start},{} @@\n",
+            h.old_len, h.new_len
         ));
-        // 重放该 hunk 区间内的 equal + removed（来自原文）与 added（来自新文）。
-        // 这里按「先原文 removed 段、再 added 段」简化渲染，足以供审阅；
-        // 精确 interleaved 顺序可由 diff_hunks 内部再暴露（当前 removed/added 已足够）。
-        let removed_set: Vec<&str> = h.removed.iter().map(|s| s.as_str()).collect();
-        // 先输出原文该区间里「未被删除」的行作为 context，再输出 - 行与 + 行。
-        // 简化：直接输出 removed 作 `-`、added 作 `+`；context 由调用方按区间补。
-        for r in &removed_set {
-            push_prefixed(&mut out, '-', r);
+        // Preserve context and interleaved edits. Grouping all deletions first
+        // would make the hunk counts invalid and misrepresent the reviewed edit.
+        let before = old_lines
+            .get(h.old_start..h.old_start.saturating_add(h.old_len))
+            .unwrap_or_default();
+        let after: Vec<_> = h.accepted_lines.iter().map(String::as_str).collect();
+        let diff = TextDiff::from_slices(before, &after);
+        for change in diff.iter_all_changes() {
+            let prefix = match change.tag() {
+                ChangeTag::Equal => ' ',
+                ChangeTag::Delete => '-',
+                ChangeTag::Insert => '+',
+            };
+            push_prefixed(&mut out, prefix, change.value());
         }
-        for a in &h.added {
-            push_prefixed(&mut out, '+', a);
-        }
-        // 补 context（原文区间内未被 hunk 删除的行）
-        let _ = old_lines;
     }
     out
 }
@@ -320,7 +320,7 @@ fn push_prefixed(out: &mut String, prefix: char, line: &str) {
     out.push(prefix);
     out.push_str(line);
     if !line.ends_with('\n') {
-        out.push('\n');
+        out.push_str("\n\\ No newline at end of file\n");
     }
 }
 
@@ -508,6 +508,20 @@ mod tests {
         assert!(patch.starts_with("@@ -"), "got: {patch}");
         assert!(patch.contains("-b\n"), "removed line: {patch}");
         assert!(patch.contains("+B\n"), "added line: {patch}");
+    }
+
+    #[test]
+    fn review_patch_preserves_context_and_order() {
+        let old = "one\ntwo\nthree\nfour\n";
+        let hunks = diff_hunks(old, "one\n2\nthree\n4\n", 3);
+        assert_eq!(
+            render_unified(old, &hunks),
+            "@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n-four\n+4\n"
+        );
+        assert_eq!(
+            render_unified("", &diff_hunks("", "a\n", 3)),
+            "@@ -0,0 +1,1 @@\n+a\n"
+        );
     }
 
     #[test]

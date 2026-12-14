@@ -2,6 +2,7 @@
 
 use super::helpers::{char_to_byte, snippet_preview};
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 
 impl ComposerView {
     pub fn attach_selection(&mut self, source: AttachmentSource, label: String, text: String) {
@@ -261,7 +262,6 @@ impl ComposerView {
         let byte = char_to_byte(&self.draft.input, self.cursor);
         self.draft.input.insert_str(byte, text);
         self.cursor += text.chars().count();
-        self.marked_text.clear();
         self.update_suggestions();
         cx.notify();
     }
@@ -339,7 +339,7 @@ impl ComposerView {
 
     pub(super) fn send(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &gpui::ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -381,11 +381,41 @@ impl ComposerView {
         } else {
             modifiers.control
         };
-        if primary && event.keystroke.key.eq_ignore_ascii_case("c") {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.read(cx).is_composing())
+        {
+            return;
+        }
+        // Kit handles selection, navigation, text paste and Shift+Enter. Capture
+        // only conversation shortcuts and completions before the textarea.
+        let suggested = !self.path_suggestions.is_empty()
+            || !self.slash_suggestions.is_empty()
+            || !self.snippet_suggestions.is_empty();
+        let key = event.keystroke.key.as_str();
+        if (matches!(key, "enter" | "return") && !modifiers.shift)
+            || (suggested && matches!(key, "up" | "down" | "escape"))
+            || (!modifiers.shift
+                && key == "tab"
+                && (!self.slash_suggestions.is_empty() || !self.snippet_suggestions.is_empty()))
+        {
+            cx.stop_propagation();
+        }
+        if primary && event.keystroke.key.eq_ignore_ascii_case("c") && self.text_selection.is_some()
+        {
+            cx.stop_propagation();
             self.copy_text_selection(cx);
             return;
         }
-        if primary && event.keystroke.key.eq_ignore_ascii_case("v") {
+        if primary
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && !self
+                .prompt
+                .as_ref()
+                .is_some_and(|input| input.focus_handle(cx).is_focused(_window))
+        {
+            cx.stop_propagation();
             self.schedule_attach_clipboard(cx);
             return;
         }
@@ -466,7 +496,7 @@ impl ComposerView {
                     cx.notify();
                     return;
                 }
-                "enter" | "return" => {
+                "enter" | "return" if !modifiers.shift => {
                     if let Some(path) = self
                         .path_suggestions
                         .get(self.selected_path_suggestion)
@@ -491,36 +521,10 @@ impl ComposerView {
             "escape" if self.text_selection.is_some() => self.text_selection = None,
             "escape" if self.open_center.is_some() => self.open_center = None,
             "enter" | "return" if !event.keystroke.modifiers.shift => self.submit(cx),
-            "backspace" if self.cursor > 0 => {
-                let start = char_to_byte(&self.draft.input, self.cursor - 1);
-                let end = char_to_byte(&self.draft.input, self.cursor);
-                self.draft.input.replace_range(start..end, "");
-                self.cursor -= 1;
-            }
-            "left" => self.cursor = self.cursor.saturating_sub(1),
-            "right" => self.cursor = (self.cursor + 1).min(self.draft.input.chars().count()),
             _ => return,
         }
         self.update_suggestions();
         cx.notify();
-    }
-
-    /// 输入草稿 + 光标。光标用 ASCII `|` 字符而不是 `▏`（U+258F）：后者在
-    /// Windows 上经字体回退渲染成一个很宽的空白。`|` 在任何 UI 字体里都是
-    /// 窄竖线，且随文本流布局，无独立元素参与 flex 分配（曾因文本拆段 +
-    /// flex 子项被压成逐字换行的竖排回归）。
-    pub(super) fn display_input(&self) -> String {
-        let mut input = self.draft.input.clone();
-        let byte = char_to_byte(&input, self.cursor);
-        input.insert_str(
-            byte,
-            if self.marked_text.is_empty() {
-                "|"
-            } else {
-                "|…"
-            },
-        );
-        input
     }
 
     pub(super) fn render_attachment_chips(
@@ -615,7 +619,7 @@ impl ComposerView {
                 .mx_3()
                 .mt_1()
                 .max_h(px(240.0))
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .rounded_md()
                 .border_1()
                 .border_color(crate::ui::color(p.accent))
@@ -711,34 +715,94 @@ impl ComposerView {
     }
 
     pub(super) fn render_prompt_row(
-        &self,
-        p: &ResolvedPalette,
+        &mut self,
         window: &mut Window,
-        placeholder_active: bool,
-        input_display: String,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        // 第 1 行：输入文本独占整行宽度，右侧停靠窄面板下长提示词仍完整可见。
-        // 光标是文本内的 `|` 字符；文本保持单一文本子节点，不做 flex 拆段
-        // （拆段曾在真实字体下被压成逐字换行的竖排）。
-        termior_ui_kit::input_field(p, self.focus_handle.is_focused(window))
-            .flex()
-            .items_center()
+        use gpui::component::{
+            input::{InputEvent, Textarea, TextareaState},
+            Sizable,
+        };
+        let placeholder = self
+            .model_setup_placeholder()
+            .unwrap_or_default()
+            .to_owned();
+        let prompt = self.prompt.get_or_insert_with(|| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5));
+            cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
+                let input = state.read(cx);
+                match event {
+                    InputEvent::Change => {
+                        this.draft.input = input.value().to_string();
+                        this.cursor = this.draft.input[..input.cursor()].chars().count();
+                        if !input.is_composing() {
+                            this.update_suggestions();
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {
+                        this.text_selection = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+            // Mouse and keyboard selection changes do not emit Change.
+            cx.observe(&state, |this, state, cx| {
+                let input = state.read(cx);
+                if !input.is_composing() && input.value().as_ref() == this.draft.input {
+                    let cursor = this.draft.input[..input.cursor()].chars().count();
+                    if this.cursor != cursor {
+                        this.cursor = cursor;
+                        this.update_suggestions();
+                        cx.notify();
+                    }
+                }
+            })
+            .detach();
+            if self.focus_handle.is_focused(window) {
+                let handle = state.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            state
+        });
+        if !prompt.read(cx).is_composing() && prompt.read(cx).value().as_ref() != self.draft.input {
+            let offset = char_to_byte(&self.draft.input, self.cursor);
+            prompt.update(cx, |state, cx| {
+                state.set_value(self.draft.input.clone(), window, cx);
+                state.set_selected_range(offset..offset, cx);
+            });
+        }
+        if placeholder != self.prompt_placeholder {
+            self.prompt_placeholder.clone_from(&placeholder);
+            prompt.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+        let composer = cx.weak_entity();
+        div()
             .mx_3()
             .mt_2()
-            .min_w(px(0.0))
+            .min_w_0()
+            .flex_none()
+            .debug_selector(|| "composer-input-text".into())
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .when(placeholder_active, |text| {
-                        text.text_color(crate::ui::muted(p))
-                    })
-                    .debug_selector(|| "composer-input-text".into())
-                    .relative()
-                    .child(SharedString::from(input_display))
-                    // IME 候选窗锚点探针：记录输入行文本 bounds 与样式。
-                    .child(crate::ime_anchor::anchor_probe(&self.ime_anchor)),
+                Textarea::new(prompt)
+                    .xsmall()
+                    .aria_label(t!("composer.prompt"))
+                    .on_paste(move |item, _, cx| {
+                        if item
+                            .entries()
+                            .iter()
+                            .all(|entry| matches!(entry, ClipboardEntry::String(_)))
+                        {
+                            return false;
+                        }
+                        let item = item.clone();
+                        let _ = composer.update(cx, |this, cx| this.apply_clipboard_item(item, cx));
+                        true
+                    }),
             )
             .into_any_element()
     }
@@ -788,10 +852,7 @@ impl ComposerView {
                     t!("composer.attach_hint"),
                     p,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
-                ),
+                .on_click(cx.listener(|this, _, _, cx| this.pick_attachment(cx))),
             )
             .child({
                 let mode_palette = p.clone();
@@ -991,111 +1052,9 @@ impl ComposerView {
                     p,
                 )
                 .debug_selector(|| "composer-send".into())
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::send)),
+                .on_click(cx.listener(Self::send)),
             )
             .into_any_element()
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct ComposerInputHandler {
-    pub(super) view: WeakEntity<ComposerView>,
-}
-
-impl InputHandler for ComposerInputHandler {
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Option<UTF16Selection> {
-        let view = self.view.upgrade()?;
-        let view = view.read(cx);
-        let pos = view
-            .draft
-            .input
-            .chars()
-            .take(view.cursor)
-            .collect::<String>()
-            .encode_utf16()
-            .count();
-        Some(UTF16Selection {
-            range: pos..pos,
-            reversed: false,
-        })
-    }
-    fn marked_text_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        let view = self.view.upgrade()?;
-        let len = view.read(cx).marked_text.encode_utf16().count();
-        (len > 0).then_some(0..len)
-    }
-    fn text_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<String> {
-        None
-    }
-    fn replace_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        text: &str,
-        _: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(view) = self.view.upgrade() {
-            view.update(cx, |view, cx| {
-                view.insert_text_at_cursor(text, cx);
-            });
-        }
-    }
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        text: &str,
-        _: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(view) = self.view.upgrade() {
-            view.update(cx, |view, cx| {
-                view.marked_text = text.into();
-                cx.notify();
-            });
-            // 预编辑串变化时重新上报锚点，候选窗贴住输入行光标。
-            window.invalidate_character_coordinates();
-        }
-    }
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut App) {
-        if let Some(view) = self.view.upgrade() {
-            view.update(cx, |view, cx| {
-                view.marked_text.clear();
-                cx.notify();
-            });
-        }
-    }
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Bounds<Pixels>> {
-        // IME 候选窗锚点：输入行文本 bounds + 光标前缀宽度（探针每帧刷新）。
-        let view = self.view.upgrade()?;
-        let view = view.read(cx);
-        let byte = char_to_byte(&view.draft.input, view.cursor);
-        view.ime_anchor
-            .caret_bounds(&view.draft.input, byte, window)
-    }
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<usize> {
-        None
     }
 }
 

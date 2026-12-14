@@ -1227,11 +1227,11 @@ impl TaskRuntime {
         executor: &dyn RuntimeToolExecutor,
     ) -> Result<bool, RuntimeError> {
         let mut indices = Vec::new();
-        for index in first..self.invocations.len() {
-            if self.invocations[index].tool_name != "write_file" {
+        for (index, invocation) in self.invocations.iter().enumerate().skip(first) {
+            if invocation.tool_name != "write_file" {
                 break;
             }
-            if self.invocations[index].state != ToolState::Failed {
+            if invocation.state != ToolState::Failed {
                 indices.push(index);
             }
         }

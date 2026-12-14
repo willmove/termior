@@ -72,6 +72,7 @@ impl WorkspaceView {
             self.explorer_pending_rescan = false;
             self.explorer_rescan_after = None;
             self.explorer_index_incomplete = false;
+            self.explorer_rows.take();
             self.explorer = None;
             self.explorer_skips_expanded = false;
             self.explorer_error = Some(t!("explorer.root_invalid").into());
@@ -80,6 +81,7 @@ impl WorkspaceView {
         }
 
         self.explorer_requested_root = root.clone();
+        self.explorer_rows.take();
         self.explorer_tree.set_root(root.clone());
         self.explorer_deep_indexing = true;
         self.explorer_scan_in_progress = true;
@@ -114,6 +116,7 @@ impl WorkspaceView {
                             workspace.explorer_deep_indexing = true;
                         }
                         Err(_) => {
+                            workspace.explorer_rows.take();
                             workspace.explorer = None;
                             workspace.explorer_skips_expanded = false;
                             workspace.explorer_deep_indexing = false;
@@ -191,6 +194,9 @@ impl WorkspaceView {
             .explorer
             .as_ref()
             .is_none_or(|current| current.root() != index.root());
+        if root_changed {
+            self.explorer_scroll = gpui::component::VirtualListScrollHandle::new();
+        }
         if root_changed || self.explorer_watcher.is_none() {
             self.explorer_watcher = WorkspaceWatcher::watch(index.root()).ok();
         }
@@ -205,6 +211,7 @@ impl WorkspaceView {
         if index.skipped().is_empty() {
             self.explorer_skips_expanded = false;
         }
+        self.explorer_rows.take();
         self.explorer = Some(index);
         self.explorer_error = None;
     }

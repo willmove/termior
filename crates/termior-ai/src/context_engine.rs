@@ -926,7 +926,7 @@ fn field<'a>(front: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 fn stable_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn now_ms() -> u64 {

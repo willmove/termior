@@ -2,6 +2,12 @@
 
 > 对应工单 `01-nfr-benchmarks-harness`；对齐 [`termior-spec.md`](../user/termior-spec.md) §8 非功能需求（NFR-01~04）。
 
+## 桌面终端的补充验证
+
+`nfr-pty` 单独测量 VTE 解析与网格写入。验证持续输出时的窗口响应，可在前台使用 [50 MiB 回放脚本](../../scripts/compare-terminal-bulk.ps1)。[Linux PTY 冒烟测试](../../scripts/linux-terminal-smoke.py) 另用系统 cat 和两次光标位置查询检查真实读写。两项的环境要求、测量边界和复测命令见[终端吞吐与高频绘制复测](terminal-throughput-2026-12-13.md)。高频重绘请求产生的回调次数不能用于认定物理屏幕帧率。
+
+回放脚本支持 `-Panes 1`、`-Panes 2` 和 `-Panes 4`。分屏回放每个窗格独立消费 50 MiB，报告进度差、完成时间差、批次更新间隔和整窗渲染间隔。Linux 真实 PTY 脚本支持 `--panes 4`，等全部窗格就绪后同步输出。详见[终端长帧与分屏调度复测](terminal-fairness-2026-12-14.md)。
+
 ## 目标
 
 把「终端/编辑器感觉流畅」这种主观判断，换成**可测量、可对比、可回归**的硬指标，

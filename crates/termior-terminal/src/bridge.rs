@@ -2,13 +2,18 @@
 //!
 //! [`TerminalBridge`] 持有 [`PtySession`]，在独立线程里循环读取 PTY 输出，
 //! 通过 futures channel 把原始字节投递给消费方（GPUI 主线程）。
-//! reader 线程只做 IO + 字节搬运，不触碰 alacritty `Term`（`Term` 非 `Send`）。
+//! reader 线程负责 IO 与协议过滤，消费方按顺序将输出写入共享网格。
 
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use alacritty_terminal::event::{Event as TerminalEvent, EventListener};
+use alacritty_terminal::{
+    event::{Event as TerminalEvent, EventListener},
+    sync::FairMutex,
+    term::Term,
+    vte::ansi::{Processor, StdSyncHandler},
+};
 use futures::channel::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use futures::SinkExt;
 
@@ -40,7 +45,36 @@ pub struct TerminalEventProxy {
     event_tx: UnboundedSender<TerminalEvent>,
 }
 
+/// Keep the VTE state across reads, including split UTF-8 and control sequences.
+/// Its concrete handler is compiled once with the terminal's speed profile,
+/// shared by the desktop and the parser benchmark.
+#[derive(Default)]
+pub struct TerminalParser(Box<Processor<StdSyncHandler>>);
+
+impl TerminalParser {
+    #[inline(never)]
+    pub fn advance(&mut self, term: &mut Term<TerminalEventProxy>, bytes: &[u8]) {
+        self.0.advance(term, bytes);
+    }
+
+    pub fn advance_shared(&mut self, grid: &FairMutex<Term<TerminalEventProxy>>, bytes: &[u8]) {
+        // A waiting paint or resize may take the lock between chunks. Never
+        // carry a guard across an await or a GPUI update.
+        for part in bytes.chunks(4 * 1024) {
+            self.advance(&mut grid.lock(), part);
+        }
+    }
+}
+
 impl TerminalEventProxy {
+    /// For headless replay with the same grid and parser as a live pane.
+    pub fn disconnected() -> Self {
+        Self::new(WriterHandle {
+            inner: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        })
+        .0
+    }
+
     pub fn new(writer: WriterHandle) -> (Self, UnboundedReceiver<TerminalEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded();
         (Self { writer, event_tx }, event_rx)
@@ -189,6 +223,24 @@ impl Drop for TerminalBridge {
         // then tears down the complete child tree; on Unix this also releases the PTY master.
         let _ = self.session.kill();
     }
+}
+
+/// Replay a finite output stream through the same filter and bounded queue
+/// as a local PTY. The desktop benchmark starts it after warming up the window.
+pub fn replay_output(
+    bytes: Vec<u8>,
+) -> std::io::Result<(std::sync::mpsc::Sender<()>, Receiver<PtyData>)> {
+    let (start, wait) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel(64);
+    thread::Builder::new()
+        .name("termior-output-replay".into())
+        .spawn(move || {
+            if wait.recv().is_ok() {
+                let mut reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(bytes));
+                run_reader_filtered(&mut reader, tx, false);
+            }
+        })?;
+    Ok((start, rx))
 }
 
 /// reader 线程主循环：循环 read，每批投递到 channel；PTY EOF 或 channel 关闭时退出。

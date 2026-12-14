@@ -60,7 +60,7 @@ static DEFAULT_FAMILY: OnceLock<SharedString> = OnceLock::new();
 
 /// 启动时调用一次，解析出全局等宽字体，供拿不到 `App` / `Window` 的渲染辅助函数使用。
 pub fn init_default(text_system: &TextSystem) {
-    let _ = DEFAULT_FAMILY.set(resolve(text_system, "monospace"));
+    DEFAULT_FAMILY.get_or_init(|| resolve(text_system, "monospace"));
 }
 
 /// 全局等宽字体名。`init_default` 之前返回 `"monospace"`，即修复前的行为。
@@ -92,11 +92,14 @@ pub fn resolve(text_system: &TextSystem, configured: &str) -> SharedString {
 }
 
 fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString {
-    let available: HashSet<String> = text_system.all_font_names().into_iter().collect();
-    let picked = pick_family(configured, &available, |name| {
+    // One inventory for the default and the configured terminal family.
+    // Termior uses system fonts only and caches its choices for this process.
+    static FAMILIES: OnceLock<HashSet<String>> = OnceLock::new();
+    let available = FAMILIES.get_or_init(|| text_system.all_font_names().into_iter().collect());
+    let picked = pick_family(configured, available, |name| {
         is_monospace(text_system, name)
     });
-    if picked.as_ref() != configured {
+    if configured != "monospace" && picked.as_ref() != configured {
         log::warn!(
             "字体 `{configured}` 未安装或非等宽，改用 `{picked}`；\
              可在 Settings → Terminal → Font Family 指定其它字体"
@@ -164,6 +167,28 @@ mod tests {
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn desktop_font_bootstrap_keeps_both_kit_palettes_and_the_explicit_family() {
+        use gpui::component::{Theme, ThemeMode, ThemeRegistry};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let family = SharedString::new_static("Termior Test Mono");
+            termior_ui_kit::init_with_monospace(cx, family.clone());
+            let registry = ThemeRegistry::global(cx);
+            let current = Theme::global(cx);
+            assert_eq!(
+                current.light_theme.name,
+                registry.default_light_theme().name
+            );
+            assert_eq!(current.dark_theme.name, registry.default_dark_theme().name);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                Theme::change(mode, None, cx);
+                assert_eq!(Theme::global(cx).mode, mode);
+                assert_eq!(Theme::global(cx).mono_font_family, family);
+            }
+        });
     }
 
     #[test]

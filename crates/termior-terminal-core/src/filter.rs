@@ -43,11 +43,26 @@ impl OscStreamFilter {
     }
 
     pub fn feed(&mut self, input: &[u8]) -> FilteredOutput {
-        let mut output = FilteredOutput::default();
-        for &byte in input {
+        let mut output = FilteredOutput {
+            visible: Vec::with_capacity(input.len()),
+            ..FilteredOutput::default()
+        };
+        let mut rest = input;
+        while !rest.is_empty() {
+            // Bypass the state machine for contiguous bytes outside escape
+            // sequences. Offsets are still measured in the visible stream.
+            if self.state == State::Ground {
+                let end = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
+                output.visible.extend_from_slice(&rest[..end]);
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            let byte = rest[0];
+            rest = &rest[1..];
             match self.state {
-                State::Ground if byte == 0x1b => self.state = State::Escape,
-                State::Ground => output.visible.push(byte),
+                State::Ground => self.state = State::Escape,
                 State::Escape if byte == b']' => {
                     self.sequence.clear();
                     self.sequence.extend_from_slice(b"\x1b]");
@@ -137,6 +152,24 @@ mod tests {
         assert_eq!(out.visible, b"$ building\n$ ");
         assert_eq!(out.event_offsets, vec![2, 11]);
         assert_eq!(out.events.len(), out.event_offsets.len());
+    }
+
+    #[test]
+    fn arbitrary_read_boundaries_preserve_visible_bytes_and_offsets() {
+        let bytes =
+            b"x\x1b[32mtext\x1b[0m\x1b]133;C;make\x07mid\x1b]0;title\x1b\\z\x1b]133;D;0\x1b\\end";
+        let expected = OscStreamFilter::new().feed(bytes);
+        for split in 0..=bytes.len() {
+            let mut filter = OscStreamFilter::new();
+            let mut left = filter.feed(&bytes[..split]);
+            let right = filter.feed(&bytes[split..]);
+            let offset = left.visible.len();
+            left.visible.extend(right.visible);
+            left.events.extend(right.events);
+            left.event_offsets
+                .extend(right.event_offsets.into_iter().map(|i| i + offset));
+            assert_eq!(left, expected, "split={split}");
+        }
     }
 
     #[test]

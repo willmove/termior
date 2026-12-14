@@ -14,6 +14,8 @@ pub use layout::{LayoutError, LayoutNode, PaneExtent, PaneId, PaneLayout, SplitD
 pub use search::{SearchOptions, SearchOverlay};
 
 #[cfg(feature = "gpui-kit")]
+pub use gpui as kit;
+#[cfg(feature = "gpui-kit")]
 mod controls;
 #[cfg(feature = "gpui-kit")]
 mod empty_state;
@@ -29,8 +31,6 @@ mod menu;
 mod scroll;
 #[cfg(feature = "gpui-kit")]
 pub mod theme;
-#[cfg(feature = "gpui-kit")]
-pub mod titlebar;
 
 #[cfg(feature = "gpui-kit")]
 pub use controls::{button, icon_button, ButtonKind, Tooltip};
@@ -45,4 +45,40 @@ pub use list::{list_row, list_row_meta};
 #[cfg(feature = "gpui-kit")]
 pub use menu::{menu_hint, menu_item, menu_panel, menu_separator};
 #[cfg(feature = "gpui-kit")]
-pub use scroll::{scroll_to_pointer, scrollbar};
+pub use scroll::scrollbar;
+
+/// Initialize the component globals once per App (including isolated test apps).
+#[cfg(feature = "gpui-kit")]
+pub fn init(cx: &mut gpui::App) {
+    if !cx.has_global::<gpui::component::Theme>() {
+        gpui::init(cx);
+    }
+    gpui::component::set_locale(termior_i18n::current_locale());
+}
+
+/// Bootstrap with the known, measured terminal font. On Windows asking
+/// DirectWrite about a deliberately absent family makes it reload the system
+/// collection, including for each unavailable fallback. Kit accepts an
+/// application-supplied Theme, so share our resolved font instead.
+#[cfg(feature = "gpui-kit")]
+pub fn init_with_monospace(cx: &mut gpui::App, family: gpui::SharedString) {
+    use gpui::component::{Theme, ThemeMode, ThemeRegistry};
+    if cx.has_global::<Theme>() || family.is_empty() || family == "monospace" {
+        init(cx);
+        return;
+    }
+    let mut theme = Theme::default();
+    theme.mono_font_family = family;
+    cx.set_global(theme);
+    gpui::init(cx);
+    // Kit only installs the registry defaults itself when it creates the
+    // Theme. Preserve both configurations, including syntax highlighting.
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.default_light_theme().clone();
+    let dark = registry.default_dark_theme().clone();
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
+    Theme::change(ThemeMode::Light, None, cx);
+    gpui::component::set_locale(termior_i18n::current_locale());
+}

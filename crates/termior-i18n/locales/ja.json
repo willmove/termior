@@ -94,6 +94,8 @@
   "composer.memory.title": "Agent メモリー",
   "composer.memory.updated": "メモリー {id} を更新しました",
   "composer.message_agent": "Termior",
+  "composer.latest": "最新のメッセージへ",
+  "composer.prompt": "メッセージを入力",
   "composer.message_you": "あなた",
   "composer.mode.auto_desc": "ゲートされたツールを手動で承認",
   "composer.mode.backend_hint": "承認は外部バックエンドから要求されます",

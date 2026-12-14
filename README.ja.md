@@ -64,8 +64,8 @@ xattr -cr /Applications/Termior.app
 
 ```text
 crates/
-  termior                  GPUI エントリーポイント、アプリ起動、デスクトップ配線
-  termior-ui               GPUI ビューレイヤー、タブ/サイドバー/ワークスペースの永続状態
+  termior                  GPUI Kit エントリーポイント、アプリ起動、デスクトップ配線
+  termior-ui               GPUI Kit ビューレイヤー、タブ/サイドバー/ワークスペースの永続状態
   termior-ui-kit           共有コントロール、ペインレイアウト、検索モデル
   termior-i18n             コンパイル時埋め込み翻訳テーブルとロケールフォールバック
   termior-terminal         PTY セッション、プロセスライフサイクル、バイトブリッジ
@@ -180,4 +180,4 @@ Windows は Inno Setup、macOS は DMG を開いてアプリをドラッグで�
 
 ### ライセンス
 
-プロジェクト自体は [MIT License](LICENSE) の下で提供されます。サードパーティ依存のライセンスは `cargo deny --exclude termior check` で監査されます。[LICENSE-APACHE](LICENSE-APACHE) は vendored `gpui_windows` の上流 Apache-2.0 条項を維持するためだけに存在し、GPUI 上流の依存ツリーは別途検証されます。
+プロジェクト自体は [MIT License](LICENSE) の下で提供されます。サードパーティ依存のライセンスは `cargo deny --locked check` で監査されます。 [Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

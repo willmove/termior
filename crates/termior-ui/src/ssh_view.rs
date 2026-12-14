@@ -1,5 +1,7 @@
 //! User-owned OpenSSH connection manager and isolated authentication prompt.
 use crate::ui::{self, ButtonKind};
+use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::{
     canvas, div, prelude::*, px, App, Bounds, Context, ElementInputHandler, EntityInputHandler,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString,
@@ -102,8 +104,12 @@ pub struct SshView {
     auth_prompt: Option<String>,
     shared_auth: Option<termior_ssh::auth::Challenge>,
     scroll: gpui::ScrollHandle,
+    // Do not duplicate passwords or passphrases into widget undo histories.
+    // These two fields use the zeroized buffer and refuse IME text queries.
+    inputs: [Option<gpui::Entity<InputState>>; FIELD_COUNT],
     input_layouts: Rc<RefCell<Vec<Option<InputLayout>>>>,
-    dragging_scroll: bool,
+    field_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    focus_requested: bool,
     /// 待滚入可视区的字段与剩余帧预算：先用新滚动位置画一帧，再按该帧布局滚动；
     /// 预算耗尽（字段始终没有布局）即放弃，不会无限请求重绘。
     reveal_field: Option<(usize, u8)>,
@@ -190,6 +196,7 @@ impl SshView {
             self.field = if rename { 0 } else { 1 };
             self.select(index);
             self.select_all = rename;
+            self.focus_requested = true;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.status = if rename {
                 t!("ssh.status.rename_hint")
@@ -258,6 +265,7 @@ impl SshView {
         self.values[8].zeroize();
     }
     pub fn new(dir: Option<PathBuf>, connect: ConnectCallback, cx: &mut Context<Self>) -> Self {
+        termior_ui_kit::init(cx);
         let loaded = dir.as_ref().map(|dir| Profiles::load(dir)).transpose();
         let (profiles, status, load_failed) = match loaded {
             Ok(value) => (value.unwrap_or_default(), String::new(), false),
@@ -276,8 +284,10 @@ impl SshView {
             auth_prompt: None,
             shared_auth: None,
             scroll: gpui::ScrollHandle::new(),
+            inputs: Default::default(),
+            field_bounds: Rc::new(RefCell::new(vec![None; FIELD_COUNT])),
+            focus_requested: true,
             input_layouts: Rc::new(RefCell::new(vec![None; FIELD_COUNT])),
-            dragging_scroll: false,
             reveal_field: None,
             advanced_open: false,
             auth: Authentication::Auto,
@@ -435,7 +445,7 @@ impl SshView {
         index: usize,
         p: &termior_theme::ResolvedPalette,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::component::button::Button {
         ui::button(
             ("profile", index),
             SharedString::from(self.profiles.connections[index].name.clone()),
@@ -448,6 +458,7 @@ impl SshView {
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select(index);
+            this.focus_requested = true;
             cx.notify();
         }))
     }
@@ -544,6 +555,47 @@ impl SshView {
         }
         Ok(())
     }
+    fn input(
+        &mut self,
+        i: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<InputState> {
+        let input = self.inputs[i].get_or_insert_with(|| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).default_value(self.values[i].clone()));
+            cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.pending_transfer = None;
+                        this.values[i] = input
+                            .read(cx)
+                            .value()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect();
+                    }
+                    InputEvent::Focus => {
+                        this.field = i;
+                        this.marked = None;
+                        this.select_all = false;
+                        this.scroll_field_into_view(i, px(8.));
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            })
+            .detach();
+            input
+        });
+        if input.read(cx).value().as_ref() != self.values[i] {
+            input.update(cx, |input, cx| {
+                input.set_value(self.values[i].clone(), window, cx)
+            });
+        }
+        input.clone()
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if self.auth_prompt.is_some() && key.key == "escape" {
@@ -556,9 +608,12 @@ impl SshView {
         }
         if key.key == "tab" {
             self.field = self.next_field(key.modifiers.shift);
+            self.focus_requested = true;
             self.marked = None;
             self.select_all = false;
             self.cursor = self.values[self.field].len();
+        } else if !matches!(self.field, 7 | 8) || !self.focus.is_focused(window) {
+            return;
         } else if (key.modifiers.control || key.modifiers.platform) && key.key == "a" {
             self.select_all = true;
         } else if (key.modifiers.control || key.modifiers.platform) && key.key == "v" {
@@ -615,10 +670,7 @@ impl SshView {
     /// 按上一帧布局把字段滚入可视区；`below` 为字段下方需要一并露出的余量。
     /// 返回该字段是否已有布局。
     fn scroll_field_into_view(&mut self, field: usize, below: Pixels) -> bool {
-        let Some(bounds) = self.input_layouts.borrow()[field]
-            .as_ref()
-            .map(|layout| layout.bounds)
-        else {
+        let Some(bounds) = self.field_bounds.borrow()[field] else {
             return false;
         };
         let viewport = self.scroll.bounds();
@@ -794,6 +846,8 @@ impl Render for SshView {
                     this.selected = None;
                     this.clear_secrets();
                     this.values = Default::default();
+                    this.field = 0;
+                    this.focus_requested = true;
                     this.cursor = 0;
                     this.select_all = false;
                     this.pending_transfer = None;
@@ -858,20 +912,52 @@ impl Render for SshView {
             if self.auth_prompt.is_some() && i != 7 {
                 continue;
             }
-            let display = if matches!(i, 7 | 8) {
-                "•".repeat(self.values[i].encode_utf16().count())
-            } else {
-                self.values[i].clone()
-            };
-            let caret = if self.field != i {
-                0
-            } else if matches!(i, 7 | 8) {
+            let field_bounds = self.field_bounds.clone();
+            if !matches!(i, 7 | 8) {
+                let input = self.input(i, window, cx);
+                cells[i] = Some(
+                    gpui::component::v_flex()
+                        .gap(px(space::XS))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            gpui::component::label::Label::new(label.clone())
+                                .text_size(px(font_size::BODY))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_shrink_0()
+                                .h(px(height::REGULAR))
+                                .child(
+                                    Input::new(&input)
+                                        .id(("field", i))
+                                        .aria_label(label)
+                                        .h_full(),
+                                )
+                                .child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, _, _| {
+                                            field_bounds.borrow_mut()[i] = Some(bounds);
+                                        },
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                ),
+                        ),
+                );
+                continue;
+            }
+            let display = "•".repeat(self.values[i].encode_utf16().count());
+            let caret = if self.field == i {
                 "•".len()
                     * self.values[i][..self.cursor.min(self.values[i].len())]
                         .encode_utf16()
                         .count()
             } else {
-                self.cursor.min(self.values[i].len())
+                0
             };
             let layouts = self.input_layouts.clone();
             let active = self.field == i;
@@ -968,6 +1054,7 @@ impl Render for SshView {
                                                 accent,
                                             ));
                                         }
+                                        field_bounds.borrow_mut()[i] = Some(bounds);
                                         layouts.borrow_mut()[i] = Some(InputLayout {
                                             line,
                                             bounds,
@@ -1010,11 +1097,7 @@ impl Render for SshView {
                                                     event.position.x - layout.bounds.left()
                                                         + layout.offset,
                                                 );
-                                                if matches!(i, 7 | 8) {
-                                                    byte_index(&this.values[i], byte / "•".len())
-                                                } else {
-                                                    byte
-                                                }
+                                                byte_index(&this.values[i], byte / "•".len())
                                             })
                                             .unwrap_or(this.values[i].len());
                                         this.select_all = false;
@@ -1026,6 +1109,22 @@ impl Render for SshView {
                             ),
                     ),
             );
+        }
+        if std::mem::take(&mut self.focus_requested) {
+            if let Some(input) = self.inputs[self.field].clone() {
+                let select_all = std::mem::take(&mut self.select_all);
+                window.on_next_frame(move |window, cx| {
+                    input.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                        if select_all {
+                            state.select_all(window, cx);
+                        }
+                    });
+                });
+            } else {
+                let handle = self.focus.clone();
+                window.on_next_frame(move |window, cx| window.focus(&handle, cx));
+            }
         }
         // 基本区：名称独占一行；分组+标签、主机+端口、用户+私钥、密码+口令两列。
         let grid = field_rows(&[&[0], &[9, 10], &[1, 3], &[2, 4], &[7, 8]], &mut cells);
@@ -1043,7 +1142,7 @@ impl Render for SshView {
             return div()
                 .id("ssh-auth-prompt")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .p(px(space::LG))
                 .bg(ui::color(p.background))
                 .text_color(ui::color(p.foreground))
@@ -1051,7 +1150,7 @@ impl Render for SshView {
                 .flex_col()
                 .gap(px(space::MD))
                 .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::key))
+                .capture_key_down(cx.listener(Self::key))
                 .child(
                     div()
                         .text_size(px(font_size::BODY))
@@ -1353,6 +1452,7 @@ impl Render for SshView {
                     ui::button(("forward-template", i), label, ButtonKind::Ghost, &p).on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.append_forward_template(template);
+                            this.focus_requested = true;
                             window.focus(&this.focus, cx);
                             cx.notify();
                         }),
@@ -1538,34 +1638,13 @@ impl Render for SshView {
             })),
         );
         form = form.child(actions);
-        let scrollbar = termior_ui_kit::scrollbar("ssh-scrollbar", &self.scroll, &p)
-            .debug_selector(|| "ssh-scrollbar".into())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                    this.dragging_scroll = true;
-                    termior_ui_kit::scroll_to_pointer(&this.scroll, event.position.y);
-                    cx.notify();
-                }),
-            );
+        let scrollbar = termior_ui_kit::scrollbar("ssh-scrollbar", &self.scroll);
         div()
             .id("ssh-manager")
             .role(Role::Group)
             .aria_label(t!("ssh.manager.aria"))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
-                if this.dragging_scroll && e.pressed_button == Some(MouseButton::Left) {
-                    termior_ui_kit::scroll_to_pointer(&this.scroll, e.position.y);
-                    cx.notify();
-                } else {
-                    this.dragging_scroll = false;
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging_scroll = false),
-            )
+            .capture_key_down(cx.listener(Self::key))
             .size_full()
             .p(px(space::LG))
             .bg(ui::color(p.background))
@@ -1919,18 +1998,27 @@ mod tests {
         vcx.simulate_resize(gpui::size(px(480.), px(320.)));
         view.update(vcx, |v, _| {
             v.values[0] = "中文 very long hostname ".repeat(20);
-            v.cursor = v.values[0].len();
         });
         vcx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
+            window.draw(cx).clear(cx);
+            let input = view.read(cx).inputs[0].clone().unwrap();
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                let end = state.value().len();
+                state.set_selected_range(end..end, cx);
+            });
         });
-        view.update(vcx, |v, _| {
-            let layouts = v.input_layouts.borrow();
-            let layout = layouts[0].as_ref().unwrap();
-            let x = layout.line.x_for_index(v.cursor) - layout.offset;
-            assert!(layout.offset > px(0.));
-            assert!(x >= px(0.) && x <= layout.bounds.size.width - px(2.));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let bounds = v.field_bounds.borrow()[0].unwrap();
+            let state = v.inputs[0].as_ref().unwrap().read(cx);
+            let (caret, _) = state.cursor_layout().unwrap();
+            assert!(
+                caret.left() >= bounds.left() && caret.left() <= bounds.right(),
+                "{caret:?} {bounds:?}"
+            );
         });
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
@@ -2142,13 +2230,13 @@ mod tests {
         });
         view.update(vcx, |v, _| {
             assert!(!v.advanced_open);
-            assert!(v.input_layouts.borrow()[5].is_none(), "跳板机默认折叠");
+            assert!(v.field_bounds.borrow()[5].is_none(), "跳板机默认折叠");
             assert!(
-                v.input_layouts.borrow()[6].is_none(),
+                v.field_bounds.borrow()[6].is_none(),
                 "SFTP 远程路径默认折叠"
             );
             assert!(
-                v.input_layouts.borrow()[FORWARDS_FIELD].is_none(),
+                v.field_bounds.borrow()[FORWARDS_FIELD].is_none(),
                 "端口转发默认折叠"
             );
         });
@@ -2162,9 +2250,9 @@ mod tests {
         });
         view.update(vcx, |v, _| {
             assert!(v.advanced_open);
-            assert!(v.input_layouts.borrow()[5].is_some());
-            assert!(v.input_layouts.borrow()[6].is_some());
-            assert!(v.input_layouts.borrow()[FORWARDS_FIELD].is_some());
+            assert!(v.field_bounds.borrow()[5].is_some());
+            assert!(v.field_bounds.borrow()[6].is_some());
+            assert!(v.field_bounds.borrow()[FORWARDS_FIELD].is_some());
         });
     }
 }

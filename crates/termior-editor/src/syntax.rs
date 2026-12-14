@@ -158,6 +158,21 @@ impl SyntaxDocument {
         if edits.is_empty() {
             return;
         }
+        self.reparse_chunks(edits, |byte| {
+            source.as_bytes().get(byte..).unwrap_or_default()
+        });
+    }
+
+    /// Parse directly from a rope. The callback returns bytes starting at the
+    /// requested byte, or an empty slice at EOF. An empty edit list means reset.
+    pub fn reparse_chunks<'a>(
+        &mut self,
+        edits: &[BufferEdit],
+        mut chunk: impl FnMut(usize) -> &'a [u8],
+    ) {
+        if edits.is_empty() {
+            self.tree = None;
+        }
         if let Some(tree) = &mut self.tree {
             for edit in edits {
                 tree.edit(&InputEdit {
@@ -171,7 +186,39 @@ impl SyntaxDocument {
             }
         }
         if let Some(parser) = &mut self.parser {
-            self.tree = parser.parse(source, self.tree.as_ref());
+            self.tree =
+                parser.parse_with_options(&mut |byte, _| chunk(byte), self.tree.as_ref(), None);
+        }
+    }
+
+    /// Multi-line named syntax nodes, with one fold per starting line.
+    pub fn fold_ranges(&self) -> Vec<(usize, usize)> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let mut ranges = Vec::new();
+        let mut cursor = tree.walk();
+        if !cursor.goto_first_child() {
+            return ranges;
+        }
+        loop {
+            let node = cursor.node();
+            let start = node.start_position().row;
+            let end = node.end_position().row;
+            if node.is_named()
+                && end > start
+                && ranges.last().is_none_or(|&(line, _)| line != start)
+            {
+                ranges.push((start, end));
+            }
+            if end > start && cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return ranges;
+                }
+            }
         }
     }
 

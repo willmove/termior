@@ -64,8 +64,8 @@ xattr -cr /Applications/Termior.app
 
 ```text
 crates/
-  termior                  GPUI 進入點、應用啟動與桌面接線
-  termior-ui               GPUI 視圖層與 tab/sidebar/workspace 持久狀態
+  termior                  GPUI Kit 進入點、應用啟動與桌面接線
+  termior-ui               GPUI Kit 視圖層與 tab/sidebar/workspace 持久狀態
   termior-ui-kit           通用控制項、pane 佈局與共享搜尋模型
   termior-i18n             編譯期內嵌翻譯表與語言回退
   termior-terminal         PTY 工作階段、處理程序生命週期與位元組橋接
@@ -184,4 +184,4 @@ Windows 使用 Inno Setup，macOS 開啟 DMG 後拖曳替換應用，Linux 使�
 
 ### 授權
 
-專案本身採用 [MIT License](LICENSE)。第三方相依授權由 `cargo deny --exclude termior check` 稽核；[LICENSE-APACHE](LICENSE-APACHE) 僅為 vendored `gpui_windows` 保留其上游 Apache-2.0 條款，GPUI 上游相依樹另行核驗。
+專案本身採用 [MIT License](LICENSE)。第三方相依授權由 `cargo deny --locked check` 稽核。[Apache-2.0](LICENSE-APACHE) · [GPUI Kit](docs/adr/0008-gpui-kit.md) · [vendor](vendor/README.md)

@@ -5,11 +5,12 @@ use super::*;
 
 impl ComposerView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        termior_ui_kit::init(cx);
         Self {
             draft: ComposerDraft::default(),
             cursor: 0,
-            marked_text: String::new(),
-            ime_anchor: crate::ime_anchor::ImeAnchor::new(),
+            prompt: None,
+            prompt_placeholder: String::new(),
             focus_handle: cx.focus_handle(),
             history: Vec::new(),
             mode: Mode::Auto,
@@ -47,7 +48,9 @@ impl ComposerView {
             dock: ComposerDock::Bottom,
             fill_workspace: false,
             panel_height: crate::DEFAULT_COMPOSER_HEIGHT,
-            scroll_handle: ScrollHandle::new(),
+            transcript: cx
+                .new(|cx| gpui::component::message_scroller::MessageScrollerState::new(0, cx)),
+            transcript_tail: None,
             last_context_plan: None,
             open_center: None,
             recovery_tasks: Vec::new(),

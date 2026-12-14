@@ -569,15 +569,14 @@ impl WorkspaceView {
                                 ButtonKind::Primary,
                                 p,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.tunnel_popover = None;
                                     this.reconnect_remote(window, cx);
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -587,21 +586,20 @@ impl WorkspaceView {
                             ButtonKind::Subtle,
                             p,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.tunnel_popover = None;
                                 this.open_ssh_manager(window, cx);
-                                if let Some(handle) = this.ssh_manager_window {
+                                if let Some(handle) = &this.ssh_manager_window {
                                     let name = profile_name.clone();
-                                    let _ = handle.update(cx, |view, _, cx| {
+                                    handle.update(cx, move |view, cx| {
                                         view.edit_saved_forwards(&name, cx)
                                     });
                                 }
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     ),
             );
         Some(
@@ -952,7 +950,7 @@ mod tests {
                 .is_some_and(|(_, _, shared)| !shared));
             id
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let chip = cx
             .debug_bounds("status-tunnels")
             .expect("status bar tunnel chip");
@@ -960,7 +958,7 @@ mod tests {
         view.update(cx, |v, _| {
             assert_eq!(v.tunnel_popover.map(|(id, _)| id), Some(first))
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("tunnel-popover").is_some());
         cx.simulate_mouse_down(
             gpui::point(px(600.), px(300.)),

@@ -1,41 +1,50 @@
+#Requires -Version 7.4
 # Verifies NFR-03 idle zero-redraw: after settle, WorkspaceView::render must not
 # run during the probe window (no cx.notify / repeating animations).
 #
-# Usage:
-#   powershell -File scripts/idle-redraw-smoke.ps1
-#   powershell -File scripts/idle-redraw-smoke.ps1 -Seconds 10
+# Keep the window visible. Hidden windows can skip all frame presentations
+# and report zero even with a two-second redraw loop.
+# pwsh -File scripts/idle-redraw-smoke.ps1 -Seconds 10
+# pwsh -File scripts/idle-redraw-smoke.ps1 -Binary target/release/termior.exe
 
 param(
-    [int]$Seconds = 10
+    [ValidateRange(1, 86400)]
+    [int]$Seconds = 10,
+    [string]$Binary
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-Set-Location $root
-
-$env:TERMIOR_IDLE_REDRAW_PROBE = "$Seconds"
-$env:RUST_LOG = "error"
-$env:TERMIOR_WORKSPACE = $root
-
-$stderrFile = Join-Path $env:TEMP "termior-idle-redraw-smoke.err.log"
-$stdoutFile = Join-Path $env:TEMP "termior-idle-redraw-smoke.out.log"
-Remove-Item $stderrFile, $stdoutFile -ErrorAction SilentlyContinue
-
-Write-Host "Building termior (idle-redraw smoke, ${Seconds}s probe)..."
-& cargo build -p termior --quiet
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed"
+$root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $Binary) {
+    Push-Location $root
+    try {
+        & cargo build --locked -p termior --quiet
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    } finally {
+        Pop-Location
+    }
+    $Binary = Join-Path $root "target/debug/termior.exe"
 }
+$exe = (Resolve-Path -LiteralPath $Binary).Path
+$run = Join-Path $root ("target/idle-redraw-" + [guid]::NewGuid().ToString("N"))
+$workspace = (New-Item -ItemType Directory -Path (Join-Path $run "workspace") -Force).FullName
+$data = (New-Item -ItemType Directory -Path (Join-Path $run "data")).FullName
+$stderrFile = Join-Path $run "stderr.log"
+$stdoutFile = Join-Path $run "stdout.log"
 
-$exe = Join-Path $root "target\debug\termior.exe"
 $timeoutMs = [Math]::Max(($Seconds + 20) * 1000, 60000)
 Write-Host "Running $exe (timeout ${timeoutMs}ms)..."
 $proc = Start-Process -FilePath $exe `
-    -WorkingDirectory $root `
+    -WorkingDirectory $workspace `
     -PassThru `
-    -WindowStyle Hidden `
     -RedirectStandardOutput $stdoutFile `
-    -RedirectStandardError $stderrFile
+    -RedirectStandardError $stderrFile `
+    -Environment @{
+        TERMIOR_WORKSPACE = $workspace
+        TERMIOR_DATA_DIR = $data
+        TERMIOR_IDLE_REDRAW_PROBE = "$Seconds"
+        RUST_LOG = "error"
+    }
 $finished = $proc.WaitForExit($timeoutMs)
 if (-not $finished) {
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -50,7 +59,8 @@ Write-Host $stdout
 Write-Host "----- stderr -----"
 Write-Host $stderr
 
-if ($stdout -notmatch "TERMIOR_IDLE_REDRAW_FRAMES=(\d+)") {
+if ($proc.ExitCode -ne 0) { throw "idle-redraw smoke failed with exit code $($proc.ExitCode)" }
+if ([string]::IsNullOrWhiteSpace($stdout) -or $stdout -notmatch "TERMIOR_IDLE_REDRAW_FRAMES=(\d+)") {
     Write-Error "missing TERMIOR_IDLE_REDRAW_FRAMES in stdout"
 }
 $frames = [int]$Matches[1]

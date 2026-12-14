@@ -1,6 +1,7 @@
 //! Agent 页：定义、工具权限、数据占用与清理。
 
 use super::*;
+use gpui::component::scroll::ScrollableElement as _;
 
 impl SettingsView {
     pub(super) fn agent(&self) -> Option<&AgentDefinition> {
@@ -137,10 +138,7 @@ impl SettingsView {
                             "agent-read-only",
                             &self.palette,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.set_agent_tools(true, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.set_agent_tools(true, cx))),
                     )
                     .child(
                         Self::button(
@@ -148,17 +146,14 @@ impl SettingsView {
                             "agent-no-tools",
                             &self.palette,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.set_agent_tools(false, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.set_agent_tools(false, cx))),
                     ),
             )
             .child(
                 div()
                     .id("agent-tools-list")
                     .max_h(px(280.0))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .children(
                         [ToolLevel::Auto, ToolLevel::Approval]
                             .into_iter()
@@ -178,20 +173,16 @@ impl SettingsView {
                                             .filter(move |tool| tool.level() == level)
                                             .map(|tool| {
                                                 let name = tool.name();
-                                                Self::select_option(
-                                                    tool_label(*tool),
+                                                gpui::component::checkbox::Checkbox::new(
                                                     SharedString::from(format!(
                                                         "agent-tool-{name}"
                                                     )),
-                                                    agent.tools.iter().any(|t| t == name),
-                                                    &self.palette,
                                                 )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.toggle_agent_tool(name, cx)
-                                                    }),
-                                                )
+                                                .label(tool_label(*tool))
+                                                .checked(agent.tools.iter().any(|t| t == name))
+                                                .on_change(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_agent_tool(name, cx)
+                                                }))
                                             }),
                                     )
                             }),
@@ -333,10 +324,7 @@ impl SettingsView {
                 &self.palette,
             )
             .debug_selector(|| "agent-data-cancel-cleanup".into())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel_agent_cleanup(cx)),
-            )
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_agent_cleanup(cx)))
             .into_any_element()
         } else {
             Self::button(
@@ -345,10 +333,7 @@ impl SettingsView {
                 &self.palette,
             )
             .debug_selector(|| "agent-data-cleanup".into())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.start_agent_cleanup(cx)),
-            )
+            .on_click(cx.listener(|this, _, _, cx| this.start_agent_cleanup(cx)))
             .into_any_element()
         };
         self.section(
@@ -397,13 +382,10 @@ impl SettingsView {
                         menu_open,
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_select_menu(SelectMenu::AgentProfile, cx);
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_select_menu(SelectMenu::AgentProfile, cx);
+                    })),
                 )
                 .when(menu_open, |container| {
                     container.child(div().flex().flex_col().children(
@@ -414,8 +396,7 @@ impl SettingsView {
                                 index == self.agent_index,
                                 &self.palette,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
+                            .on_click(
                                 cx.listener(move |this, _, _, cx| this.select_agent(index, cx)),
                             )
                         }),
@@ -444,13 +425,10 @@ impl SettingsView {
                         "agent-appearance",
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.agent_appearance_open = !this.agent_appearance_open;
-                            cx.notify();
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_appearance_open = !this.agent_appearance_open;
+                        cx.notify();
+                    })),
                 )
                 .when(self.agent_appearance_open, |container| {
                     container.children([
@@ -474,13 +452,10 @@ impl SettingsView {
                         "remove-agent",
                         &self.palette,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.confirm_agent_removal = true;
-                            cx.notify();
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_agent_removal = true;
+                        cx.notify();
+                    })),
                 )
                 .when(self.confirm_agent_removal, |container| {
                     container.child(
@@ -502,8 +477,7 @@ impl SettingsView {
                                             "confirm-remove-agent",
                                             &self.palette,
                                         )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        .on_click(
                                             cx.listener(|this, _, _, cx| this.remove_agent(cx)),
                                         ),
                                     )
@@ -513,8 +487,7 @@ impl SettingsView {
                                             "cancel-remove-agent",
                                             &self.palette,
                                         )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.confirm_agent_removal = false;
                                                 cx.notify();
@@ -541,10 +514,7 @@ impl SettingsView {
                     t!("settings.agents.description"),
                     [
                         Self::button(t!("settings.agents.new_agent"), "new-agent", &self.palette)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.new_agent(cx)),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.new_agent(cx)))
                             .into_any_element(),
                         agent_controls,
                     ],
@@ -555,23 +525,18 @@ impl SettingsView {
                 self.section(
                     t!("settings.agents.notifications_title"),
                     t!("settings.agents.notifications_description"),
-                    [Self::button(
-                        tf!(
+                    [gpui::component::switch::Switch::new("agent-notifications")
+                        .checked(self.settings.agent_notifications)
+                        .label(tf!(
                             "settings.agents.notifications",
                             "state" => on_off(self.settings.agent_notifications)
-                        ),
-                        "agent-notifications",
-                        &self.palette,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        ))
+                        .on_change(cx.listener(|this, _, _, cx| {
                             this.settings.agent_notifications = !this.settings.agent_notifications;
                             this.schedule_save(cx);
                             cx.notify();
-                        }),
-                    )
-                    .into_any_element()],
+                        }))
+                        .into_any_element()],
                 ),
             )
             .child(
@@ -592,10 +557,7 @@ impl SettingsView {
                                     "install-hooks",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.install_hooks(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.install_hooks(cx))),
                             )
                             .child(
                                 Self::button(
@@ -603,10 +565,7 @@ impl SettingsView {
                                     "uninstall-hooks",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.uninstall_hooks(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.uninstall_hooks(cx))),
                             )
                             .into_any_element(),
                     ],

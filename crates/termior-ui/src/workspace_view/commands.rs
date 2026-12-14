@@ -42,10 +42,67 @@ impl CommandMode {
 }
 
 impl WorkspaceView {
+    pub(super) fn prepare_command_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::component::input::{InputEvent, InputState};
+        if self.command_mode == CommandMode::Browse {
+            self.command_field = None;
+            return;
+        }
+        if self.command_field.is_some() {
+            return;
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).default_value(self.command_input.clone()));
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.command_field.as_ref() != Some(input) {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        this.command_input = input.read(cx).value().to_string();
+                        if this.command_mode == CommandMode::SearchContent {
+                            this.content_matches.clear();
+                            this.content_search_generation =
+                                this.content_search_generation.wrapping_add(1);
+                            this.content_searching = false;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.execute_command(window, cx),
+                    _ => {}
+                }
+            },
+        )
+        .detach();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.command_field = Some(input);
+    }
+
+    pub(super) fn command_bar(&self) -> Option<AnyElement> {
+        let state = self.command_field.as_ref()?;
+        let label = self.command_mode.label();
+        Some(
+            gpui::component::v_flex()
+                .mb_1()
+                .gap_1()
+                .flex_none()
+                .child(gpui::component::label::Label::new(label.clone()).text_xs())
+                .child(
+                    gpui::component::input::Input::new(state)
+                        .aria_label(label)
+                        .cleanable(true),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn begin_command(&mut self, mode: CommandMode, cx: &mut Context<Self>) {
         self.command_mode = mode;
         self.command_input.clear();
-        self.command_marked_text.clear();
+        self.command_field = None;
         self.command_message = None;
         if mode == CommandMode::SearchContent {
             self.content_matches.clear();
@@ -70,7 +127,7 @@ impl WorkspaceView {
     ) {
         self.command_mode = mode;
         self.command_input = prefill.to_owned();
-        self.command_marked_text.clear();
+        self.command_field = None;
         self.command_message = Some(match mode {
             CommandMode::CreateFile => t!("ws.hint_create_file").to_string(),
             CommandMode::CreateDirectory => t!("ws.hint_create_directory").to_string(),
@@ -95,7 +152,7 @@ impl WorkspaceView {
     ) {
         self.command_mode = mode;
         self.command_input = prefill.to_owned();
-        self.command_marked_text.clear();
+        self.command_field = None;
         self.command_message = Some(match mode {
             CommandMode::NewGroup => t!("ws.hint_new_group").to_string(),
             CommandMode::RenameGroup => t!("ws.hint_rename_group").to_string(),
@@ -118,11 +175,20 @@ impl WorkspaceView {
             return false;
         }
         let key = event.keystroke.key.as_str();
+        if let Some(field) = &self.command_field {
+            if field.read(cx).is_composing() {
+                return false;
+            }
+            if field.focus_handle(cx).is_focused(window) && key != "escape" {
+                return false;
+            }
+        }
         match key {
             "escape" => {
                 self.command_mode = CommandMode::Browse;
+                window.focus(&self.focus_handle, cx);
                 self.command_input.clear();
-                self.command_marked_text.clear();
+                self.command_field = None;
                 self.content_matches.clear();
                 self.content_search_generation = self.content_search_generation.saturating_add(1);
                 self.content_searching = false;
@@ -130,13 +196,6 @@ impl WorkspaceView {
                 self.pending_rename_target = None;
                 self.pending_group_profile = None;
                 self.pending_group_rename = None;
-            }
-            "backspace" => {
-                self.command_marked_text.clear();
-                self.command_input.pop();
-                if self.command_mode == CommandMode::SearchContent {
-                    self.content_matches.clear();
-                }
             }
             "enter" | "return" => self.execute_command(window, cx),
             _ => return false,
@@ -174,7 +233,7 @@ impl WorkspaceView {
             }
             self.command_mode = CommandMode::Browse;
             self.command_input.clear();
-            self.command_marked_text.clear();
+            self.command_field = None;
             self.pending_group_profile = None;
             self.pending_group_rename = None;
             return;
@@ -237,7 +296,7 @@ impl WorkspaceView {
                         }
                         self.command_mode = CommandMode::Browse;
                         self.command_input.clear();
-                        self.command_marked_text.clear();
+                        self.command_field = None;
                         self.remote_pending_name_parent = None;
                         self.remote_pending_rename_target = None;
                     }
@@ -359,12 +418,12 @@ impl WorkspaceView {
                         0 => t!("ws.no_content_matches").to_string(),
                         count => tn!(count, "ws.content_matches").to_string(),
                     });
-                    self.command_marked_text.clear();
+                    self.command_field = None;
                 } else {
                     self.command_message = Some(t!("ws.done").to_string());
                     self.command_mode = CommandMode::Browse;
                     self.command_input.clear();
-                    self.command_marked_text.clear();
+                    self.command_field = None;
                     self.pending_name_parent = None;
                     self.pending_rename_target = None;
                 }

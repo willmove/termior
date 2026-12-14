@@ -57,6 +57,8 @@ jobs:
             choco install innosetup --version=6.7.1 -y --no-progress
           }
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

@@ -21,7 +21,7 @@ fn account(profile: &Profile, kind: Kind) -> Result<String, String> {
         &profile.known_hosts_file,
     ))
     .map_err(|_| "无法计算凭据作用域".to_string())?;
-    Ok(format!("{:x}-{kind:?}", Sha256::digest(scope)))
+    Ok(format!("{}-{kind:?}", hex::encode(Sha256::digest(scope))))
 }
 
 pub fn same_target(a: &Profile, b: &Profile) -> bool {
@@ -36,8 +36,8 @@ pub fn delete_all(profile: &Profile) -> Result<(), String> {
     delete(profile, Kind::Passphrase)
 }
 
-fn entry(profile: &Profile, kind: Kind) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("Termior-ssh", &account(profile, kind)?)
+fn entry(profile: &Profile, kind: Kind) -> Result<keyring::v1::Entry, String> {
+    keyring::v1::Entry::new("Termior-ssh", &account(profile, kind)?)
         .map_err(|_| "系统凭据库不可用；未写入任何明文凭据".into())
 }
 
@@ -54,14 +54,14 @@ pub fn save(profile: &Profile, kind: Kind, secret: &str) -> Result<(), String> {
 pub fn load(profile: &Profile, kind: Kind) -> Result<Option<zeroize::Zeroizing<String>>, String> {
     match entry(profile, kind)?.get_password() {
         Ok(secret) => Ok(Some(zeroize::Zeroizing::new(secret))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring::v1::Error::NoEntry) => Ok(None),
         Err(_) => Err("无法读取系统凭据库，请解锁系统钥匙串后重试".into()),
     }
 }
 
 pub fn delete(profile: &Profile, kind: Kind) -> Result<(), String> {
     match entry(profile, kind)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
         Err(_) => Err("无法删除系统凭据库中的凭据".into()),
     }
 }

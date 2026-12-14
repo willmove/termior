@@ -9,81 +9,6 @@ pub(super) fn single_pane(content: PaneContent) -> HashMap<PaneId, PaneContent> 
     HashMap::from([(PaneId(1), content)])
 }
 
-/// 判断窗口坐标 `pos` 是否落在 CSD 缩放环带上（边或 1.5 倍环带宽的角），
-/// 在则返回应缩放的边（对齐 Zed `workspace::resize_edge`）。tiled 的边不缩放。
-pub(super) fn resize_edge(
-    pos: Point<Pixels>,
-    band: Pixels,
-    window_size: Size<Pixels>,
-    tiling: Tiling,
-) -> Option<ResizeEdge> {
-    let inner = Bounds::new(Point::default(), window_size).inset(band * 1.5);
-    if inner.contains(&pos) {
-        return None;
-    }
-
-    let corner = size(band * 1.5, band * 1.5);
-    let top_left = Bounds::new(Point::new(px(0.0), px(0.0)), corner);
-    if !tiling.top && top_left.contains(&pos) {
-        return Some(ResizeEdge::TopLeft);
-    }
-    let top_right = Bounds::new(
-        Point::new(window_size.width - corner.width, px(0.0)),
-        corner,
-    );
-    if !tiling.top && top_right.contains(&pos) {
-        return Some(ResizeEdge::TopRight);
-    }
-    let bottom_left = Bounds::new(
-        Point::new(px(0.0), window_size.height - corner.height),
-        corner,
-    );
-    if !tiling.bottom && bottom_left.contains(&pos) {
-        return Some(ResizeEdge::BottomLeft);
-    }
-    let bottom_right = Bounds::new(
-        Point::new(
-            window_size.width - corner.width,
-            window_size.height - corner.height,
-        ),
-        corner,
-    );
-    if !tiling.bottom && bottom_right.contains(&pos) {
-        return Some(ResizeEdge::BottomRight);
-    }
-
-    if !tiling.top && pos.y < band {
-        Some(ResizeEdge::Top)
-    } else if !tiling.bottom && pos.y > window_size.height - band {
-        Some(ResizeEdge::Bottom)
-    } else if !tiling.left && pos.x < band {
-        Some(ResizeEdge::Left)
-    } else if !tiling.right && pos.x > window_size.width - band {
-        Some(ResizeEdge::Right)
-    } else {
-        None
-    }
-}
-
-/// 给 CSD 窗口/内容元素加圆角：只圆「两条邻边都未 tiled」的角
-/// （对齐 Zed `theme::ClientDecorationsExt::rounded_client_corners`）。
-pub(super) fn rounded_client_corners<S: Styled>(element: S, tiling: &Tiling) -> S {
-    let mut element = element;
-    if !tiling.top && !tiling.left {
-        element = element.rounded_tl(WINDOW_ROUNDING);
-    }
-    if !tiling.top && !tiling.right {
-        element = element.rounded_tr(WINDOW_ROUNDING);
-    }
-    if !tiling.bottom && !tiling.left {
-        element = element.rounded_bl(WINDOW_ROUNDING);
-    }
-    if !tiling.bottom && !tiling.right {
-        element = element.rounded_br(WINDOW_ROUNDING);
-    }
-    element
-}
-
 pub(super) fn new_preview_view(
     url: String,
     cx: &mut Context<WorkspaceView>,
@@ -106,9 +31,8 @@ pub(super) fn explorer_entry_visible(entry: &FileEntry, tree: &TreeState) -> boo
     false
 }
 
-pub(super) fn explorer_content_width(entries: &[FileEntry]) -> f32 {
+pub(super) fn explorer_content_width<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> f32 {
     entries
-        .iter()
         .map(|entry| {
             let name = entry
                 .path
@@ -177,13 +101,12 @@ pub(super) fn explorer_tool_button(
     cx: &mut Context<WorkspaceView>,
     listener: impl Fn(&mut WorkspaceView, &mut Context<WorkspaceView>) + 'static,
 ) -> impl IntoElement {
-    ui::icon_button(id, glyph, label, p).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |workspace, _event, window, cx| {
+    ui::icon_button(id, glyph, label, p).on_click(cx.listener(
+        move |workspace, _event, window, cx| {
             window.focus(&workspace.focus_handle, cx);
             listener(workspace, cx);
-        }),
-    )
+        },
+    ))
 }
 
 pub(super) fn explorer_context_actions(
@@ -304,17 +227,6 @@ pub(super) fn reveal_in_system_file_manager(path: &Path, select_file: bool) -> s
     }
 }
 
-pub(super) fn utf16_to_byte(text: &str, utf16_offset: usize) -> usize {
-    let mut utf16_count = 0;
-    for (byte, character) in text.char_indices() {
-        if utf16_count >= utf16_offset {
-            return byte;
-        }
-        utf16_count += character.len_utf16();
-    }
-    text.len()
-}
-
 pub(super) fn sidebar_button(
     label: impl Into<SharedString>,
     id: &'static str,
@@ -322,34 +234,12 @@ pub(super) fn sidebar_button(
     cx: &mut Context<WorkspaceView>,
     listener: impl Fn(&mut WorkspaceView, &mut Context<WorkspaceView>) + 'static,
 ) -> impl IntoElement {
-    ui::button(id, label, ButtonKind::Subtle, p).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |workspace, _event, window, cx| {
+    ui::button(id, label, ButtonKind::Subtle, p).on_click(cx.listener(
+        move |workspace, _event, window, cx| {
             window.focus(&workspace.focus_handle, cx);
             listener(workspace, cx);
-        }),
-    )
-}
-
-pub(super) fn scroll_thumb_geometry(
-    viewport_height: f32,
-    max_offset: f32,
-    scroll_offset_y: f32,
-) -> (f32, f32) {
-    let viewport_height = viewport_height.max(0.0);
-    if viewport_height == 0.0 {
-        return (0.0, 0.0);
-    }
-    let max_offset = max_offset.max(0.0);
-    let thumb_height = (viewport_height * viewport_height / (viewport_height + max_offset))
-        .max(24.0)
-        .min(viewport_height);
-    let thumb_top = if max_offset > 0.0 {
-        (-scroll_offset_y / max_offset).clamp(0.0, 1.0) * (viewport_height - thumb_height)
-    } else {
-        0.0
-    };
-    (thumb_top, thumb_height)
+        },
+    ))
 }
 
 pub(super) fn path_breadcrumb(path: &str) -> String {
@@ -383,24 +273,13 @@ pub(super) fn shell_menu_item(
     p: &ResolvedPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
-    let hover_bg = ui::hover_wash(p);
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
+    ui::menu_item(id, p, false, true)
         .child(option.label())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _event, window, cx| {
-                cx.stop_propagation();
-                this.shell_menu = None;
-                this.create_terminal_with_shell(false, option.spawn_override(), window, cx);
-            }),
-        )
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            cx.stop_propagation();
+            this.shell_menu = None;
+            this.create_terminal_with_shell(false, option.spawn_override(), window, cx);
+        }))
 }
 
 pub(super) fn new_tab_menu_item(
@@ -411,25 +290,13 @@ pub(super) fn new_tab_menu_item(
     p: &ResolvedPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
-    let hover_bg = ui::hover_wash(p);
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .opacity(if enabled { 1.0 } else { 0.45 })
+    ui::menu_item(id, p, false, enabled)
         .child(label.into())
         .when(enabled, |item| {
-            item.cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_new_tab_action(action, window, cx);
-                    }),
-                )
+            item.on_click(cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                this.handle_new_tab_action(action, window, cx);
+            }))
         })
 }
 
@@ -505,8 +372,6 @@ pub(super) fn terminal_menu_item(
 ) -> impl IntoElement {
     let label = label.into();
     let shortcut = terminal_menu_shortcut(action);
-    let hover_bg = ui::hover_wash(p);
-    let focus_ring = ui::focus_ring(p);
     let activate =
         move |this: &mut WorkspaceView, window: &mut Window, cx: &mut Context<WorkspaceView>| {
             cx.stop_propagation();
@@ -546,18 +411,8 @@ pub(super) fn terminal_menu_item(
             });
             cx.notify();
         };
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .focusable()
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .focus_visible(move |style| style.border_1().border_color(focus_ring))
+    ui::menu_item(id, p, false, enabled)
+        .accessibility_label(label.clone())
         .child(
             div()
                 .flex()
@@ -569,18 +424,7 @@ pub(super) fn terminal_menu_item(
                 .child(div().text_color(ui::muted(p)).child(shortcut)),
         )
         .when(enabled, |item| {
-            let click = activate.clone();
-            item.cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| click(this, window, cx)),
-                )
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "return" | "space") {
-                        activate(this, window, cx);
-                    }
-                }))
+            item.on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
         })
 }
 
@@ -593,42 +437,19 @@ pub(super) fn split_menu_item(
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     let label = label.into();
-    let focus_ring = ui::focus_ring(p);
-    let hover_bg = ui::hover_wash(p);
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .focusable()
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(label.clone())
+    ui::menu_item(id, p, false, enabled)
+        .accessibility_label(label.clone())
         .aria_description(if enabled {
             t!("ws.split_aria_active")
         } else {
             t!("ws.split_aria_unavailable")
         })
-        .focus_visible(move |style| style.border_1().border_color(focus_ring))
         .child(label)
         .when(enabled, |item| {
-            item.cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_split_menu_action(action, window, cx);
-                    }),
-                )
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "return" | "space") {
-                        cx.stop_propagation();
-                        this.handle_split_menu_action(action, window, cx);
-                    }
-                }))
+            item.on_click(cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                this.handle_split_menu_action(action, window, cx);
+            }))
         })
 }
 

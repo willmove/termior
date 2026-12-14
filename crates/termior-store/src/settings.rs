@@ -47,7 +47,7 @@ pub struct Settings {
     pub agent_retention: crate::retention::RetentionPolicy,
     /// Check stable releases and download verified installers in the background.
     pub automatic_updates: bool,
-    /// WebGL→GPU 渲染等价开关占位（FR-SET-01）。
+    /// Linux/FreeBSD 启动时优先使用 Mesa 软件渲染，显式驱动设置优先。
     pub prefer_software_rendering: bool,
     /// Vim compatibility layer (FR-EDIT-06).
     pub vim_mode: bool,

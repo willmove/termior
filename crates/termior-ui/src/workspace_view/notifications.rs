@@ -87,7 +87,7 @@ impl WorkspaceView {
     }
     pub(super) fn toggle_bell(
         &mut self,
-        _event: &MouseDownEvent,
+        _event: &gpui::ClickEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {

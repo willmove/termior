@@ -1,4 +1,4 @@
-//! 侧栏、Composer 面板的显隐与尺寸拖拽，以及标题栏移动。
+//! 侧栏、Composer 面板的显隐与尺寸拖拽。
 
 use super::*;
 
@@ -42,7 +42,7 @@ impl WorkspaceView {
         }
         tab.terminal_hidden = !tab.terminal_hidden;
         self.pane_context_menu = None;
-        self.pane_resizing = None;
+        self.pane_resizing = false;
         if self.terminal_area_hidden() {
             window.focus(&self.focus_handle, cx);
         } else {
@@ -132,43 +132,20 @@ impl WorkspaceView {
             }
             self.sync_composer_layout(cx);
         }
-        if let Some(resize) = self.pane_resizing.clone() {
-            let delta = match resize.direction {
-                SplitDirection::Right => f32::from(event.position.x - resize.start_position.x),
-                SplitDirection::Down => f32::from(event.position.y - resize.start_position.y),
-            };
-            let ratio = (resize.start_ratio + delta / resize.extent).clamp(0.1, 0.9);
-            if let Some(tab) = self.model.active_tab_mut() {
-                let _ = tab.layout.resize_split(&resize.path, ratio);
-                tab.state_generation = tab.state_generation.saturating_add(1);
+    }
+    pub(super) fn resize_split_at(&mut self, path: &[usize], ratio: f32, cx: &mut Context<Self>) {
+        if let Some(tab) = self.model.active_tab_mut() {
+            if tab
+                .layout
+                .resize_split(path, ratio.clamp(0.1, 0.9))
+                .is_err()
+            {
+                return;
             }
+            tab.state_generation = tab.state_generation.saturating_add(1);
+            self.pane_resizing = true;
             cx.notify();
         }
-    }
-    pub(super) fn start_pane_resize(
-        &mut self,
-        path: Vec<usize>,
-        direction: SplitDirection,
-        ratio: f32,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let viewport = window.viewport_size();
-        let extent = match direction {
-            SplitDirection::Right => f32::from(viewport.width),
-            SplitDirection::Down => f32::from(viewport.height),
-        }
-        .max(1.0);
-        self.pane_resizing = Some(PaneResizeState {
-            path,
-            direction,
-            start_position: event.position,
-            start_ratio: ratio,
-            extent,
-        });
-        cx.stop_propagation();
-        cx.notify();
     }
     pub(super) fn stop_panel_resizes(
         &mut self,
@@ -176,58 +153,12 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_resizing || self.composer_resizing || self.pane_resizing.is_some() {
+        if self.sidebar_resizing || self.composer_resizing || self.pane_resizing {
             self.sidebar_resizing = false;
             self.composer_resizing = false;
-            self.pane_resizing = None;
+            self.pane_resizing = false;
             self.persist_workspace();
             cx.notify();
         }
-    }
-    /// 自绘标题栏拖拽：macOS 在按下时交给 AppKit；Linux/BSD 先 armed，
-    /// 再由 [`Self::move_titlebar`] 的首个移动事件交给合成器。
-    /// 双击遵循平台偏好（Windows 由 HTCAPTION 原生处理，不进这里）。
-    pub(super) fn start_titlebar_move(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        if event.click_count >= 2 {
-            self.titlebar_move_armed = false;
-            if cfg!(target_os = "macos") {
-                window.titlebar_double_click();
-            } else {
-                window.zoom_window();
-            }
-        } else if cfg!(target_os = "macos") {
-            // AppKit's drag API uses the current native mouse-down event.
-            self.titlebar_move_armed = false;
-            window.start_window_move();
-        } else {
-            self.titlebar_move_armed = true;
-        }
-    }
-    /// [`Self::start_titlebar_move`] 的 armed 状态只在左键确实按住时生效：
-    /// 若按下后指针移出窗口再松开，armed 会残留到指针回来，`pressed_button`
-    /// 校验能拦住这种无按键的假拖拽。
-    pub(super) fn move_titlebar(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        if self.titlebar_move_armed && event.pressed_button == Some(MouseButton::Left) {
-            self.titlebar_move_armed = false;
-            window.start_window_move();
-        }
-    }
-    pub(super) fn stop_titlebar_move(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        self.titlebar_move_armed = false;
     }
 }

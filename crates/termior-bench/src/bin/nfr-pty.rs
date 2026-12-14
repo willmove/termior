@@ -11,7 +11,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::vte::ansi::{Processor as VteProcessor, StdSyncHandler};
+use termior_terminal::TerminalParser;
 
 use termior_bench::vte_harness::{new_term, synthetic_pty_output};
 use termior_bench::{NfrPayload, PtyThroughputPayload};
@@ -48,7 +48,7 @@ fn emit_payload() -> Result<(), String> {
 
 fn feed_once(bytes: &[u8]) {
     let mut term = new_term();
-    let mut processor = VteProcessor::<StdSyncHandler>::default();
+    let mut processor = TerminalParser::default();
     processor.advance(&mut term, bytes);
     // 防止整个调用被优化掉：读取网格行数作为副作用。
     let _ = term.grid().total_lines();

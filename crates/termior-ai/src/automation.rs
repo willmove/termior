@@ -1,7 +1,10 @@
 //! Versioned local automation templates, dedupe, catch-up, and safe retry policy.
 
 use crate::RuntimeBudgets;
-use chrono::{Datelike, TimeZone, Utc};
+use jiff::{
+    tz::{AmbiguousOffset, TimeZone},
+    Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1101,46 +1104,34 @@ fn local_schedule_times(hour: u8, minute: u8, timezone: &str, from: u64, to: u64
     if hour > 23 || minute > 59 || to <= from {
         return vec![];
     }
-    let Ok(timezone) = timezone.parse::<chrono_tz::Tz>() else {
+    let Ok(timezone) = TimeZone::get(timezone) else {
         return vec![];
     };
-    let Some(mut date) = Utc
-        .timestamp_opt(from as i64, 0)
-        .single()
-        .map(|time| time.with_timezone(&timezone).date_naive())
-    else {
-        return vec![];
+    let local_date = |seconds: u64| {
+        let instant = Timestamp::from_second(i64::try_from(seconds).ok()?).ok()?;
+        Some(timezone.to_datetime(instant).date())
     };
-    let Some(end) = Utc
-        .timestamp_opt(to as i64, 0)
-        .single()
-        .map(|time| time.with_timezone(&timezone).date_naive())
-    else {
+    let (Some(mut date), Some(end)) = (local_date(from), local_date(to)) else {
         return vec![];
     };
     let mut result = Vec::new();
     while date <= end {
-        let local = timezone.with_ymd_and_hms(
-            date.year(),
-            date.month(),
-            date.day(),
-            hour as u32,
-            minute as u32,
-            0,
-        );
-        let instant = match local {
-            chrono::LocalResult::Single(value) => Some(value),
-            // During a fall-back overlap, run once at the first occurrence.
-            chrono::LocalResult::Ambiguous(first, second) => Some(first.min(second)),
-            // A spring-forward gap has no such local time and is skipped.
-            chrono::LocalResult::None => None,
-        };
-        if let Some(timestamp) = instant.map(|value| value.timestamp() as u64) {
-            if timestamp > from && timestamp <= to {
-                result.push(timestamp);
+        let local = date.at(hour as i8, minute as i8, 0, 0);
+        let candidate = timezone.to_ambiguous_timestamp(local);
+        // Skip a spring-forward gap. A repeated wall clock time runs only
+        // at its first occurrence, even if the catch-up window starts later.
+        if !matches!(candidate.offset(), AmbiguousOffset::Gap { .. }) {
+            if let Some(timestamp) = candidate
+                .earlier()
+                .ok()
+                .and_then(|time| u64::try_from(time.as_second()).ok())
+            {
+                if timestamp > from && timestamp <= to {
+                    result.push(timestamp);
+                }
             }
         }
-        let Some(next) = date.succ_opt() else { break };
+        let Ok(next) = date.tomorrow() else { break };
         date = next;
     }
     result

@@ -12,9 +12,25 @@ use termior_ui::t;
 use gpui::{
     px, size, App, AppContext, Bounds, Entity, KeyBinding, Window, WindowAppearance, WindowBounds,
 };
-use gpui_platform::application;
 use std::{ffi::OsString, path::PathBuf};
 use termior_ui::workspace_view::{self, OpenWorkspace, WorkspaceView};
+
+/// Queue a native paint without dispatching into GPUI re-entrantly. Multiple
+/// invalidations coalesce in the window's update region. GPUI still owns
+/// drawing, presentation, frame throttling, and device-loss recovery.
+#[cfg(windows)]
+fn request_interactive_paint(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(native) = handle.as_raw() {
+        // SAFETY: the non-null HWND is borrowed from this live GPUI window
+        // on its UI thread, never stored. A null rect means the client area.
+        unsafe { InvalidateRect(native.hwnd.get() as _, std::ptr::null(), 0) };
+    }
+}
 
 fn main() {
     let process_start = std::time::Instant::now();
@@ -28,7 +44,8 @@ fn main() {
     // wgpu 会同时探测 Vulkan 和 GLES。无 DRM render node 的 Linux（虚拟机、
     // 未加入 video/render 组）需要在创建 GPUI 实例之前选择 Mesa 软件 OpenGL，
     // 避免失效的厂商 EGL 实现让窗口无法创建。
-    let (preset, _, _) = workspace_view::load_settings();
+    let loaded = workspace_view::load_settings();
+    let preset = &loaded.0;
     termior_ui::gpu::prepare(preset.prefer_software_rendering);
     let smoke_test = std::env::var_os("TERMIOR_SMOKE_TEST").is_some();
     let nfr_measure = std::env::var_os("TERMIOR_NFR_MEASURE").is_some();
@@ -44,7 +61,7 @@ fn main() {
     };
     // 文件夹选择对话框可能在任何视图渲染前出现：先按持久化的语言设置
     //（缺省则系统语言）初始化 i18n，保证对话框文案跟随界面语言。
-    // WorkspaceView::new 会用同一来源再初始化一次，幂等。
+    // 工作区复用这份启动设置。
     termior_i18n::init(preset.language.as_deref());
     phase("settings");
     let markdown_preview_smoke_test =
@@ -68,99 +85,116 @@ fn main() {
         || idle_redraw_probe_secs.is_some();
     let root = resolve_workspace_root(headless);
     phase("workspace_root");
-    application()
-        .with_assets(termior_ui_kit::IconAssets)
-        .run(move |cx: &mut App| {
-            phase("app_init");
-            // 必须在建窗前解析：GPUI 找不到 family 时会静默回退到比例字体，
-            // 终端网格宽和字形 advance 就会对不上（见 monospace_font 模块注释）。
-            let text_system = cx.text_system().clone();
-            // A window can present successfully with GPUI's NoopTextSystem while
-            // every label and terminal glyph is invisible. Make the existing
-            // launch smoke reject that configuration before reporting success.
-            if smoke_test && text_system.all_font_names().is_empty() {
-                eprintln!("TERMIOR_SMOKE_FAILED: text backend exposes no fonts");
-                std::process::exit(1);
-            }
-            termior_ui::monospace_font::init_default(&text_system);
-            phase("fonts");
-            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-            let open_result = cx.open_window(
-                termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds)),
-                |window, cx| {
-                    let system_is_dark = matches!(
-                        window.appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    );
-                    phase("window_created");
-                    let workspace: Entity<WorkspaceView> =
-                        cx.new(|cx| WorkspaceView::new(root.clone(), system_is_dark, cx));
-                    phase("workspace_view");
+    termior_ui::gpu::run_desktop(move |cx: &mut App| {
+        phase("event_loop");
+        #[cfg(windows)]
+        cx.set_global(termior_ui::gpu::InteractivePaint(request_interactive_paint));
+
+        // 必须在建窗前解析：GPUI 找不到 family 时会静默回退到比例字体，
+        // 终端网格宽和字形 advance 就会对不上（见 monospace_font 模块注释）。
+        let text_system = cx.text_system().clone();
+        // A window can present successfully with GPUI's NoopTextSystem while
+        // every label and terminal glyph is invisible. Make the existing
+        // launch smoke reject that configuration before reporting success.
+        if smoke_test && text_system.all_font_names().is_empty() {
+            eprintln!("TERMIOR_SMOKE_FAILED: text backend exposes no fonts");
+            std::process::exit(1);
+        }
+        termior_ui::monospace_font::init_default(&text_system);
+        phase("fonts");
+        termior_ui_kit::init_with_monospace(cx, termior_ui::monospace_font::default_family());
+        phase("app_init");
+        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        phase("before_window");
+        let open_result = gpui::open_window(
+            termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds)),
+            cx,
+            move |window, cx| {
+                let system_is_dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                phase("window_created");
+                let workspace: Entity<WorkspaceView> = cx.new(|cx| {
+                    WorkspaceView::from_startup(root.clone(), system_is_dark, loaded, cx)
+                });
+                phase("workspace_view");
+                workspace.update(cx, |workspace, cx| {
+                    workspace.restore_or_create_runtime(window, cx);
+                    workspace.start_background_services(cx);
+                    if markdown_preview_smoke_test {
+                        workspace.start_markdown_preview_smoke(window, cx);
+                    }
+                });
+                phase("runtime_restored");
+                if settings_close_smoke_test {
                     workspace.update(cx, |workspace, cx| {
-                        workspace.restore_or_create_runtime(window, cx);
-                        workspace.start_background_services(cx);
-                        if markdown_preview_smoke_test {
-                            workspace.start_markdown_preview_smoke(window, cx);
-                        }
+                        workspace.start_settings_close_smoke(cx);
                     });
-                    phase("runtime_restored");
-                    if settings_close_smoke_test {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.start_settings_close_smoke(cx);
-                        });
-                    } else if split_pane_smoke_test {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.start_split_pane_smoke(window, cx);
-                        });
-                    } else if smoke_test && !markdown_preview_smoke_test {
-                        schedule_smoke_exit(window);
-                    } else if open_settings {
-                        workspace.update(cx, |workspace, cx| {
-                            let _ = workspace.open_settings_for_ui_shot(cx);
-                        });
-                    }
-                    if shell_picker_smoke {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.start_shell_picker_probe(window, cx);
-                        });
-                    }
-                    if let Some(secs) = idle_redraw_probe_secs {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.start_idle_redraw_probe(secs, cx);
-                        });
-                    }
-                    if std::env::var_os("TERMIOR_OPEN_SSH_MANAGER").is_some() {
-                        let workspace = workspace.clone();
-                        window.on_next_frame(move |window, cx| {
-                            workspace
-                                .update(cx, |workspace, cx| workspace.open_ssh_manager(window, cx));
-                        });
-                    }
-                    if std::env::var_os("TERMIOR_UI_SHOT_FIND").is_some() {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.start_find_bar_shot(window, cx);
-                        });
-                    }
-                    if nfr_measure {
-                        schedule_nfr_measurement(window, workspace.clone(), nfr_echo_samples);
-                    }
-                    workspace
-                },
-            );
-            if let Err(error) = open_result {
-                // 主窗口创建失败无法降级为可用应用：显式报错退出，不 panic。
+                } else if split_pane_smoke_test {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_split_pane_smoke(window, cx);
+                    });
+                } else if open_settings {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_settings_for_ui_shot(cx);
+                    });
+                }
+                if shell_picker_smoke {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_shell_picker_probe(window, cx);
+                    });
+                }
+                if let Some(secs) = idle_redraw_probe_secs {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_idle_redraw_probe(secs, cx);
+                    });
+                }
+                if std::env::var_os("TERMIOR_OPEN_SSH_MANAGER").is_some() {
+                    let workspace = workspace.clone();
+                    window.on_next_frame(move |window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| workspace.open_ssh_manager(window, cx));
+                    });
+                }
+                if std::env::var_os("TERMIOR_UI_SHOT_FIND").is_some() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_find_bar_shot(window, cx);
+                    });
+                }
+                workspace
+            },
+        );
+        cx.spawn(async move |cx| {
+            let (handle, workspace) = open_result.await.unwrap_or_else(|error| {
                 eprintln!("failed to open Termior window: {error}");
                 std::process::exit(1);
-            }
-            // 跨平台：macOS 用 `cmd-o`，Windows/Linux 用 `ctrl-o`。两条显式绑定
-            // 与 Zed 自身 keymap 风格一致；action 挂在 `workspace-root` 上，
-            // 窗口焦点在 app 内任意位置都触发。
-            cx.bind_keys([
-                KeyBinding::new("cmd-o", OpenWorkspace, None),
-                KeyBinding::new("ctrl-o", OpenWorkspace, None),
-            ]);
-            cx.activate(true);
-        });
+            });
+            cx.update(|cx| cx.activate(true));
+            // GPUI Kit mounts the Root asynchronously. Register frame probes
+            // after the platform window is ready to request presentations.
+            let _ = handle.update(cx, |_, window, _| {
+                if smoke_test
+                    && !markdown_preview_smoke_test
+                    && !settings_close_smoke_test
+                    && !split_pane_smoke_test
+                {
+                    schedule_smoke_exit(window);
+                } else if nfr_measure {
+                    schedule_nfr_measurement(window, workspace, nfr_echo_samples);
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+        // 跨平台：macOS 用 `cmd-o`，Windows/Linux 用 `ctrl-o`。两条显式绑定
+        // 与 Zed 自身 keymap 风格一致；action 挂在 `workspace-root` 上，
+        // 窗口焦点在 app 内任意位置都触发。
+        cx.bind_keys([
+            KeyBinding::new("cmd-o", OpenWorkspace, None),
+            KeyBinding::new("ctrl-o", OpenWorkspace, None),
+        ]);
+    });
 }
 
 /// NFR 测量模式（`TERMIOR_NFR_MEASURE=1`，由 `termior-bench` 的 `nfr-run` 驱动）。
@@ -191,6 +225,19 @@ fn schedule_nfr_measurement(
     workspace: Entity<WorkspaceView>,
     echo_samples: Option<usize>,
 ) {
+    if termior_ui::nfr::bulk_enabled() {
+        fn refresh(window: &mut Window, _: &mut App) {
+            window.refresh();
+            window.on_next_frame(refresh);
+        }
+        window.on_next_frame(move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.prepare_bulk_layout(window, cx)
+            });
+            refresh(window, cx);
+        });
+        return;
+    }
     let state = std::rc::Rc::new(std::cell::RefCell::new(NfrFrameState::start()));
     nfr_next_frame(window, state, workspace, echo_samples);
 }

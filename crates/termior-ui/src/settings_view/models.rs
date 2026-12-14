@@ -240,13 +240,10 @@ impl SettingsView {
                             "merge-recommended-models",
                             &p,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.merge_recommended_models(cx);
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.merge_recommended_models(cx);
+                        })),
                     ),
                 )
             })
@@ -371,13 +368,12 @@ impl SettingsView {
                                 index == self.profile_index,
                                 &self.palette,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.select_profile(index, cx);
-                                }),
-                            )
+                                },
+                            ))
                         },
                     ))
             });
@@ -434,13 +430,10 @@ impl SettingsView {
                                 profile_menu_open,
                                 &self.palette,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_select_menu(SelectMenu::ProviderProfile, cx);
-                                }),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_select_menu(SelectMenu::ProviderProfile, cx);
+                            })),
                         )
                         .when_some(profile_menu, |select, menu| select.child(menu))
                         .into_any_element()],
@@ -490,10 +483,7 @@ impl SettingsView {
                                     "save-api-key",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.save_api_key(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.save_api_key(cx))),
                             )
                             .child(
                                 Self::button(
@@ -505,10 +495,7 @@ impl SettingsView {
                                     "ping-provider",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.ping_provider(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.ping_provider(cx))),
                             )
                             .into_any_element(),
                     ],
@@ -537,18 +524,15 @@ impl SettingsView {
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                Self::button(
-                                    tf!(
+                                gpui::component::switch::Switch::new("provider-enabled")
+                                    .checked(profile.enabled)
+                                    .label(tf!(
                                         "settings.models.enabled",
                                         "state" => on_off(profile.enabled)
+                                    ))
+                                    .on_change(
+                                        cx.listener(|this, _, _, cx| this.toggle_provider(cx)),
                                     ),
-                                    "provider-enabled",
-                                    &self.palette,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.toggle_provider(cx)),
-                                ),
                             )
                             .child(
                                 Self::button(
@@ -560,10 +544,7 @@ impl SettingsView {
                                     "active-chat",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.make_active_chat(cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.make_active_chat(cx))),
                             )
                             .child(
                                 Self::button(
@@ -575,8 +556,7 @@ impl SettingsView {
                                     "active-completion",
                                     &self.palette,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
+                                .on_click(
                                     cx.listener(|this, _, _, cx| this.make_active_completion(cx)),
                                 ),
                             )
