@@ -36,6 +36,48 @@ pub fn atomic_write_bytes(path: &Path, contents: &[u8]) -> Result<(), AtomicWrit
     persist_temp(tmp.into_temp_path(), path)
 }
 
+/// Editor saves and accepted Agent edits share the same final comparison and
+/// replacement. Stage outside the lock, then check the original bytes again
+/// immediately before publishing. New files must never replace a racing writer.
+pub fn write_document(
+    path: &Path,
+    expected: Option<&[u8]>,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{Error, ErrorKind},
+    };
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(contents)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(original) = expected {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "read-only file or link",
+            ));
+        }
+        tmp.as_file().set_permissions(meta.permissions())?;
+        if fs::read(path)? != original {
+            return Err(Error::new(ErrorKind::AlreadyExists, "file changed on disk"));
+        }
+        tmp.persist(path).map_err(|e| e.error)?;
+    } else {
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
 fn persist_temp(temp: tempfile::TempPath, target: &Path) -> Result<(), AtomicWriteError> {
     // Windows 上 rename 覆盖已存在文件可能失败；用 with_renamed 重试语义。
     match persist_named(temp, target) {

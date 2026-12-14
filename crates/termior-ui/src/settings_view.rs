@@ -72,6 +72,7 @@ enum SelectMenu {
 pub struct SettingsView {
     page: SettingsPage,
     settings: Settings,
+    isolation: Option<SharedString>,
     migration_error: Option<String>,
     data_dir: Option<PathBuf>,
     profile_index: usize,
@@ -170,6 +171,7 @@ impl SettingsView {
             _updater_subscription: cx.observe(&crate::updater::entity(cx), |_, _, cx| cx.notify()),
             page: SettingsPage::General,
             settings,
+            isolation: None,
             migration_error,
             data_dir,
             profile_index: 0,
@@ -245,6 +247,9 @@ impl SettingsView {
             self.agent_usage = None;
             self.agent_usage_error = None;
             self.refresh_agent_usage(cx);
+        }
+        if page == SettingsPage::About {
+            self.refresh_isolation(cx);
         }
         if page == SettingsPage::Hooks {
             self.reload_lifecycle_hooks();

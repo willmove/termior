@@ -110,6 +110,7 @@ const MAX_PANES_PER_TAB: usize = 8;
 // tab_views、panes、notifications、explorer_actions、panels、workspace_data、
 // settings_theme、commands、input、render、helpers）。
 mod commands;
+mod documents;
 mod explorer_actions;
 mod helpers;
 mod input;
@@ -296,6 +297,8 @@ pub struct WorkspaceView {
     vcs_branch: Option<BranchState>,
     /// Bumped on every scheduled VCS refresh so stale background results are dropped.
     vcs_scan_generation: u64,
+    closing: bool,
+    editor_observers: HashMap<gpui::EntityId, gpui::Subscription>,
     settings: Settings,
     data_dir: Option<PathBuf>,
     migration_error: Option<String>,
@@ -680,6 +683,8 @@ impl WorkspaceView {
             vcs_history: Vec::new(),
             vcs_branch: None,
             vcs_scan_generation: 0,
+            closing: false,
+            editor_observers: HashMap::new(),
             settings,
             data_dir,
             migration_error,
@@ -802,6 +807,7 @@ impl WorkspaceView {
                                 workspace.explorer_requested_root.clone(),
                                 cx,
                             );
+                            workspace.refresh_documents(cx);
                             workspace.refresh_vcs_data(cx);
                             cx.notify();
                         }

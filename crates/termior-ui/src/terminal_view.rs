@@ -33,7 +33,7 @@ use termior_terminal_core::{
     find_hyperlinks,
     osc::{AgentState, OscEvent},
     shell_integration::{cd_command, ShellKind},
-    OscCommandTracker, OutputCursor, TerminalCommandRecord, TerminalSearch,
+    OscCommandTracker, OutputCursor, TerminalCommandRecord,
 };
 use termior_theme::{Color as ThemeColor, ResolvedPalette, TerminalPalette};
 use termior_ui_kit::{tokens, Icon, SearchOverlay};
@@ -41,6 +41,9 @@ use termior_ui_kit::{tokens, Icon, SearchOverlay};
 use crate::keystroke::{encode_paste, keystroke_to_pty_bytes};
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::AppContext as _;
+
+mod history_search;
+use history_search::{GridSearch, Highlight};
 
 const MAX_PTY_BATCH_BYTES: usize = 128 * 1024;
 const INLINE_PTY_BYTES: usize = 8 * 1024;
@@ -132,7 +135,7 @@ pub struct TerminalView {
     marked_text: String,
     search_overlay: SearchOverlay,
     search_input: Option<gpui::Entity<InputState>>,
-    search: TerminalSearch,
+    search: GridSearch,
     snapshot_text: String,
     /// 可视区每行的文本与在 snapshot_text 中的起始字节偏移（网格变化时刷新），
     /// 用于把鼠标位置换算成 snapshot_text 字节偏移做链接命中。
@@ -354,6 +357,9 @@ impl TerminalView {
                     }
                     view.cached_frame = None;
                     view.output_sequence = view.output_sequence.saturating_add(1);
+                    if view.search_overlay.visible && !view.search_overlay.query.is_empty() {
+                        view.update_search(cx);
+                    }
                     view.nfr_echo.observe_output();
                     if let Some(probe) = &mut view.bulk_probe {
                         probe.consumed(bytes.len(), cx);
@@ -451,7 +457,7 @@ impl TerminalView {
             marked_text: String::new(),
             search_overlay: SearchOverlay::default(),
             search_input: None,
-            search: TerminalSearch::default(),
+            search: GridSearch::default(),
             snapshot_text: String::new(),
             snapshot_rows: std::collections::BTreeMap::new(),
             link_spans: Vec::new(),
@@ -837,6 +843,9 @@ impl TerminalView {
             }
             self.cols = cols;
             self.rows = rows;
+            if self.search_overlay.visible {
+                self.update_search(cx);
+            }
         }
         if metrics_changed {
             self.cell_width = cell_width;
@@ -926,8 +935,11 @@ impl TerminalView {
         self.search_input = None;
         // A plain, link-free frame may not have needed a text index.
         self.cached_frame = None;
+        self.search
+            .origin
+            .get_or_insert_with(|| self.term.lock().grid().display_offset());
         self.search_overlay.open();
-        self.update_search();
+        self.update_search(cx);
         cx.notify();
     }
 
@@ -937,10 +949,13 @@ impl TerminalView {
         self.search_input = None;
         // A plain, link-free frame may not have needed a text index.
         self.cached_frame = None;
+        self.search
+            .origin
+            .get_or_insert_with(|| self.term.lock().grid().display_offset());
         self.search_overlay.open();
         self.search_overlay.insert_text(query);
         self.search_overlay.select_all();
-        self.update_search();
+        self.update_search(cx);
         cx.notify();
     }
 
@@ -965,7 +980,9 @@ impl TerminalView {
         });
         // The Kit query field owns text editing, clipboard and IME while open.
         // Never forward an unhandled query keystroke into the PTY.
-        if self.search_overlay.visible {
+        if self.search_overlay.visible || !self.marked_text.is_empty() {
+            // During composition the IME owns Enter, Escape and editing keys.
+            // Only its committed text may reach the PTY.
             return;
         }
         if bound {
@@ -1009,6 +1026,8 @@ impl TerminalView {
     }
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.restore(&mut self.term.lock());
+        self.cached_frame = None;
         self.search_overlay.close();
         self.search_input = None;
         self.marked_text.clear();
@@ -1017,8 +1036,8 @@ impl TerminalView {
     }
 
     fn step_search(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.next(backwards);
-        self.search_overlay.current = self.search.current;
+        self.search_overlay.next(backwards);
+        self.reveal_hit();
         if let Some(input) = &self.search_input {
             window.focus(&input.focus_handle(cx), cx);
         }
@@ -1042,7 +1061,7 @@ impl TerminalView {
                     match event {
                         InputEvent::Change => {
                             this.search_overlay.query = input.read(cx).value().to_string();
-                            this.update_search();
+                            this.update_search(cx);
                             cx.notify();
                         }
                         InputEvent::PressEnter { shift, .. } => {
@@ -1105,7 +1124,7 @@ impl TerminalView {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.search_overlay.options.case_sensitive =
                             !view.search_overlay.options.case_sensitive;
-                        view.update_search();
+                        view.update_search(cx);
                         if let Some(input) = &view.search_input {
                             window.focus(&input.focus_handle(cx), cx);
                         }
@@ -1127,6 +1146,18 @@ impl TerminalView {
                     ),
             )
             .child(
+                ui::icon_button("find-bar-copy", Icon::WindowRestore, t!("ws.copy"), p).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(text) = view
+                            .search
+                            .copy(view.search_overlay.current, &view.term.lock())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }),
+                ),
+            )
+            .child(
                 ui::icon_button("find-bar-close", Icon::Close, t!("find.close"), p)
                     .debug_selector(|| "find-bar-close".to_owned())
                     .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
@@ -1141,18 +1172,17 @@ impl TerminalView {
             return frame.clone();
         }
         let snapshot = collect_snapshot(self.term.lock().renderable_content());
-        // Only link hit testing and visible searches need a second, textual
+        // Only link hit testing needs a second, textual
         // copy of the viewport. URLs recognized by find_hyperlinks all have
         // a scheme separator. The quick check must not reject wide cells
         // or combining marks elsewhere on the same line.
         let may_link = snapshot.cells.iter().any(|(_, _, cell)| cell.c == ':');
-        if may_link || self.search_overlay.visible || !self.search_overlay.query.is_empty() {
+        if may_link {
             (self.snapshot_text, self.snapshot_rows) = snapshot_to_text(&snapshot);
         } else {
             self.snapshot_text.clear();
             self.snapshot_rows.clear();
         }
-        self.update_search();
         self.link_spans.clear();
         if may_link {
             let text = &self.snapshot_text;
@@ -1170,14 +1200,6 @@ impl TerminalView {
         });
         self.cached_frame = Some(frame.clone());
         frame
-    }
-
-    fn update_search(&mut self) {
-        self.search.query = self.search_overlay.query.clone();
-        self.search.case_sensitive = self.search_overlay.options.case_sensitive;
-        self.search.update(&self.snapshot_text);
-        self.search_overlay.set_results(self.search.hits.len());
-        self.search_overlay.current = self.search.current;
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1430,7 +1452,12 @@ impl Render for TerminalView {
         }
         self.nfr_echo.observe_render();
         let frame = self.terminal_frame();
-        let search = self.search.clone();
+        let search = if self.search_overlay.visible {
+            self.search
+                .visible(self.search_overlay.current, &self.term.lock())
+        } else {
+            vec![]
+        };
         let hovered_link = self.hovered_link.clone();
         let control_banner = self.control_banner();
         let marked_text = self.marked_text.clone();
@@ -2098,7 +2125,7 @@ fn paint_terminal(
     layout: &LayoutInfo,
     frame: &TerminalFrame,
     palette: &ResolvedPalette,
-    search: &TerminalSearch,
+    search: &[Highlight],
     text_style: &TerminalTextStyle,
     window: &mut Window,
     cx: &mut App,
@@ -2136,7 +2163,7 @@ fn paint_terminal(
 
     // 3) 搜索高亮：每个命中一个 quad（此前是逐 cell 线性扫描全部命中）。
     //    仍在文字之下，保证高亮不遮字。
-    for (hit_index, hit) in search.hits.iter().enumerate() {
+    for hit in search {
         if hit.char_range.is_empty() {
             continue;
         }
@@ -2147,7 +2174,7 @@ fn paint_terminal(
             ),
             size: gpui::size(px(hit.char_range.len() as f32 * cw), lh),
         };
-        let color = if hit_index == search.current {
+        let color = if hit.active {
             gpui::hsla(0.10, 0.85, 0.55, 0.75)
         } else {
             gpui::hsla(0.12, 0.70, 0.45, 0.45)
@@ -3445,7 +3472,7 @@ mod find_bar_tests {
             terminal.update(cx, |view, cx| {
                 view.open_search(cx);
                 view.search_overlay.insert_text(query);
-                view.update_search();
+                view.update_search(cx);
                 cx.notify();
             });
             let focus = terminal.read(cx).focus_handle.clone();
@@ -3506,7 +3533,7 @@ mod find_bar_tests {
                     assert!(view.snapshot_rows.is_empty());
                     view.open_search_for_ui_shot("plain", cx);
                     view.terminal_frame();
-                    assert_eq!(view.search.hits.len(), 1);
+                    assert!(view.search_overlay.visible);
                 });
         })
         .unwrap();

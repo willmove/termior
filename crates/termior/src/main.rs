@@ -126,6 +126,11 @@ fn main() {
                         workspace.start_markdown_preview_smoke(window, cx);
                     }
                 });
+                let weak = workspace.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |workspace, cx| workspace.close_workspace(window, cx))
+                        .is_err()
+                });
                 phase("runtime_restored");
                 if settings_close_smoke_test {
                     workspace.update(cx, |workspace, cx| {

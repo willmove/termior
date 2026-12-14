@@ -225,7 +225,11 @@ impl ToolExecutor {
             .ok_or_else(|| ToolError::ProposalNotFound(proposal_id.to_owned()))?;
         let mut prepared = Vec::with_capacity(proposal.files.len());
         for file in &proposal.files {
+            if !file.hunks.iter().any(|h| accepted_hunks.contains(&h.id)) {
+                continue;
+            }
             self.check_path("write_file", &file.path, Direction::Write)?;
+            let existed = file.path.try_exists().map_err(io_error)?;
             let current = match std::fs::read_to_string(&file.path) {
                 Ok(content) => content,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -240,39 +244,50 @@ impl ToolExecutor {
                 )));
             }
             let result = apply_acceptances(&current, &file.hunks, accepted_hunks);
-            prepared.push((file.path.clone(), result));
+            prepared.push((file.path.clone(), result, existed.then_some(current)));
         }
-        let checkpoint_id = if let Some(checkpoints) = self.checkpoints.as_ref() {
-            let expected_after = prepared
-                .iter()
-                .map(|(path, result)| {
-                    let relative = path.strip_prefix(&self.root).map_err(|_| {
-                        ToolError::Io(format!(
-                            "checkpoint path escaped workspace: {}",
-                            path.display()
-                        ))
-                    })?;
-                    Ok((relative.to_path_buf(), Some(result.as_bytes().to_vec())))
-                })
-                .collect::<Result<Vec<_>, ToolError>>()?;
-            let sequence = self.checkpoint_sequence.fetch_add(1, Ordering::Relaxed);
-            let manifest = checkpoints
-                .create(
-                    &self.root,
-                    &self.task_owner(),
-                    sequence,
-                    proposal_id,
-                    proposal_id,
-                    &expected_after,
-                )
-                .map_err(|error| ToolError::Io(format!("checkpoint failed: {error}")))?;
-            Some(manifest.id)
-        } else {
-            None
-        };
-        for (path, result) in prepared {
-            termior_store::atomic_write(&path, &result)
-                .map_err(|error| ToolError::Io(error.to_string()))?;
+        let checkpoint_id =
+            if let Some(checkpoints) = self.checkpoints.as_ref().filter(|_| !prepared.is_empty()) {
+                let expected_after = prepared
+                    .iter()
+                    .map(|(path, result, _)| {
+                        let relative = path.strip_prefix(&self.root).map_err(|_| {
+                            ToolError::Io(format!(
+                                "checkpoint path escaped workspace: {}",
+                                path.display()
+                            ))
+                        })?;
+                        Ok((relative.to_path_buf(), Some(result.as_bytes().to_vec())))
+                    })
+                    .collect::<Result<Vec<_>, ToolError>>()?;
+                let sequence = self.checkpoint_sequence.fetch_add(1, Ordering::Relaxed);
+                let manifest = checkpoints
+                    .create(
+                        &self.root,
+                        &self.task_owner(),
+                        sequence,
+                        proposal_id,
+                        proposal_id,
+                        &expected_after,
+                    )
+                    .map_err(|error| ToolError::Io(format!("checkpoint failed: {error}")))?;
+                Some(manifest.id)
+            } else {
+                None
+            };
+        for (path, result, original) in prepared {
+            termior_store::atomic::write_document(
+                &path,
+                original.as_deref().map(str::as_bytes),
+                result.as_bytes(),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    ToolError::EditConflict(path.display().to_string())
+                } else {
+                    io_error(e)
+                }
+            })?;
         }
         self.proposals
             .lock()

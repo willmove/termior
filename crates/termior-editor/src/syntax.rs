@@ -168,7 +168,16 @@ impl SyntaxDocument {
     pub fn reparse_chunks<'a>(
         &mut self,
         edits: &[BufferEdit],
+        chunk: impl FnMut(usize) -> &'a [u8],
+    ) {
+        self.reparse_cancellable(edits, chunk, || false);
+    }
+
+    pub fn reparse_cancellable<'a>(
+        &mut self,
+        edits: &[BufferEdit],
         mut chunk: impl FnMut(usize) -> &'a [u8],
+        cancelled: impl Fn() -> bool,
     ) {
         if edits.is_empty() {
             self.tree = None;
@@ -186,8 +195,22 @@ impl SyntaxDocument {
             }
         }
         if let Some(parser) = &mut self.parser {
-            self.tree =
-                parser.parse_with_options(&mut |byte, _| chunk(byte), self.tree.as_ref(), None);
+            let mut progress = |_: &tree_sitter::ParseState| {
+                if cancelled() {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            };
+            let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+            self.tree = parser.parse_with_options(
+                &mut |byte, _| chunk(byte),
+                self.tree.as_ref(),
+                Some(options),
+            );
+            if self.tree.is_none() {
+                parser.reset();
+            }
         }
     }
 
@@ -276,9 +299,17 @@ fn collect_spans(
         }
         return;
     }
-    for index in 0..node.child_count() {
-        if let Some(child) = node.child(index) {
+    let mut cursor = node.walk();
+    if cursor.goto_first_child_for_byte(visible.start).is_some() {
+        loop {
+            let child = cursor.node();
+            if child.start_byte() >= visible.end {
+                break;
+            }
             collect_spans(child, visible, spans);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
     }
 }

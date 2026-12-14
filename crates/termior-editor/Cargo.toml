@@ -6,6 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+termior-store.workspace = true
+regex.workspace = true
 ropey = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

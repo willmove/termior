@@ -346,17 +346,9 @@ impl WorkspaceView {
         cx.notify();
     }
     pub(super) fn has_dirty_editor_under(&self, target: &Path, cx: &App) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.panes.values().any(|pane| match pane {
-                PaneContent::Editor(editor) => {
-                    let editor = editor.read(cx);
-                    editor.is_dirty()
-                        && editor
-                            .path()
-                            .is_some_and(|path| path == target || path.starts_with(target))
-                }
-                _ => false,
-            })
+        self.documents(cx).iter().any(|(_, _, editor)| {
+            let editor = editor.read(cx);
+            editor.is_dirty() && editor.path().is_some_and(|path| path.starts_with(target))
         })
     }
     pub(super) fn retarget_open_editors(
@@ -489,6 +481,13 @@ impl WorkspaceView {
             let _ = workspace.update(cx, |workspace, cx| {
                 if !confirmed {
                     workspace.command_message = Some(t!("ws.delete_canceled").to_string());
+                    cx.notify();
+                    return;
+                }
+                if workspace.has_dirty_editor_under(&path, cx)
+                    || workspace.explorer_tree.root().join(&relative) != path
+                {
+                    workspace.command_message = Some(t!("ws.save_before_delete").to_string());
                     cx.notify();
                     return;
                 }

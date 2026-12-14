@@ -1,8 +1,27 @@
 //! 关于页：版本、迁移状态与更新控件。
 
 use super::*;
+use termior_agent_host::{PlatformSandbox, SandboxBackend, SandboxCapability, TrustLevel};
 
 impl SettingsView {
+    pub(super) fn refresh_isolation(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view,cx|{
+            let report=cx.background_executor().spawn(async {PlatformSandbox.probe()}).await;
+            let _=view.update(cx,|v,cx|{
+                let level=|cap:SandboxCapability| match report.get(&cap) {
+                    Some(TrustLevel::Verified)=> t!("settings.about.verified"),
+                    Some(TrustLevel::Reported)=> t!("settings.about.reported"),
+                    Some(TrustLevel::Unsupported)=>t!("settings.about.unsupported"),
+                    _=>t!("settings.about.unknown"),
+                };
+                v.isolation=Some(tf!("settings.about.isolation_values","file"=>level(SandboxCapability::Filesystem),
+                  "net"=>level(SandboxCapability::Network),"creds"=>level(SandboxCapability::Credentials),
+                  "process"=>level(SandboxCapability::ProcessTree)));
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
         self.section(
             t!("settings.page.about"),
@@ -16,6 +35,20 @@ impl SettingsView {
                     ))
                     .into_any_element(),
                 self.update_controls(cx),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(tf!("settings.about.isolation","name"=>PlatformSandbox.name()))
+                    .child(
+                        div().text_color(crate::ui::muted(&self.palette)).child(
+                            self.isolation
+                                .clone()
+                                .unwrap_or_else(|| t!("settings.about.unknown")),
+                        ),
+                    )
+                    .into_any_element(),
                 div()
                     .text_sm()
                     .text_color(crate::ui::muted(&self.palette))

@@ -896,6 +896,7 @@ impl gpui::Render for WorkspaceView {
                 self.recompute_palette(cx);
             }
         }
+        self.observe_documents(cx);
         self.prepare_command_field(window, cx);
         self.process_agent_updates(window, cx);
         for action in std::mem::take(&mut self.pending_composer_actions) {
@@ -951,7 +952,11 @@ impl gpui::Render for WorkspaceView {
                     }));
                 Tab::new()
                     .debug_selector(move || format!("tab-header-{}", id.0))
-                    .label(SharedString::from(tab.title.clone()))
+                    .label(SharedString::from(if self.tab_dirty(id, cx) {
+                        format!("● {}", tab.title)
+                    } else {
+                        tab.title.clone()
+                    }))
                     .suffix(close)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_runtime(id, cx);
@@ -1767,6 +1772,9 @@ impl gpui::Render for WorkspaceView {
                 // Kit owns platform hit testing, drag, double click and window controls.
                 // Occlude the interactive groups and keep a dedicated drag gap.
                 TitleBar::new()
+                    .on_close_window(
+                        cx.listener(|this, _, window, cx| this.close_workspace(window, cx)),
+                    )
                     .h(px(WORKSPACE_HEADER_HEIGHT))
                     .bg(gpui_color(p.chrome))
                     // On macOS preserve Kit's native traffic-light and fullscreen insets.

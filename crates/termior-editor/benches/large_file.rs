@@ -20,6 +20,21 @@ fn large_file_benchmarks(criterion: &mut Criterion) {
         bench.iter(|| black_box(buffer.text_for_lines(middle..middle + 80)));
     });
 
+    let mut typing = EditorBuffer::new(&source);
+    typing
+        .set_cursor(typing.char_for_line_col(middle, 28))
+        .unwrap();
+    criterion.bench_function("editor/5mb_bounded_completion", |bench| {
+        bench.iter(|| black_box(typing.completion_context()));
+    });
+    criterion.bench_function("editor/5mb_edit_without_parse", |bench| {
+        bench.iter(|| {
+            typing.insert("0").unwrap();
+            typing.undo();
+            black_box(typing.take_pending_edits());
+        });
+    });
+
     criterion.bench_function("editor/5mb_incremental_parse_edit", |bench| {
         bench.iter_batched(
             || {

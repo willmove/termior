@@ -7872,9 +7872,11 @@ name = "termior-editor"
 version = "0.3.2"
 dependencies = [
  "criterion",
+ "regex",
  "ropey 1.6.1",
  "serde",
  "tempfile",
+ "termior-store",
  "thiserror 2.0.21",
  "tree-sitter",
  "tree-sitter-c",
@@ -8045,6 +8047,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "log",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

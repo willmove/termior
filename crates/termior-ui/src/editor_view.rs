@@ -18,7 +18,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use termior_ai::{InlineCompleter, InlineCompletionContext, InlineCompletionResult};
 use termior_editor::{
@@ -38,19 +41,90 @@ const COMPLETION_REQUEST_TIMEOUT_MS: u64 = 8_000;
 /// Reuse the application's grammar registry and the selected editor theme.
 /// No second grammar bundle or full-document copy is needed on each edit.
 struct Highlighter {
-    syntax: SyntaxDocument,
+    language: SyntaxLanguage,
+    syntax: Rc<RefCell<Option<SyntaxDocument>>>,
+    cancelled: Arc<AtomicBool>,
     theme: Rc<RefCell<EditorTheme>>,
 }
 
+impl Drop for Highlighter {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Highlighter {
-    fn parse(&mut self, text: &Rope, edits: &[BufferEdit]) {
-        self.syntax.reparse_chunks(edits, |byte| {
-            if byte >= text.len() {
-                return &[];
+    fn parse(
+        &mut self,
+        text: &Rope,
+        edits: Vec<BufferEdit>,
+        folding: bool,
+        cx: &mut Context<EditorState>,
+    ) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if self.language == SyntaxLanguage::PlainText {
+            return;
+        }
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancelled.clone();
+        let slot = self.syntax.clone();
+        // Only reuse a tree when this batch immediately follows its revision.
+        // During a burst an intervening cancelled job owns the old tree.
+        let prior = slot.borrow_mut().take();
+        let language = self.language;
+        let text = text.clone();
+        cx.spawn(async move |state, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(60))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let cancel = cancel.clone();
+                    async move {
+                        let stale = || cancel.load(Ordering::Relaxed);
+                        if stale() {
+                            return None;
+                        }
+                        let reset = prior.is_none();
+                        let mut syntax = prior.unwrap_or_else(|| SyntaxDocument::new(language, ""));
+                        syntax.reparse_cancellable(
+                            if reset { &[] } else { &edits },
+                            |byte| {
+                                if byte >= text.len() {
+                                    return &[];
+                                }
+                                let (chunk, start) = text.chunk(byte);
+                                &chunk.as_bytes()[byte - start..]
+                            },
+                            stale,
+                        );
+                        if stale() {
+                            return None;
+                        }
+                        let folds = if folding {
+                            syntax.fold_ranges()
+                        } else {
+                            vec![]
+                        };
+                        Some((syntax, folds))
+                    }
+                })
+                .await;
+            if let Some((syntax, folds)) = result.filter(|_| !cancel.load(Ordering::Relaxed)) {
+                *slot.borrow_mut() = Some(syntax);
+                let _ = state.update(cx, |state, cx| {
+                    state.apply_highlighter_fold_candidates(
+                        folds
+                            .into_iter()
+                            .map(|(a, b)| FoldRange::new(a, b))
+                            .collect(),
+                        cx,
+                    )
+                });
             }
-            let (chunk, start) = text.chunk(byte);
-            &chunk.as_bytes()[byte - start..]
-        });
+        })
+        .detach();
     }
 }
 
@@ -76,28 +150,33 @@ fn buffer_edit(edit: InputEdit) -> BufferEdit {
 
 impl InputHighlighter for Highlighter {
     fn language(&self) -> SharedString {
-        self.syntax.language().id().into()
+        self.language.id().into()
     }
     fn update(
         &mut self,
         edit: Option<InputEdit>,
         text: &Rope,
-        _: bool,
+        folding: bool,
         _: &mut Window,
-        _: &mut Context<EditorState>,
+        cx: &mut Context<EditorState>,
     ) {
-        self.parse(text, edit.map(buffer_edit).as_slice());
+        self.parse(
+            text,
+            edit.map(buffer_edit).into_iter().collect(),
+            folding,
+            cx,
+        );
     }
     fn update_batch(
         &mut self,
         edits: &[(InputEdit, Rope)],
-        _: bool,
+        folding: bool,
         _: &mut Window,
-        _: &mut Context<EditorState>,
+        cx: &mut Context<EditorState>,
     ) {
         if let Some((_, text)) = edits.last() {
             let changes: Vec<_> = edits.iter().map(|(edit, _)| buffer_edit(*edit)).collect();
-            self.parse(text, &changes);
+            self.parse(text, changes, folding, cx);
         }
     }
     fn styles(
@@ -112,7 +191,13 @@ impl InputHighlighter for Highlighter {
             color: Some(color_for_highlight(&theme, kind).into()),
             ..Default::default()
         };
-        for span in self.syntax.highlight_spans(range.clone()) {
+        for span in self
+            .syntax
+            .borrow()
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| s.highlight_spans(range.clone()))
+        {
             let start = span.byte_range.start.max(offset);
             let end = span.byte_range.end.min(range.end);
             if start >= end {
@@ -130,15 +215,19 @@ impl InputHighlighter for Highlighter {
         runs
     }
     fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
-        self.syntax
-            .fold_ranges()
-            .into_iter()
-            .map(|(start, end)| FoldRange::new(start, end))
-            .collect()
+        // Candidates arrive with the parsed revision.
+        Vec::new()
     }
 }
 
+mod files;
 pub struct EditorView {
+    loading: bool,
+    load_error: Option<String>,
+    saving: bool,
+    external_change: bool,
+    modified: Option<std::time::SystemTime>,
+    save_directory: Option<PathBuf>,
     buffer: EditorBuffer,
     language: SyntaxLanguage,
     state: Option<Entity<EditorState>>,
@@ -162,30 +251,11 @@ pub struct EditorView {
 impl EditorView {
     pub fn untitled(cx: &mut Context<Self>) -> Self {
         Self::from_buffer(
-            EditorBuffer::new(
-                "// Termior editor\n// Open a file from the Explorer or start typing.\n",
-            ),
-            SyntaxLanguage::Rust,
+            EditorBuffer::new(""),
+            SyntaxLanguage::PlainText,
             t!("editor.untitled").to_string(),
             cx,
         )
-    }
-
-    pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
-        let buffer = match EditorBuffer::open(path) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                log::warn!("failed to open {}: {error}", path.display());
-                return Self::untitled(cx);
-            }
-        };
-        let language = SyntaxLanguage::detect(path);
-        let title = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&t!("editor.fallback_title"))
-            .to_owned();
-        Self::from_buffer(buffer, language, title, cx)
     }
 
     fn from_buffer(
@@ -196,6 +266,12 @@ impl EditorView {
     ) -> Self {
         termior_ui_kit::init(cx);
         Self {
+            loading: false,
+            load_error: None,
+            saving: false,
+            external_change: false,
+            modified: None,
+            save_directory: None,
             buffer,
             language,
             title,
@@ -274,6 +350,7 @@ impl EditorView {
             .and_then(|name| name.to_str())
             .unwrap_or(&t!("editor.fallback_title"))
             .to_owned();
+        self.dismiss_completion();
         self.buffer.set_path(path);
     }
 
@@ -294,6 +371,12 @@ impl EditorView {
             self.find_on_open = true;
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer.insert(text).unwrap();
+        self.sync_model(cx);
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -330,12 +413,14 @@ impl EditorView {
         } else {
             modifiers.control
         };
+        if self.loading || self.load_error.is_some() || state.read(cx).is_composing() {
+            return;
+        }
         if primary && key == "s" {
-            if let Err(error) = self.buffer.save() {
-                log::warn!("save failed: {error}");
+            if !self.buffer.is_large() {
+                self.request_save(modifiers.shift, window, cx).detach();
             }
-            cx.notify();
-        } else if state.read(cx).is_composing() || state.read(cx).search_session().open {
+        } else if self.buffer.is_large() || state.read(cx).search_session().open {
             return;
         } else if primary && key == "z" {
             if modifiers.shift {
@@ -350,7 +435,12 @@ impl EditorView {
         } else if self.vim_enabled && (self.vim.mode() != VimMode::Insert || key == "escape") {
             let vim_key = if key == "escape" { "esc" } else { key };
             if let Some(command) = self.vim.feed(vim_key) {
-                self.execute_vim(command);
+                if matches!(&command, VimCommand::Execute(cmd) if matches!(cmd.trim(), "w" | "write" | "wq" | "x"))
+                {
+                    self.request_save(false, window, cx).detach();
+                } else {
+                    self.execute_vim(command);
+                }
             }
             self.sync_model(cx);
         } else if key == "escape" && self.ghost_text().is_some() {
@@ -392,7 +482,11 @@ impl EditorView {
         let state = self
             .state
             .get_or_insert_with(|| {
-                let language = self.language;
+                let language = if self.buffer.is_large() {
+                    SyntaxLanguage::PlainText
+                } else {
+                    self.language
+                };
                 let theme = self.theme.clone();
                 let state = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
@@ -400,12 +494,14 @@ impl EditorView {
                         .line_number(true)
                         .soft_wrap(false)
                         .smart_indent(true)
-                        .folding(true)
+                        .folding(!self.buffer.is_large())
                         .default_value(self.buffer.text());
                     state.set_highlighter_factory(
                         Rc::new(move |_| {
                             Some(Box::new(Highlighter {
-                                syntax: SyntaxDocument::new(language, ""),
+                                language,
+                                syntax: Rc::default(),
+                                cancelled: Arc::default(),
                                 theme: theme.clone(),
                             }))
                         }),
@@ -500,6 +596,7 @@ impl EditorView {
             return;
         }
         let revision = self.buffer.revision();
+        let path = self.buffer.path().map(Path::to_owned);
         if !self.completion.request(revision) {
             self.pending_completion = None;
             return;
@@ -513,19 +610,17 @@ impl EditorView {
             // even when the cursor is deep inside a large file.
             let Ok(Some(context)) = editor.update(cx, |editor, _| {
                 let buffer = &editor.buffer;
-                if buffer.revision() != revision {
+                if buffer.revision() != revision
+                    || buffer.path() != path.as_deref()
+                    || buffer.selection().is_some()
+                    || editor.external_change
+                {
                     return None;
                 }
-                let cursor = buffer.cursor().char_index;
+                let (prefix, suffix) = buffer.completion_context();
                 Some(InlineCompletionContext {
-                    prefix: buffer
-                        .rope()
-                        .slice(cursor.saturating_sub(8192)..cursor)
-                        .to_string(),
-                    suffix: buffer
-                        .rope()
-                        .slice(cursor..(cursor + 2048).min(buffer.len_chars()))
-                        .to_string(),
+                    prefix,
+                    suffix,
                     language: Some(editor.language.id().to_owned()),
                     path: buffer.path().and_then(Path::to_str).map(str::to_owned),
                 })
@@ -533,6 +628,24 @@ impl EditorView {
                 return;
             };
             // 超时静默降级：把请求与一个超时 future 赛跑，先就绪者胜出（FR-EDIT-05）。
+            if let Some(path) = path {
+                let allowed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let allowed = |p: &Path| {
+                            termior_security::check_path(
+                                &p.to_string_lossy(),
+                                termior_security::Direction::Read,
+                            )
+                            .is_none()
+                        };
+                        allowed(&path) && path.canonicalize().is_ok_and(|p| allowed(&p))
+                    })
+                    .await;
+                if !allowed {
+                    return;
+                }
+            }
             let request = completer.complete(&context);
             futures::pin_mut!(request);
             let timeout = cx
@@ -662,15 +775,7 @@ impl EditorView {
                         .set_cursor(position.min(self.buffer.len_chars()));
                 }
             }
-            VimCommand::Execute(command) => match command.trim() {
-                "w" | "write" | "wq" | "x" => {
-                    if let Err(error) = self.buffer.save() {
-                        // 保存失败必须可见（与 Cmd+S 路径一致）：记日志。
-                        log::warn!("vim :w save failed: {error}");
-                    }
-                }
-                _ => {}
-            },
+            VimCommand::Execute(_) => {}
             VimCommand::Cancel => {
                 self.visual_anchor = None;
                 self.buffer.clear_selection();
@@ -745,6 +850,19 @@ impl Focusable for EditorView {
 impl gpui::Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::ui::palette(cx);
+        if self.loading || self.load_error.is_some() {
+            return div()
+                .size_full()
+                .p_4()
+                .bg(crate::ui::color(p.background))
+                .text_color(crate::ui::color(p.foreground))
+                .child(
+                    self.load_error
+                        .clone()
+                        .unwrap_or_else(|| t!("editor.loading").to_string()),
+                )
+                .into_any_element();
+        }
         let state = self.editor(window, cx);
         let theme = self.theme.borrow();
         let ghost = self.ghost_text().and_then(|text| {
@@ -788,19 +906,58 @@ impl gpui::Render for EditorView {
             .capture_key_down(cx.listener(Self::handle_key_down))
             .bg(parse_hex(&theme.background))
             .text_color(parse_hex(&theme.foreground))
+            .flex()
+            .flex_col()
+            .when(self.external_change || self.buffer.is_large(), |el| {
+                el.child(
+                    gpui::component::h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(crate::ui::color(p.overlay))
+                        .text_color(crate::ui::color(p.foreground))
+                        .text_sm()
+                        .child(if self.buffer.is_large() {
+                            t!("editor.large")
+                        } else {
+                            t!("editor.changed")
+                        })
+                        .when(!self.buffer.is_large(), |bar| {
+                            bar.child(
+                                crate::ui::button(
+                                    "save-copy",
+                                    t!("editor.save_as"),
+                                    crate::ui::ButtonKind::Ghost,
+                                    &p,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.request_save(true, window, cx).detach()
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
             .child(
-                Editor::new(&state)
-                    .appearance(false)
-                    .bordered(false)
-                    .readonly(self.vim_enabled && self.vim.mode() != VimMode::Insert)
-                    .font_family(crate::monospace_font::default_family())
-                    .text_sm()
-                    .bg(parse_hex(&theme.background))
-                    .text_color(parse_hex(&theme.foreground))
-                    .size_full(),
+                div().flex_1().min_h_0().child(
+                    Editor::new(&state)
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(
+                            self.buffer.is_large()
+                                || (self.vim_enabled && self.vim.mode() != VimMode::Insert),
+                        )
+                        .font_family(crate::monospace_font::default_family())
+                        .text_sm()
+                        .bg(parse_hex(&theme.background))
+                        .text_color(parse_hex(&theme.foreground))
+                        .size_full(),
+                ),
             )
             .children(ghost)
             .children(vim_status)
+            .into_any_element()
     }
 }
 
@@ -853,8 +1010,71 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn edits_selection_and_undo_keep_kit_and_workspace_in_sync(cx: &mut gpui::TestAppContext) {
+    fn large_rust_edits_render_before_parser_debounce(cx: &mut gpui::TestAppContext) {
+        let line = "pub fn value() -> usize { 123456789 } // payload\n";
+        let source = line.repeat(5 * 1024 * 1024 / line.len() + 1);
+        let buffer = EditorBuffer::new(&source);
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(buffer, SyntaxLanguage::Rust, "demo.rs".into(), cx)
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let mut elapsed = vec![];
+        for _ in 0..32 {
+            vcx.update(|window, cx| {
+                let state = editor.read(cx).state.clone().unwrap();
+                let start = std::time::Instant::now();
+                state.update(cx, |s, cx| s.replace("0", window, cx));
+                window.draw(cx).clear(cx);
+                elapsed.push(start.elapsed());
+            });
+        }
+        elapsed.sort_unstable();
+        println!(
+            "Kit 5 MiB simulated edit through draw p95 {:?}",
+            elapsed[30]
+        );
+        vcx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).buffer.rope().slice(..32).to_string(),
+                "0".repeat(32)
+            );
+            assert_eq!(editor.read(cx).revision(), 32);
+        });
+    }
+
+    #[gpui::test]
+    fn save_untitled_uses_picker_and_preserves_mixed_text(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("中文.rs");
         let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::untitled(cx));
+        vcx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.insert_for_test("中\t文e\u{301}😀", cx);
+                e.request_save(false, window, cx).detach();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_new_path_selection(|_| Some(path.clone()));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "中\t文e\u{301}😀");
+        vcx.update(|_, cx| {
+            let e = editor.read(cx);
+            assert_eq!(e.path(), Some(path.as_path()));
+            assert!(!e.is_dirty());
+            assert_eq!(e.language, SyntaxLanguage::Rust);
+        });
+    }
+
+    #[gpui::test]
+    fn edits_selection_and_undo_keep_kit_and_workspace_in_sync(cx: &mut gpui::TestAppContext) {
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(
+                EditorBuffer::new("// Termior\n// test\n"),
+                SyntaxLanguage::Rust,
+                "test".into(),
+                cx,
+            )
+        });
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let state = editor.read(cx).state.clone().unwrap();
@@ -889,6 +1109,7 @@ mod tests {
         let original = "abc\r\n中文\r\n";
         std::fs::write(&path, original).unwrap();
         let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::open(&path, cx));
+        vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let state = editor.read(cx).state.clone().unwrap();
@@ -913,7 +1134,14 @@ mod tests {
 
     #[gpui::test]
     fn ime_anchor_tracks_editor_cursor_line(cx: &mut gpui::TestAppContext) {
-        let (editor, vcx) = cx.add_window_view(|_, cx| EditorView::untitled(cx));
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(
+                EditorBuffer::new("// Termior\n// test\n"),
+                SyntaxLanguage::Rust,
+                "test".into(),
+                cx,
+            )
+        });
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let state = editor.read(cx).state.clone().unwrap();

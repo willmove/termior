@@ -184,27 +184,28 @@ impl WorkspaceView {
             );
             return;
         }
-        let Some(tab_id) = self.model.active else {
-            return;
-        };
-        let Ok(Some(pane_id)) = self.model.close_active_pane_or_tab() else {
-            return;
-        };
-        self.remove_terminal_agent(tab_id, pane_id);
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            tab.panes.remove(&pane_id);
-        }
-        if !self.remote_runtime_connected(tab_id, cx) {
-            self.close_remote_explorer(tab_id);
-        }
-        self.focus_active_pane(window, cx);
-        cx.notify();
+        self.close_active(window, cx);
     }
     fn close_other_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_chrome_menus();
         let Some(tab_id) = self.model.active else {
             return;
         };
+        let Some(tab) = self.model.tab(tab_id) else {
+            return;
+        };
+        self.guard_close(
+            documents::Close::Others(tab_id, tab.layout.focused),
+            window,
+            cx,
+        );
+    }
+    pub(super) fn finish_close_others(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(removed) = self.model.close_other_panes() else {
             return;
         };
@@ -237,6 +238,14 @@ impl WorkspaceView {
     }
     /// 关闭指定标签页(标签栏 ✕ 按钮/中键点击),不要求它是活动标签。
     pub(super) fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard_close(documents::Close::Tab(id), window, cx);
+    }
+    pub(super) fn finish_close_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.model.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
@@ -273,7 +282,21 @@ impl WorkspaceView {
         cx.notify();
     }
     pub(super) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.model.active else { return };
+        let Some(tab) = self.model.active_tab() else {
+            return;
+        };
+        self.guard_close(
+            documents::Close::Pane(tab.id, tab.layout.focused),
+            window,
+            cx,
+        );
+    }
+    pub(super) fn finish_close_active(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane_ids = self
             .tabs
             .iter()

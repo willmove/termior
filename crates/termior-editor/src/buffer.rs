@@ -57,6 +57,8 @@ pub struct ViewportText {
 
 #[derive(Debug, Clone)]
 struct EditRecord {
+    before_id: u64,
+    after_id: u64,
     range_before: Range<usize>,
     removed: String,
     inserted: String,
@@ -76,7 +78,10 @@ pub struct EditorBuffer {
     redo: Vec<EditRecord>,
     pending_edits: Vec<BufferEdit>,
     revision: u64,
-    saved_revision: u64,
+    // Revisions increase even on undo. State IDs can return to a save point.
+    state_id: u64,
+    saved_id: u64,
+    baseline: Option<Rope>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,10 +92,39 @@ pub enum EditError {
         end: usize,
         len: usize,
     },
+    #[error("Expected a UTF-8 text file up to 50 MiB")]
+    Unsupported,
     #[error("buffer has no file path")]
     NoPath,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+pub const MAX_OPEN_BYTES: u64 = 50 * 1024 * 1024;
+pub const READ_ONLY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Immutable copy-on-write snapshot. The editor can keep accepting input
+/// while the worker materializes the text, flushes and publishes the file.
+pub struct DocumentSave {
+    path: PathBuf,
+    text: Rope,
+    state_id: u64,
+    baseline: Option<Rope>,
+}
+
+impl DocumentSave {
+    pub fn write(&self) -> Result<(), EditError> {
+        termior_store::atomic::write_document(
+            &self.path,
+            self.baseline
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref()
+                .map(str::as_bytes),
+            self.text.to_string().as_bytes(),
+        )?;
+        Ok(())
+    }
 }
 
 impl EditorBuffer {
@@ -104,15 +138,28 @@ impl EditorBuffer {
             redo: Vec::new(),
             pending_edits: Vec::new(),
             revision: 0,
-            saved_revision: 0,
+            state_id: 0,
+            saved_id: 0,
+            baseline: None,
         }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EditError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_OPEN_BYTES {
+            return Err(EditError::Unsupported);
+        }
+        let mut text = String::new();
+        file.take(MAX_OPEN_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_OPEN_BYTES || text.contains('\0') {
+            return Err(EditError::Unsupported);
+        }
         let mut buffer = Self::new(&text);
         buffer.path = Some(path.to_path_buf());
+        buffer.baseline = Some(buffer.rope.clone());
         Ok(buffer)
     }
 
@@ -174,7 +221,7 @@ impl EditorBuffer {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.state_id != self.saved_id
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -232,6 +279,8 @@ impl EditorBuffer {
         self.cursor.char_index = range.start + inserted_chars;
         self.selection = None;
         self.undo.push(EditRecord {
+            before_id: self.state_id,
+            after_id: self.revision + 1,
             range_before: range,
             removed,
             inserted: text.to_owned(),
@@ -240,6 +289,7 @@ impl EditorBuffer {
             selection_before: before_selection,
             selection_after: self.selection,
         });
+        self.state_id = self.revision + 1;
         self.redo.clear();
         self.pending_edits.push(syntax_edit);
         self.revision = self.revision.saturating_add(1);
@@ -257,6 +307,7 @@ impl EditorBuffer {
         self.rope.insert(edit.range_before.start, &edit.removed);
         self.cursor = edit.cursor_before;
         self.selection = edit.selection_before;
+        self.state_id = edit.before_id;
         self.redo.push(edit);
         self.pending_edits.push(syntax_edit);
         self.revision = self.revision.saturating_add(1);
@@ -274,6 +325,7 @@ impl EditorBuffer {
         self.rope.insert(edit.range_before.start, &edit.inserted);
         self.cursor = edit.cursor_after;
         self.selection = edit.selection_after;
+        self.state_id = edit.after_id;
         self.undo.push(edit);
         self.pending_edits.push(syntax_edit);
         self.revision = self.revision.saturating_add(1);
@@ -286,47 +338,81 @@ impl EditorBuffer {
     }
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.text())?;
-        self.path = Some(path.to_path_buf());
-        self.saved_revision = self.revision;
+        let save = self.prepare_save(path.as_ref().to_owned());
+        save.write()?;
+        self.finish_save(save);
         Ok(())
+    }
+
+    pub fn prepare_save(&self, path: PathBuf) -> DocumentSave {
+        let baseline = if self.path() == Some(&path) {
+            self.baseline.clone()
+        } else {
+            None
+        };
+        DocumentSave {
+            path,
+            text: self.rope.clone(),
+            state_id: self.state_id,
+            baseline,
+        }
+    }
+
+    pub fn finish_save(&mut self, saved: DocumentSave) {
+        self.path = Some(saved.path);
+        self.baseline = Some(saved.text);
+        self.saved_id = saved.state_id;
+    }
+
+    pub fn is_large(&self) -> bool {
+        self.baseline
+            .as_ref()
+            .is_some_and(|r| r.len_bytes() > READ_ONLY_BYTES)
+    }
+
+    pub fn reload_if_clean(&mut self, mut other: Self) -> bool {
+        if self.is_dirty()
+            || other.path != self.path
+            || (self.baseline.is_some() && self.rope == other.rope)
+        {
+            return false;
+        }
+        other.cursor.char_index = self.cursor.char_index.min(other.len_chars());
+        other.revision = self.revision.saturating_add(1);
+        *self = other;
+        true
+    }
+
+    pub fn completion_context(&self) -> (String, String) {
+        let cursor = self.cursor.char_index;
+        (
+            self.rope
+                .slice(cursor.saturating_sub(4000)..cursor)
+                .to_string(),
+            self.rope
+                .slice(cursor..(cursor + 2000).min(self.len_chars()))
+                .to_string(),
+        )
     }
 
     pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
         if query.is_empty() {
             return Vec::new();
         }
-        let haystack = self.text();
-        let (search_haystack, needle) = if case_sensitive {
-            (haystack.clone(), query.to_owned())
-        } else {
-            (haystack.to_lowercase(), query.to_lowercase())
+        let Ok(needle) = regex::RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(!case_sensitive)
+            .build()
+        else {
+            return Vec::new();
         };
-        let mut matches = Vec::new();
-        let mut byte_start = 0;
-        while let Some(offset) = search_haystack[byte_start..].find(&needle) {
-            let start_byte = byte_start + offset;
-            let end_byte = start_byte + needle.len();
-            // Lowercasing can change byte length for a few Unicode characters. Validate boundaries
-            // against the original; CJK and ASCII (our primary cases) retain offsets.
-            if haystack.is_char_boundary(start_byte) && haystack.is_char_boundary(end_byte) {
-                let start = haystack[..start_byte].chars().count();
-                let end = haystack[..end_byte].chars().count();
-                matches.push(SearchMatch {
-                    char_range: start..end,
-                    line: self.rope.char_to_line(start),
-                });
-            }
-            byte_start = end_byte.max(start_byte + 1);
-            if byte_start >= search_haystack.len() {
-                break;
-            }
-        }
-        matches
+        let text = self.text();
+        needle
+            .find_iter(&text)
+            .map(|hit| SearchMatch {
+                char_range: self.rope.byte_to_char(hit.start())..self.rope.byte_to_char(hit.end()),
+                line: self.rope.byte_to_line(hit.start()),
+            })
+            .collect()
     }
 
     pub fn line_col_for_char(&self, char_index: usize) -> Result<(usize, usize), EditError> {
@@ -439,6 +525,86 @@ mod tests {
         b.save_as(&path).unwrap();
         assert!(!b.is_dirty());
         assert_eq!(EditorBuffer::open(&path).unwrap().text(), "ab");
+    }
+
+    #[test]
+    fn conflict_or_failed_save_never_changes_user_or_disk_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.rs");
+        std::fs::write(&path, "before").unwrap();
+        let mut editor = EditorBuffer::open(&path).unwrap();
+        editor.insert("中文").unwrap();
+        let intent = editor.prepare_save(path.clone());
+        std::fs::write(&path, "agent").unwrap();
+        assert!(intent.write().is_err());
+        assert!(editor.save().is_err());
+        assert!(editor.save_as(dir.path()).is_err());
+        assert_eq!(editor.path(), Some(path.as_path()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "agent");
+        assert!(editor.is_dirty());
+        assert!(!editor.reload_if_clean(EditorBuffer::open(&path).unwrap()));
+        let copy = dir.path().join("copy");
+        editor.save_as(&copy).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "中文before");
+        editor.insert("x").unwrap();
+        assert!(editor.undo());
+        assert!(!editor.is_dirty());
+        std::fs::write(&copy, "new").unwrap();
+        assert!(editor.reload_if_clean(EditorBuffer::open(&copy).unwrap()));
+        assert_eq!(editor.text(), "new");
+    }
+
+    #[test]
+    fn read_only_and_late_save_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let mut b = EditorBuffer::new("a");
+        let pending = b.prepare_save(path.clone());
+        b.insert("x").unwrap();
+        pending.write().unwrap();
+        b.finish_save(pending);
+        assert!(b.is_dirty());
+        let old = path.metadata().unwrap().permissions();
+        let mut locked = old.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&path, locked).unwrap();
+        assert!(b.save().is_err());
+        std::fs::set_permissions(&path, old).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a");
+    }
+
+    #[test]
+    fn search_and_completion_keep_original_unicode_offsets() {
+        let mut b = EditorBuffer::new("İ 中hello");
+        assert_eq!(b.search("HELLO", false)[0].char_range, 3..8);
+        b = EditorBuffer::new(&"😀".repeat(10000));
+        b.set_cursor(5000).unwrap();
+        let (left, right) = b.completion_context();
+        assert_eq!((left.chars().count(), right.chars().count()), (4000, 2000));
+    }
+
+    #[test]
+    fn five_mib_keystroke_and_completion_samples() {
+        let mut b = EditorBuffer::new(&"const 名称 = 123;\n".repeat(270_000));
+        assert!(b.rope().len_bytes() >= 5 * 1024 * 1024);
+        b.set_cursor(b.len_chars() / 2).unwrap();
+        let mut edits = Vec::new();
+        let mut prep = Vec::new();
+        for _ in 0..1000 {
+            let t = std::time::Instant::now();
+            b.insert("0").unwrap();
+            edits.push(t.elapsed());
+            let t = std::time::Instant::now();
+            std::hint::black_box(b.completion_context());
+            prep.push(t.elapsed());
+        }
+        edits.sort_unstable();
+        prep.sort_unstable();
+        println!(
+            "5 MiB, 1000 samples: rope edit p95 {:?}, completion prep p95 {:?}",
+            edits[949], prep[949]
+        );
+        assert_eq!(b.take_pending_edits().len(), 1000);
     }
 
     #[test]
