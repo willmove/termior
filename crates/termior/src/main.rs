@@ -119,6 +119,10 @@ fn main() {
                 workspace.update(cx, |workspace, cx| {
                     workspace.restore_or_create_runtime(window, cx);
                     workspace.start_background_services(cx);
+                    #[cfg(feature = "visual-smoke")]
+                    if let Some(dir) = std::env::var_os("TERMIOR_VISUAL_SMOKE") {
+                        workspace.visual_smoke(PathBuf::from(dir), window, cx);
+                    }
                     if markdown_preview_smoke_test {
                         workspace.start_markdown_preview_smoke(window, cx);
                     }

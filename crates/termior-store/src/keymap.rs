@@ -155,6 +155,26 @@ pub struct UserKeyBinding {
     pub key: String,
 }
 
+impl UserKeyBinding {
+    pub fn display(&self, platform: Platform) -> String {
+        let mut parts = Vec::new();
+        parts.push(if self.primary && platform == Platform::Mac {
+            "Cmd"
+        } else {
+            "Ctrl"
+        });
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        let key = self.key.to_ascii_uppercase();
+        parts.push(&key);
+        parts.join("+")
+    }
+}
+
 impl From<&KeyBinding> for UserKeyBinding {
     fn from(binding: &KeyBinding) -> Self {
         Self {

@@ -151,6 +151,8 @@ pub struct ComposerDockToggle;
 #[derive(Debug, Clone)]
 pub struct ComposerCollapse;
 
+pub struct ConfigureModels;
+
 /// `/` 命令面板选中了应用级动作（FR-AGENT-05），由 WorkspaceView 按快捷键同一路径执行。
 #[derive(Debug, Clone, Copy)]
 pub struct ComposerAppAction(pub KeyAction);
@@ -257,6 +259,7 @@ pub struct ComposerView {
     /// 当前会话选定的模型；`None` 跟随 Agent 默认模型。随会话持久化。
     model_choice: Option<SessionModel>,
     model_menu_open: bool,
+    show_environment: bool,
     /// 打开模型菜单时探测的各 profile 凭据可用性（与 `model_settings.profiles` 对齐）。
     model_menu_ready: Vec<bool>,
     /// 会话消息的文本选取：本帧已绘制的文本段、当前选区与是否正在拖选。
@@ -297,6 +300,7 @@ impl EventEmitter<AgentStatus> for ComposerView {}
 impl EventEmitter<EditReviewRequested> for ComposerView {}
 impl EventEmitter<GitReviewRequested> for ComposerView {}
 impl EventEmitter<ComposerDockToggle> for ComposerView {}
+impl EventEmitter<ConfigureModels> for ComposerView {}
 impl EventEmitter<ComposerCollapse> for ComposerView {}
 impl EventEmitter<ComposerAppAction> for ComposerView {}
 impl EventEmitter<ComposerLaunchCliAgent> for ComposerView {}

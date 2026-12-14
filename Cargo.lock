@@ -7775,7 +7775,7 @@ dependencies = [
 
 [[package]]
 name = "termior"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "gpui-kit",
@@ -7792,7 +7792,7 @@ dependencies = [
 
 [[package]]
 name = "termior-agent-host"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -7815,7 +7815,7 @@ dependencies = [
 
 [[package]]
 name = "termior-ai"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -7844,7 +7844,7 @@ dependencies = [
 
 [[package]]
 name = "termior-bench"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "criterion",
@@ -7860,7 +7860,7 @@ dependencies = [
 
 [[package]]
 name = "termior-diff"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "similar 3.3.0",
@@ -7869,7 +7869,7 @@ dependencies = [
 
 [[package]]
 name = "termior-editor"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "regex",
@@ -7895,7 +7895,7 @@ dependencies = [
 
 [[package]]
 name = "termior-explorer"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -7910,7 +7910,7 @@ dependencies = [
 
 [[package]]
 name = "termior-explorer-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "globset",
  "nucleo-matcher",
@@ -7918,7 +7918,7 @@ dependencies = [
 
 [[package]]
 name = "termior-hooks"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "dirs 7.0.0",
  "serde",
@@ -7931,7 +7931,7 @@ dependencies = [
 
 [[package]]
 name = "termior-i18n"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -7939,7 +7939,7 @@ dependencies = [
 
 [[package]]
 name = "termior-platform"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "hex",
  "reqwest",
@@ -7954,7 +7954,7 @@ dependencies = [
 
 [[package]]
 name = "termior-preview"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "pulldown-cmark",
  "regex",
@@ -7965,14 +7965,14 @@ dependencies = [
 
 [[package]]
 name = "termior-security"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "termior-ssh"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "futures",
  "hex",
@@ -7990,7 +7990,7 @@ dependencies = [
 
 [[package]]
 name = "termior-store"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "dirs 7.0.0",
  "hex",
@@ -8003,7 +8003,7 @@ dependencies = [
 
 [[package]]
 name = "termior-terminal"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "futures",
@@ -8021,7 +8021,7 @@ dependencies = [
 
 [[package]]
 name = "termior-terminal-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "memchr",
  "regex",
@@ -8032,7 +8032,7 @@ dependencies = [
 
 [[package]]
 name = "termior-theme"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8041,7 +8041,7 @@ dependencies = [
 
 [[package]]
 name = "termior-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "futures",
@@ -8076,7 +8076,7 @@ dependencies = [
 
 [[package]]
 name = "termior-ui-kit"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "gpui-kit",
  "serde",
@@ -8088,7 +8088,7 @@ dependencies = [
 
 [[package]]
 name = "termior-vcs"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "git2",
  "serde",

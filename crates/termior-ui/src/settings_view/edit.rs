@@ -8,14 +8,14 @@ impl SettingsView {
     pub(super) fn prepare_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use EditField::*;
         let fields: &[EditField] = match self.page {
-            SettingsPage::General => &[
+            SettingsPage::General => &[Instructions],
+            SettingsPage::Terminal => &[
                 FontFamily,
                 FontSize,
                 LineHeight,
                 LetterSpacing,
                 Scrollback,
                 ShellPath,
-                Instructions,
             ],
             SettingsPage::Models => &[AddModel, BaseUrl, ApiKey],
             SettingsPage::Themes => &[BackgroundOpacity, BackgroundBlur],
@@ -175,7 +175,8 @@ impl SettingsView {
             return;
         };
         let value = self.draft.trim().to_owned();
-        let result: Result<(), String> = match field {
+        let previous = self.settings.terminal.clone();
+        let mut result: Result<(), String> = match field {
             EditField::FontFamily => {
                 if !value.is_empty() {
                     self.settings.terminal.font_family = value;
@@ -288,6 +289,21 @@ impl SettingsView {
                 .map(|bytes| self.settings.agent_retention.max_disk_bytes = bytes)
                 .ok_or_else(|| "retention capacity out of range".to_owned()),
         };
+        // Invalid drafts must not block later changes on other pages.
+        if result.is_ok()
+            && matches!(
+                field,
+                EditField::FontSize
+                    | EditField::LetterSpacing
+                    | EditField::LineHeight
+                    | EditField::Scrollback
+            )
+        {
+            if let Err(error) = self.settings.validate() {
+                self.settings.terminal = previous;
+                result = Err(error.to_string());
+            }
+        }
         match result {
             Err(error) => {
                 self.status = tf!("settings.status.invalid_value", "error" => error).to_string()
@@ -379,8 +395,9 @@ impl SettingsView {
         label: impl Into<SharedString>,
         description: impl Into<SharedString>,
         field: EditField,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        use gpui::component::Disableable as _;
         let label = label.into();
         let input = match self.inputs.get(&field) {
             Some(AnyInputState::Input(state)) => Input::new(state)
@@ -392,15 +409,73 @@ impl SettingsView {
                 .into_any_element(),
             _ => return div().into_any_element(),
         };
-        gpui::component::v_flex()
+        let labels = gpui::component::v_flex()
+            .min_w_0()
             .gap_1()
-            .child(gpui::component::label::Label::new(label).text_sm())
+            .child(
+                gpui::component::label::Label::new(label)
+                    .id(SharedString::from(format!("field-label-{field:?}")))
+                    .text_sm(),
+            )
             .child(
                 gpui::component::label::Label::new(description)
+                    .id(SharedString::from(format!("field-help-{field:?}")))
                     .text_xs()
                     .text_color(crate::ui::muted(&self.palette)),
-            )
-            .child(input)
-            .into_any_element()
+            );
+        if matches!(
+            field,
+            EditField::FontSize
+                | EditField::LineHeight
+                | EditField::LetterSpacing
+                | EditField::Scrollback
+        ) {
+            let buttons = field == EditField::FontSize;
+            let p = &self.palette;
+            let size = self.settings.terminal.font_size;
+            let controls = gpui::component::h_flex()
+                .w(px(156.))
+                .gap_1()
+                .flex_none()
+                .when(buttons, |row| {
+                    row.child(
+                        crate::ui::icon_button(
+                            "font-smaller",
+                            termior_ui_kit::Icon::WindowMinimize,
+                            t!("settings.terminal.smaller"),
+                            p,
+                        )
+                        .disabled(size <= 8)
+                        .on_click(cx.listener(|this, _, _, cx| this.adjust_size(-1, cx))),
+                    )
+                })
+                .child(div().flex_1().min_w_0().child(input))
+                .when(buttons, |row| {
+                    row.child(
+                        crate::ui::icon_button(
+                            "font-larger",
+                            termior_ui_kit::Icon::Plus,
+                            t!("settings.terminal.larger"),
+                            p,
+                        )
+                        .disabled(size >= 32)
+                        .on_click(cx.listener(|this, _, _, cx| this.adjust_size(1, cx))),
+                    )
+                });
+            gpui::component::h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .child(labels.flex_1())
+                .child(controls)
+                .into_any_element()
+        } else {
+            gpui::component::v_flex()
+                .w_full()
+                .gap_1()
+                .child(labels)
+                .child(input)
+                .into_any_element()
+        }
     }
 }

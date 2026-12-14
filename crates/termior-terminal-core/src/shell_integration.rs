@@ -105,8 +105,9 @@ export TERMior_HOSTNAME=\"${{TERMior_HOSTNAME:-$HOST}}\"
 # Report cwd on each prompt (precmd) and emit prompt-start mark.
 autoload -Uz add-zsh-hook
 __termior_precmd() {{
+    local __termior_status=$?
     __termior_osc7
-    __termior_mark_exit \"$?\"
+    __termior_mark_exit \"$__termior_status\"
     __termior_mark_prompt
 }}
 __termior_preexec() {{
@@ -147,24 +148,32 @@ export TERMior_HOSTNAME=\"${{TERMior_HOSTNAME:-$HOSTNAME}}\"
 {osc7}
 {osc133}
 
-# Bash reports cwd via PROMPT_COMMAND (array form supported).
+# Capture $? before OSC 7 or a user prompt hook can overwrite it.
 __termior_prompt_cmd() {{
+    local __termior_status=$?
+    __termior_ready=0
     __termior_osc7
-    __termior_mark_exit \"$?\"
+    __termior_mark_exit \"$__termior_status\"
     __termior_mark_prompt
-    __termior_mark_input
+    return \"$__termior_status\"
 }}
-if [[ \"${{PROMPT_COMMAND:-}}\" == *\"__termior_prompt_cmd\"* ]]; then
-    :
-else
-    if [[ -n \"${{PROMPT_COMMAND:-}}\" ]]; then
-        PROMPT_COMMAND=\"__termior_prompt_cmd; $PROMPT_COMMAND\"
+__termior_prompt_ready() {{
+    __termior_mark_input
+    __termior_ready=1
+}}
+if [[ \"${{PROMPT_COMMAND[*]:-}}\" != *\"__termior_prompt_cmd\"* ]]; then
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        PROMPT_COMMAND=(__termior_prompt_cmd \"${{PROMPT_COMMAND[@]}}\" __termior_prompt_ready)
     else
-        PROMPT_COMMAND=\"__termior_prompt_cmd\"
+        PROMPT_COMMAND=\"__termior_prompt_cmd
+${{PROMPT_COMMAND:-}}
+__termior_prompt_ready\"
     fi
 fi
-# Emit command-start mark before executing user command.
-trap '__termior_mark_cmd \"$BASH_COMMAND\"' DEBUG
+# Only mark the first command after a prompt. DEBUG also fires for
+# PROMPT_COMMAND itself and for each additional command in a pipeline.
+__termior_ready=0
+trap 'if [[ $__termior_ready == 1 && $BASH_COMMAND != __termior_prompt_cmd ]]; then __termior_ready=0; __termior_mark_cmd \"$BASH_COMMAND\"; fi' DEBUG
 ",
         osc7 = osc7(),
         osc133 = osc133_prompt(),
@@ -502,6 +511,8 @@ mod tests {
 (( ${+functions[__termior_highlight]} )) || exit 13
 (( ${precmd_functions[(Ie)__termior_precmd]} )) || exit 14
 (( ${preexec_functions[(Ie)__termior_preexec]} )) || exit 15
+marker=$(false; __termior_precmd)
+[[ $marker == *$'\e]133;D;1\a'* ]] || exit 16
 "#
         ));
         assert!(output.status.success(), "{output:?}");
@@ -610,6 +621,50 @@ __termior_highlight
         let rc = s.files[0].1.as_str();
         assert!(rc.contains("PROMPT_COMMAND"));
         assert!(rc.contains("133"));
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "set TERMIOR_TEST_BASH to the Git Bash executable")]
+    fn bash_reports_the_real_exit_code_without_recording_prompt_hooks() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let bash = std::env::var_os("TERMIOR_TEST_BASH").unwrap_or_else(|| "bash".into());
+        let mut child = Command::new(bash)
+            .args(["--noprofile", "--norc", "-i"])
+            .env("HOME", "/nonexistent/termior-shell-test")
+            .env("HISTFILE", "/dev/null")
+            .env("TERM", "dumb")
+            .env("PS1", "")
+            .env_remove("PROMPT_COMMAND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start interactive Bash");
+        let script = &bash_snippets().files[0].1;
+        writeln!(
+            child.stdin.take().unwrap(),
+            "PROMPT_COMMAND='printf \"[old:%s]\" \"$?\"'\n{script}\nfalse\ntrue\nbash -c 'exit 7'\nexit 0"
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let marks: Vec<_> = stdout
+            .split("\x1b]133;C;")
+            .skip(1)
+            .map(|s| s.split_once('\x07').unwrap())
+            .collect();
+        assert_eq!(marks.len(), 4, "{stdout:?}");
+        for ((cmd, rest), (expected, code)) in
+            marks
+                .iter()
+                .zip([("false", 1), ("true", 0), ("bash -c 'exit 7'", 7)])
+        {
+            assert_eq!(*cmd, expected);
+            assert!(rest.contains(&format!("\x1b]133;D;{code}\x07")), "{rest:?}");
+            assert!(rest.contains(&format!("[old:{code}]")), "{rest:?}");
+        }
     }
 
     #[test]

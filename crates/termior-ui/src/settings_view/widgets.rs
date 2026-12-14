@@ -43,7 +43,7 @@ impl SettingsView {
     ) -> gpui::component::button::Button {
         crate::ui::button(id, label, crate::ui::ButtonKind::Subtle, p)
             .px_3()
-            .py_2()
+            .h(px(30.))
             .text_sm()
     }
 
@@ -56,12 +56,12 @@ impl SettingsView {
     ) -> gpui::component::button::Button {
         let label = label.into();
         Self::button(value, id, p)
-            .w(px(360.))
+            .w_full()
+            .max_w(px(380.))
             .justify_between()
-            .accessibility_label(label.clone())
+            .accessibility_label(label)
             .aria_expanded(open)
             .dropdown_caret(true)
-            .child(gpui::component::label::Label::new(label).text_color(crate::ui::muted(p)))
     }
 
     pub(super) fn select_option(

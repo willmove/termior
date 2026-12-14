@@ -254,6 +254,7 @@ fn content_pane_shows_a_scrollbar_when_the_page_overflows() {
     vcx.simulate_resize(gpui::size(px(880.), px(360.)));
     for page in [
         SettingsPage::General,
+        SettingsPage::Terminal,
         SettingsPage::Models,
         SettingsPage::Themes,
         SettingsPage::Shortcuts,
@@ -405,5 +406,32 @@ fn agents_page_shows_disk_usage_and_cleanup_keeps_the_journal(cx: &mut TestAppCo
             "status should report that journals stayed intact: {}",
             view.status
         );
+    });
+}
+
+#[test]
+fn terminal_settings_reset_preserves_history_and_rejects_invalid_input() {
+    let mut cx = TestAppContext::single();
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        SettingsView::new(Settings::default(), None, None, None, None, cx)
+    });
+    view.update(vcx, |v, cx| {
+        v.set_page(SettingsPage::Terminal, cx);
+        v.settings.terminal.scrollback_lines = 50_000;
+        v.settings.terminal.font_size = 32;
+        v.adjust_size(1, cx);
+        assert_eq!(v.settings.terminal.font_size, 32);
+        v.adjust_size(-1, cx);
+        assert_eq!(v.settings.terminal.font_size, 31);
+        v.edit_field = Some(EditField::LineHeight);
+        v.draft = "nan".into();
+        v.commit_edit();
+        assert!(v.settings.validate().is_ok());
+        v.reset_font(cx);
+        assert_eq!(v.settings.terminal.font_size, 14);
+        assert_eq!(v.settings.terminal.scrollback_lines, 50_000);
+        v.show_models(cx);
+        assert_eq!(v.page, SettingsPage::Models);
+        assert_eq!(v.scroll.offset(), gpui::point(px(0.), px(0.)));
     });
 }

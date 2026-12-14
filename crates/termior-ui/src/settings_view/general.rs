@@ -27,6 +27,75 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(super) fn adjust_size(&mut self, delta: i8, cx: &mut Context<Self>) {
+        self.commit_edit();
+        let size = &mut self.settings.terminal.font_size;
+        *size = size.saturating_add_signed(delta).clamp(8, 32);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_font(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit();
+        let default = termior_store::TerminalSettings::default();
+        let terminal = &mut self.settings.terminal;
+        terminal.font_family = default.font_family;
+        terminal.font_size = default.font_size;
+        terminal.letter_spacing = default.letter_spacing;
+        terminal.line_height = default.line_height;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn font_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.settings.terminal;
+        let family = crate::monospace_font::resolve(cx.text_system().as_ref(), &t.font_family);
+        let p = &self.palette;
+        let size = f32::from(t.font_size);
+        let line = px(size * t.line_height);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                gpui::component::h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().child(t!("settings.terminal.preview")))
+                    .child(
+                        crate::ui::button(
+                            "font-reset",
+                            t!("settings.terminal.reset_font"),
+                            crate::ui::ButtonKind::Ghost,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_font(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(crate::ui::border(p))
+                    .bg(crate::ui::color(p.panel))
+                    .px_3()
+                    .py_2()
+                    .overflow_hidden()
+                    .font_family(family)
+                    .text_size(px(size))
+                    .line_height(line)
+                    .whitespace_nowrap()
+                    .child(div().child("$ cargo test --lib"))
+                    .child(
+                        div()
+                            .text_color(crate::ui::color(p.accent))
+                            .child("AaBb  0O  1Il  { }  →  你好，Termior"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Terminal 区：默认 shell 下拉（选中「手动路径」时追加路径输入行）、
     /// 字体等编辑行，以及「新建终端时选择 Shell」开关。
     pub(super) fn terminal_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -74,7 +143,11 @@ impl SettingsView {
                 })),
             );
             div()
-                .w(px(360.0))
+                .id("shell-options-scroll")
+                .w_full()
+                .max_w(px(380.))
+                .max_h(px(232.))
+                .overflow_y_scroll()
                 .p_1()
                 .rounded_md()
                 .border_1()
@@ -89,6 +162,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_1()
+            .child(div().text_sm().child(t!("settings.terminal.shell")))
             .child(
                 Self::select_button(
                     t!("settings.terminal.shell"),
@@ -112,7 +186,31 @@ impl SettingsView {
                 cx,
             ));
         }
+        // 「新建终端时选择 Shell」：开启后新建终端入口先弹选择器（一次性的
+        // 本次选择，不改默认）。沿用编辑区开关按钮的形态。
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    gpui::component::switch::Switch::new("shell-prompt-toggle")
+                        .checked(shell_prompt)
+                        .label(tf!(
+                            "settings.terminal.shell_prompt",
+                            "state" => on_off(shell_prompt)
+                        ))
+                        .on_change(cx.listener(|this, _, _, cx| {
+                            this.settings.terminal.shell_prompt =
+                                !this.settings.terminal.shell_prompt;
+                            this.schedule_save(cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
         rows.extend([
+            self.font_preview(cx),
             self.edit_row(
                 t!("settings.terminal.font_family"),
                 t!("settings.terminal.font_family_description"),
@@ -144,40 +242,6 @@ impl SettingsView {
                 cx,
             ),
         ]);
-        // 「新建终端时选择 Shell」：开启后新建终端入口先弹选择器（一次性的
-        // 本次选择，不改默认）。沿用编辑区开关按钮的形态。
-        rows.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .child(t!("settings.terminal.shell_prompt_label")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(crate::ui::muted(&self.palette))
-                        .child(t!("settings.terminal.shell_prompt_description")),
-                )
-                .child(
-                    gpui::component::switch::Switch::new("shell-prompt-toggle")
-                        .checked(shell_prompt)
-                        .label(tf!(
-                            "settings.terminal.shell_prompt",
-                            "state" => on_off(shell_prompt)
-                        ))
-                        .on_change(cx.listener(|this, _, _, cx| {
-                            this.settings.terminal.shell_prompt =
-                                !this.settings.terminal.shell_prompt;
-                            this.schedule_save(cx);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        );
         self.section(
             t!("settings.terminal.title"),
             t!("settings.terminal.description"),
@@ -208,7 +272,11 @@ impl SettingsView {
         };
         let language_menu = language_menu_open.then(|| {
             div()
-                .w(px(360.0))
+                .id("languages-scroll")
+                .w_full()
+                .max_w(px(380.))
+                .max_h(px(232.))
+                .overflow_y_scroll()
                 .p_1()
                 .rounded_md()
                 .border_1()
@@ -284,7 +352,6 @@ impl SettingsView {
                     .into_any_element()],
                 ),
             )
-            .child(self.terminal_section(cx))
             .child(
                 self.section(
                     t!("settings.editor.title"),

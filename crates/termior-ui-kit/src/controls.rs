@@ -33,7 +33,9 @@ pub fn button(
 ) -> Button {
     let button = Button::new(id)
         .label(label)
-        .with_size(px(height::REGULAR))
+        .small()
+        .h(px(height::REGULAR))
+        .flex_shrink_0()
         .rounded(px(radius::MD))
         .text_size(px(font_size::BODY))
         .cursor_pointer();
@@ -58,7 +60,10 @@ pub fn icon_button(
         .accessibility_label(label.clone())
         .tooltip(label)
         .icon(gpui::component::Icon::default().path(glyph.path()))
-        .with_size(px(height::REGULAR))
+        .with_size(px(height::COMPACT))
+        .min_w(px(height::REGULAR))
+        .h(px(height::REGULAR))
+        .flex_shrink_0()
         .rounded(px(radius::MD))
         .cursor_pointer()
 }

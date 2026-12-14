@@ -148,6 +148,7 @@ pub const MAX_COMPOSER_DOCK_WIDTH: f32 = 900.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingsPage {
     General,
+    Terminal,
     Models,
     Themes,
     Shortcuts,

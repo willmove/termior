@@ -329,7 +329,11 @@ impl SettingsView {
         let profile_menu =
             profile_menu_open.then(|| {
                 div()
-                    .w(px(360.0))
+                    .id("providers-scroll")
+                    .w_full()
+                    .max_w(px(480.))
+                    .max_h(px(244.))
+                    .overflow_y_scroll()
                     .p_1()
                     .rounded_md()
                     .border_1()
@@ -439,25 +443,6 @@ impl SettingsView {
                         .into_any_element()],
                 ),
             )
-            .child(self.section(
-                t!("settings.models.step2_title"),
-                t!("settings.models.step2_description"),
-                [
-                    self.model_list(active_chat, cx),
-                    self.edit_row(
-                        t!("settings.models.add_label"),
-                        t!("settings.models.add_description"),
-                        EditField::AddModel,
-                        cx,
-                    ),
-                    self.edit_row(
-                        t!("settings.models.base_url_label"),
-                        t!("settings.models.base_url_description"),
-                        EditField::BaseUrl,
-                        cx,
-                    ),
-                ],
-            ))
             .child(
                 self.section(
                     t!("settings.models.step3_title"),
@@ -467,6 +452,12 @@ impl SettingsView {
                         t!("settings.models.step3_description_remote")
                     },
                     [
+                        self.edit_row(
+                            t!("settings.models.base_url_label"),
+                            t!("settings.models.base_url_description"),
+                            EditField::BaseUrl,
+                            cx,
+                        ),
                         self.edit_row(
                             t!("settings.models.api_key_label"),
                             t!("settings.models.api_key_description"),
@@ -501,6 +492,19 @@ impl SettingsView {
                     ],
                 ),
             )
+            .child(self.section(
+                t!("settings.models.step2_title"),
+                t!("settings.models.step2_description"),
+                [
+                    self.model_list(active_chat, cx),
+                    self.edit_row(
+                        t!("settings.models.add_label"),
+                        t!("settings.models.add_description"),
+                        EditField::AddModel,
+                        cx,
+                    ),
+                ],
+            ))
             .child(
                 self.section(
                     t!("settings.models.step4_title"),

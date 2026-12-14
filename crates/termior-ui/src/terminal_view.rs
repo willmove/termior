@@ -2985,6 +2985,163 @@ mod protocol_tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn conpty_failed_command_keeps_the_output_and_exit_code_for_composer() {
+        let mut cx = TestAppContext::single();
+        let bridge = TerminalBridge::spawn(&PtySessionConfig {
+            shell: Some(ShellKind::Pwsh),
+            shell_program: Some("pwsh".into()),
+            shell_integration: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let window = cx.open_window(size(px(800.), px(480.)), move |_, cx| {
+            TerminalView::from_bridge(
+                bridge,
+                default_theme().palette().clone(),
+                TerminalSettings::default(),
+                UserKeymap::default(),
+                cx,
+            )
+        });
+        // Deliberately build the marker at run time so the echo of the
+        // command alone cannot satisfy the captured-output assertion.
+        let command = r#"pwsh -NoProfile -Command "'FAILED_' + (2+3); exit 7""#;
+        cx.update_window(window.into(), |terminal, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            terminal
+                .downcast::<TerminalView>()
+                .unwrap()
+                .read(cx)
+                .write_input(format!("{command}\r").as_bytes())
+                .unwrap();
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            cx.run_until_parked();
+            let done = cx
+                .update_window(window.into(), |terminal, _, cx| {
+                    let view = terminal.downcast::<TerminalView>().unwrap();
+                    let view = view.read(cx);
+                    if let Some(attachment) = view.last_failed_attachment() {
+                        let record = view.recent_commands().last().unwrap();
+                        assert_eq!(record.exit_code, Some(7));
+                        assert_eq!(record.command.as_deref(), Some(command));
+                        assert!(
+                            attachment.text.contains("FAILED_5"),
+                            "{:?}",
+                            attachment.text
+                        );
+                        assert!(attachment.command.is_some());
+                        return true;
+                    }
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(15),
+                        "missing failed command, cwd={:?}, history={:?}",
+                        view.latest_cwd(),
+                        view.recent_commands()
+                    );
+                    false
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_output_resize_and_ime_commit_do_not_lose_or_repeat_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().replace('\'', "''");
+        let mut cx = TestAppContext::single();
+        let bridge = TerminalBridge::spawn(&PtySessionConfig {
+            shell: Some(ShellKind::Pwsh),
+            shell_program: Some("pwsh".into()),
+            shell_integration: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let window = cx.open_window(size(px(640.), px(480.)), move |_, cx| {
+            TerminalView::from_bridge(
+                bridge,
+                default_theme().palette().clone(),
+                TerminalSettings::default(),
+                UserKeymap::default(),
+                cx,
+            )
+        });
+        let command=format!("$d='{path}'; [IO.File]::WriteAllText(\"$d/ready\",'1'); for($i=0;$i -lt 100;$i++){{ [Console]::WriteLine(('日志'*32)); Start-Sleep -Milliseconds 5 }}; [IO.File]::WriteAllText(\"$d/result\",[Console]::ReadLine())\r");
+        cx.update_window(window.into(), |terminal, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            terminal
+                .downcast::<TerminalView>()
+                .unwrap()
+                .read(cx)
+                .write_input(command.as_bytes())
+                .unwrap();
+        })
+        .unwrap();
+        let ready = dir.path().join("ready");
+        let result = dir.path().join("result");
+        let wait = |cx: &mut TestAppContext, path: &std::path::Path| {
+            let start = std::time::Instant::now();
+            while !path.exists() {
+                cx.run_until_parked();
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(18),
+                    "waiting for {}",
+                    path.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        };
+        wait(&mut cx, &ready);
+        for i in 0..8 {
+            cx.simulate_window_resize(
+                window.into(),
+                size(px(620. + (i % 2) as f32 * 200.), px(480.)),
+            );
+            cx.update_window(window.into(), |terminal, window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                let view = terminal.downcast::<TerminalView>().unwrap();
+                let mut input = TerminalInputHandler {
+                    view: view.downgrade(),
+                };
+                input.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+                let enter = KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: "enter".into(),
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                view.update(cx, |v, cx| v.handle_key_down(&enter, window, cx));
+                input.replace_text_in_range(None, "中", window, cx);
+                input.replace_text_in_range(None, &i.to_string(), window, cx);
+                if i == 7 {
+                    view.update(cx, |v, cx| v.handle_key_down(&enter, window, cx));
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        wait(&mut cx, &result);
+        assert_eq!(
+            std::fs::read_to_string(result).unwrap(),
+            "中0中1中2中3中4中5中6中7"
+        );
+    }
+
     #[test]
     fn terminal_grid_columns_track_pane_width_across_window_resize() {
         let mut cx = TestAppContext::single();

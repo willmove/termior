@@ -8,6 +8,9 @@ repository.workspace = true
 
 # GPUI 入口 crate（spec §5.2：入口、窗口、全局 keymap、装配）。
 # 视图层在 `termior-ui` crate；本 crate 只做进程装配、smoke/NFR 探针与崩溃日志。
+[features]
+visual-smoke = ["gpui/test-support", "termior-ui/visual-smoke"]
+
 [dependencies]
 gpui = { workspace = true }
 termior-ui = { workspace = true }

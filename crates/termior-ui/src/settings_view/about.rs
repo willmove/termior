@@ -23,6 +23,7 @@ impl SettingsView {
     }
 
     pub(super) fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (shown, accepted) = crate::editor_view::session_completions();
         self.section(
             t!("settings.page.about"),
             t!("settings.about.description"),
@@ -40,6 +41,14 @@ impl SettingsView {
                     .flex_col()
                     .gap_1()
                     .text_sm()
+                    .when(shown > 0, |row| {
+                        row.child(tf!(
+                            "settings.about.completions",
+                            "accepted"=>accepted,
+                            "shown"=>shown,
+                            "rate"=>100*accepted/shown
+                        ))
+                    })
                     .child(tf!("settings.about.isolation","name"=>PlatformSandbox.name()))
                     .child(
                         div().text_color(crate::ui::muted(&self.palette)).child(

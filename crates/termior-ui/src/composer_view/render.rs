@@ -42,7 +42,27 @@ impl gpui::Render for ComposerView {
                     "direct-workspace".into()
                 }
             });
-        let environment_tooltip = self.environment_capability_line();
+        let target = self.displayed_environment();
+        let environment_tooltip = SharedString::from(format!(
+            "{}\n{}",
+            environment_id,
+            self.environment_capability_line()
+        ));
+        let environment_label = if self.orchestrator.pinned_environment.is_none()
+            && self.orchestrator.bound_worktree.is_none()
+            && !external_backend
+        {
+            let name = target
+                .root
+                .file_name()
+                .and_then(|p| p.to_str())
+                .unwrap_or_default();
+            let host = termior_terminal_core::shell_integration::wsl_project(&target.root)
+                .map_or(target.host, |(wsl, _)| format!("WSL · {wsl}"));
+            format!("{host} · {name}")
+        } else {
+            environment_id
+        };
         let compact = self.is_compact();
         // Preserve room for a message above the prompt on short bottom docks.
         let center_cap = if self.dock == ComposerDock::Bottom && !self.fill_workspace {
@@ -421,7 +441,30 @@ impl gpui::Render for ComposerView {
                                             .border_1()
                                             .border_color(crate::ui::border(&p))
                                             .text_xs()
-                                            .child(SharedString::from(environment_id))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .cursor_pointer()
+                                            .aria_label(environment_tooltip.clone())
+                                            .child(
+                                                div()
+                                                    .max_w(px(165.))
+                                                    .truncate()
+                                                    .child(SharedString::from(environment_label)),
+                                            )
+                                            .child(crate::ui::icon(
+                                                if self.show_environment {
+                                                    Icon::ChevronUp
+                                                } else {
+                                                    Icon::ChevronDown
+                                                },
+                                                icon_size::XS,
+                                                crate::ui::muted(&p),
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_environment = !this.show_environment;
+                                                cx.notify()
+                                            }))
                                             .tooltip(move |_window, cx| {
                                                 Tooltip::view(
                                                     environment_tooltip.clone(),
@@ -467,7 +510,9 @@ impl gpui::Render for ComposerView {
                                     ),
                             ),
                     )
-                    .child(self.capability_row("composer-environment-capabilities", &p)),
+                    .when(self.show_environment, |bar| {
+                        bar.child(self.capability_row("composer-environment-capabilities", &p))
+                    }),
             )
             .when(!compact, |root| {
                 // 消息与审批/评审卡片同属对话流，共享滚动区：面板调矮后

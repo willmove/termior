@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SETTINGS_NAV_WIDTH: f32 = 180.0;
+const SETTINGS_NAV_WIDTH: f32 = 164.0;
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 640.0;
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 use crate::SettingsPage;
@@ -241,6 +241,7 @@ impl SettingsView {
         self.schedule_save_if_dirty(cx);
         self.inputs.clear();
         self.page = page;
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.select_menu = None;
         self.confirm_agent_removal = false;
         if page == SettingsPage::Agents {
@@ -260,6 +261,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(crate) fn show_models(&mut self, cx: &mut Context<Self>) {
+        self.set_page(SettingsPage::Models, cx);
+    }
+
+    #[cfg(feature = "visual-smoke")]
+    pub(crate) fn show_terminal(&mut self, cx: &mut Context<Self>) {
+        self.set_page(SettingsPage::Terminal, cx);
+    }
+
     pub(crate) fn show_about(&mut self, cx: &mut Context<Self>) {
         self.set_page(SettingsPage::About, cx);
     }
@@ -267,6 +277,7 @@ impl SettingsView {
     fn page_label(page: SettingsPage) -> SharedString {
         match page {
             SettingsPage::General => t!("settings.page.general"),
+            SettingsPage::Terminal => t!("settings.terminal.title"),
             SettingsPage::Models => t!("settings.page.models"),
             SettingsPage::Themes => t!("settings.page.themes"),
             SettingsPage::Shortcuts => t!("settings.page.shortcuts"),
@@ -280,6 +291,7 @@ impl SettingsView {
     fn page_body(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             SettingsPage::General => self.general_page(cx),
+            SettingsPage::Terminal => self.terminal_section(cx),
             SettingsPage::Models => self.models_page(cx),
             SettingsPage::Themes => self.themes_page(cx),
             SettingsPage::Shortcuts => self.shortcuts_page(cx),
@@ -317,6 +329,7 @@ impl gpui::Render for SettingsView {
         let focus = self.focus_handle.clone();
         let nav = [
             SettingsPage::General,
+            SettingsPage::Terminal,
             SettingsPage::Models,
             SettingsPage::Themes,
             SettingsPage::Shortcuts,
@@ -331,6 +344,7 @@ impl gpui::Render for SettingsView {
             div()
                 .id(SharedString::from(format!("settings-nav-{page:?}")))
                 .w_full()
+                .flex_shrink_0()
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -368,7 +382,13 @@ impl gpui::Render for SettingsView {
             .text_color(crate::ui::color(p.foreground))
             .child(
                 div()
-                    .w(px(SETTINGS_NAV_WIDTH))
+                    .id("settings-nav")
+                    .w(px(
+                        SETTINGS_NAV_WIDTH.min(f32::from(window.viewport_size().width) * 0.24)
+                    ))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .overflow_y_scroll()
                     .h_full()
                     .flex()
                     .flex_col()
@@ -383,6 +403,7 @@ impl gpui::Render for SettingsView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()

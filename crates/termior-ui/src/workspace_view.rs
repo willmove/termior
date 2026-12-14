@@ -125,6 +125,8 @@ mod settings_theme;
 mod tab_views;
 mod terminal_mgmt;
 mod tunnels;
+#[cfg(feature = "visual-smoke")]
+mod visual_smoke;
 mod workspace_data;
 pub use workspace_data::load_settings;
 
@@ -527,6 +529,14 @@ impl WorkspaceView {
             }
         }
         let composer = cx.new(ComposerView::new);
+        cx.subscribe(
+            &composer,
+            |ws, _, _: &crate::composer_view::ConfigureModels, cx| {
+                ws.open_settings_window(cx)
+                    .update(cx, |settings, cx| settings.show_models(cx));
+            },
+        )
+        .detach();
         composer.update(cx, |composer, cx| {
             composer.configure(
                 &settings,

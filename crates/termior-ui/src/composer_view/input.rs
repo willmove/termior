@@ -826,7 +826,12 @@ impl ComposerView {
             .clone()
             .map(SharedString::from)
             .unwrap_or_else(|| t!("composer.agent_tooltip"));
-        let model_label = self.model_chip_label();
+        let setup = self.needs_model_setup && self.effective_profile().is_none();
+        let model_label = if setup {
+            t!("composer.configure_models")
+        } else {
+            self.model_chip_label()
+        };
         let context_label = self.context_plan().map(|plan| {
             tf!(
                 "composer.context_summary",
@@ -976,19 +981,35 @@ impl ComposerView {
                         .items_center()
                         .gap(px(3.0))
                         .tooltip(move |_window, cx| {
-                            Tooltip::view(t!("composer.model_menu.hint"), &model_palette, cx)
+                            Tooltip::view(
+                                if setup {
+                                    t!("composer.configure_models")
+                                } else {
+                                    t!("composer.model_menu.hint")
+                                },
+                                &model_palette,
+                                cx,
+                            )
                         })
                         .child(model_label)
                         .child(crate::ui::icon(
-                            Icon::ChevronDown,
+                            if setup {
+                                Icon::Settings
+                            } else {
+                                Icon::ChevronDown
+                            },
                             icon_size::XS,
                             crate::ui::muted(p),
                         ))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_model_menu(cx);
+                                if setup {
+                                    cx.emit(ConfigureModels);
+                                } else {
+                                    this.toggle_model_menu(cx);
+                                }
                             }),
                         ),
                 )

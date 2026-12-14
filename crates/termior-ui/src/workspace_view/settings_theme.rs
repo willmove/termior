@@ -168,7 +168,7 @@ impl WorkspaceView {
                 });
             }
         });
-        let bounds = Bounds::centered(None, size(px(880.0), px(560.0)), cx);
+        let bounds = Bounds::centered(None, size(px(880.0), px(600.0)), cx);
         let opening = ChildWindow::open(
             app_identity::window_options(WindowBounds::Windowed(bounds)),
             cx,

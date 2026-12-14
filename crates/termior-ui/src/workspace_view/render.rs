@@ -146,10 +146,13 @@ impl WorkspaceView {
                 } else {
                     gpui::Axis::Vertical
                 };
-                let handle = gpui::component::resize_handle("pane-divider", axis)
-                    .on_drag(PaneDrag(path.clone()), |drag, _, _, cx| {
-                        cx.new(|_| drag.clone())
-                    });
+                let handle = gpui::component::resize_handle(
+                    SharedString::from(format!("pane-divider-{path:?}")),
+                    axis,
+                )
+                .on_drag(PaneDrag(path.clone()), |drag, _, _, cx| {
+                    cx.new(|_| drag.clone())
+                });
                 // The model persists ratios, so use the split's own measured rectangle.
                 // In particular a nested split must not divide a drag by the entire viewport.
                 div()
@@ -474,7 +477,9 @@ impl WorkspaceView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .text_sm()
                                     .mb_2()
                                     .p_2()
                                     .border_1()
@@ -1037,7 +1042,7 @@ impl gpui::Render for WorkspaceView {
             .map(|path| path.to_path_buf());
         use gpui::component::{
             tab::{Tab, TabBar},
-            Selectable, Sizable, TitleBar,
+            Sizable, TitleBar,
         };
         let selected_index = self
             .model
@@ -1109,14 +1114,32 @@ impl gpui::Render for WorkspaceView {
                     cx.notify();
                 })),
             );
+        let (sidebar_icon, sidebar_label) = if self.model.sidebar_visible {
+            (Icon::PanelLeftClose, t!("ws.hide_sidebar"))
+        } else {
+            (Icon::PanelLeft, t!("ws.show_sidebar"))
+        };
         let toggle_sidebar_button = ui::icon_button(
             "titlebar-toggle-sidebar",
-            Icon::PanelLeft,
-            t!("ws.toggle_sidebar_hint"),
+            sidebar_icon,
+            self.settings
+                .keymap
+                .bindings
+                .get(&KeyAction::ToggleSidebar)
+                .map_or_else(
+                    || sidebar_label.to_string(),
+                    |binding| {
+                        format!(
+                            "{}  ({})",
+                            sidebar_label,
+                            binding.display(termior_store::Platform::current())
+                        )
+                    },
+                ),
             &p,
         )
-        .accessibility_label(t!("ws.toggle_sidebar"))
-        .selected(self.model.sidebar_visible)
+        .accessibility_label(sidebar_label)
+        .aria_expanded(self.model.sidebar_visible)
         .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
 
         // 源码/预览上下文按钮：按当前文档类型出现在标题栏右上方，而非藏在“+”下拉里。
@@ -1368,7 +1391,10 @@ impl gpui::Render for WorkspaceView {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        let bell_count = agent_indicators.len();
+        let bell_count = agent_indicators
+            .iter()
+            .filter(|i| !matches!(i.status, AgentStatus::Finished | AgentStatus::Exited))
+            .count();
         let bell_needs_attention = agent_indicators.iter().any(|indicator| {
             matches!(
                 indicator.status,
@@ -1409,7 +1435,14 @@ impl gpui::Render for WorkspaceView {
                     .or_else(|| branch.detached.then(|| t!("ws.git_detached").to_string()))
             })
             .unwrap_or_else(|| t!("ws.git_no_branch").to_string());
-        let status_left = self.status_context_label(&cwd, cx);
+        let status_left = self.active_editor().map_or_else(
+            || self.status_context_label(&cwd, cx),
+            |editor| {
+                let v = editor.read(cx);
+                let (line, col) = v.cursor_line_col();
+                format!("{}:{}  ·  {}", line + 1, col + 1, v.title())
+            },
+        );
         let tunnel_chip = self.render_tunnel_chip(&p, cx);
         let tunnel_popover = self.render_tunnel_popover(&p, cx);
         let workspace_name = self
@@ -2224,13 +2257,9 @@ impl gpui::Render for WorkspaceView {
                                     .child(ui::icon(Icon::GitBranch, icon_size::SM, ui::muted(&p)))
                                     .child(div().max_w(px((width*0.17).min(190.))).truncate().child(SharedString::from(git_branch_label))),
                             )
-                            .child(
-                                div()
-                                    .text_color(gpui_color(status_color(&p, ai_status)))
-                                    .child(
-                                        if compact{status_label(ai_status).to_string()}else{tf!("ws.ai_status", "status" => status_label(ai_status)).to_string()},
-                                    ),
-                            )
+                            .when(bell_count>0,|row|row.child(
+                                div().text_color(gpui_color(status_color(&p,ai_status)))
+                                .child(if compact{status_label(ai_status).to_string()}else{tf!("ws.ai_status","status"=>status_label(ai_status)).to_string()})))
                             .when(ai_tools_running > 0, |row| {
                                 row.child(tf!(
                                     "ws.ai_tools_running",

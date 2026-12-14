@@ -68,6 +68,7 @@ impl ComposerView {
             custom_instructions: String::new(),
             model_choice: None,
             model_menu_open: false,
+            show_environment: false,
             model_menu_ready: Vec::new(),
             selectable_texts: SelectableTexts::default(),
             text_selection: None,

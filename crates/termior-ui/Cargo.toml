@@ -7,6 +7,9 @@ authors.workspace = true
 
 # tabs/panes、sidebar、statusbar、header、settings 窗口、composer 视图（spec §5.2）。
 # 视图层自 `termior` 入口 crate 迁入本 crate；`termior` 只保留进程装配。
+[features]
+visual-smoke = ["gpui/test-support"]
+
 [dependencies]
 regex.workspace = true
 termior-ssh.workspace = true

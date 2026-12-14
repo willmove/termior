@@ -27,7 +27,7 @@ OutputBaseFilename=termior-{#AppVersion}-windows-x86_64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64os
 UninstallDisplayIcon={app}\termior.ico
 
 [Tasks]

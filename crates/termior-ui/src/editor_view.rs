@@ -248,6 +248,15 @@ pub struct EditorView {
     pending_completion: Option<Task<()>>,
 }
 
+// Local counters only. No file names, suggestion text or prompt contents.
+thread_local! {
+    static COMPLETIONS:std::cell::Cell<(u64,u64)>=const {std::cell::Cell::new((0,0))};
+}
+
+pub(crate) fn session_completions() -> (u64, u64) {
+    COMPLETIONS.get()
+}
+
 impl EditorView {
     pub fn untitled(cx: &mut Context<Self>) -> Self {
         Self::from_buffer(
@@ -373,6 +382,18 @@ impl EditorView {
         cx.notify();
     }
 
+    #[cfg(feature = "visual-smoke")]
+    pub(crate) fn benchmark_input(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(input) = &self.state else {
+            return false;
+        };
+        if self.buffer.rope().len_bytes() < 5 * 1024 * 1024 {
+            return false;
+        }
+        input.update(cx, |s, cx| s.replace("0", window, cx));
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer.insert(text).unwrap();
@@ -449,6 +470,8 @@ impl EditorView {
         } else if key == "tab" && self.ghost_text().is_some() {
             if let Some(text) = self.completion.accept(self.buffer.revision()) {
                 state.update(cx, |input, cx| input.replace(text, window, cx));
+                let (shown, used) = COMPLETIONS.get();
+                COMPLETIONS.set((shown, used + 1));
             }
         } else {
             return;
@@ -669,11 +692,14 @@ impl EditorView {
     fn apply_completion_result(&mut self, revision: u64, result: InlineCompletionResult) {
         match result {
             InlineCompletionResult::Completed(text) => {
-                self.completion.receive(revision, text);
+                if self.completion.receive(revision, text) && self.ghost_text().is_some() {
+                    let (shown, used) = COMPLETIONS.get();
+                    COMPLETIONS.set((shown + 1, used));
+                }
             }
             // 空与错误都不打扰输入：前者保留 Idle，后者归一为 Idle（不显示错误）。
             InlineCompletionResult::Empty | InlineCompletionResult::Error(_) => {
-                self.completion.cancel();
+                self.completion.receive(revision, "");
             }
         }
     }
@@ -1100,6 +1126,47 @@ mod tests {
                 view.text()
             );
         });
+    }
+
+    #[gpui::test]
+    fn dragging_mixed_text_uses_the_painted_caret_positions(cx: &mut gpui::TestAppContext) {
+        let source = "left 你好World 右侧";
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(
+                EditorBuffer::new(source),
+                SyntaxLanguage::Rust,
+                "drag.rs".into(),
+                cx,
+            )
+        });
+        let (start, end, state) = vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |s, cx| s.focus(window, cx));
+            let mut caret = |byte| {
+                state.update(cx, |s, cx| s.set_selected_range(byte..byte, cx));
+                window.draw(cx).clear(cx);
+                state.read(cx).cursor_layout().unwrap().0.center()
+            };
+            let start = caret("left ".len());
+            let end = caret("left 你好World".len());
+            assert!(end.x > start.x);
+            (start, end, state)
+        });
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                editor.read(cx).selected_text().as_deref(),
+                Some("你好World")
+            );
+            state.update(cx, |s, cx| s.replace("hello世界", window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(editor.read(cx).text(), "left hello世界 右侧"));
     }
 
     #[gpui::test]

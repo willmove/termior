@@ -29,7 +29,7 @@ members = [
 exclude = ["vendor/gpui_wgpu", "vendor/wgpu-hal"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 authors = ["Termior Contributors"]

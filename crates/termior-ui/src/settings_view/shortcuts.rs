@@ -25,24 +25,7 @@ impl SettingsView {
             let action = entry.action;
             let current = self.settings.keymap.bindings.get(&entry.action);
             let label = current
-                .map(|binding| {
-                    let mut parts = Vec::new();
-                    if binding.primary {
-                        parts.push(if cfg!(target_os = "macos") {
-                            "Cmd"
-                        } else {
-                            "Ctrl"
-                        });
-                    }
-                    if binding.shift {
-                        parts.push("Shift");
-                    }
-                    if binding.alt {
-                        parts.push("Alt");
-                    }
-                    parts.push(&binding.key);
-                    parts.join("+")
-                })
+                .map(|binding| binding.display(Platform::current()))
                 .unwrap_or_else(|| entry.binding.display(Platform::current()));
             div()
                 .id(SharedString::from(format!("shortcut-{action:?}")))
