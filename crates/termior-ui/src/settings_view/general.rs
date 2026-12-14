@@ -6,9 +6,15 @@ impl SettingsView {
     /// 语言选择（`None` = 跟随系统）。i18n 是进程级全局状态：这里立即切换并
     /// notify 重渲染设置窗口；主窗口经防抖保存的 `on_save → apply_settings`
     /// 路径同步（与主题实时预览一致的最大 400ms 延迟）。
-    pub(super) fn select_language(&mut self, language: Option<&str>, cx: &mut Context<Self>) {
+    fn select_language(
+        &mut self,
+        language: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.language = language.map(str::to_owned);
-        termior_i18n::init(self.settings.language.as_deref());
+        gpui::component::set_locale(termior_i18n::init(self.settings.language.as_deref()));
+        window.set_window_title(&t!("chrome.settings"));
         self.select_menu = None;
         self.schedule_save(cx);
         cx.notify();
@@ -21,6 +27,7 @@ impl SettingsView {
         option: crate::shell_select::ShellOption,
         cx: &mut Context<Self>,
     ) {
+        self.manual_shell = option == crate::shell_select::ShellOption::Manual;
         crate::shell_select::apply_option(&option, &mut self.settings);
         self.select_menu = None;
         self.schedule_save(cx);
@@ -102,7 +109,11 @@ impl SettingsView {
         use crate::shell_select::{self, ShellOption};
 
         let shell_menu_open = self.select_menu == Some(SelectMenu::Shell);
-        let selection = shell_select::selected_option(&self.settings, &self.discovered_shells);
+        let selection = if self.manual_shell {
+            ShellOption::Manual
+        } else {
+            shell_select::selected_option(&self.settings, &self.discovered_shells)
+        };
         let shell_menu = shell_menu_open.then(|| {
             let mut items: Vec<gpui::component::list::ListItem> = vec![Self::select_option(
                 t!("settings.terminal.shell.auto"),
@@ -290,9 +301,9 @@ impl SettingsView {
                         current_language.is_none(),
                         &self.palette,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.select_language(None, cx);
+                        this.select_language(None, window, cx);
                     })),
                 )
                 .children(termior_i18n::available_locales().iter().map(|locale| {
@@ -303,9 +314,9 @@ impl SettingsView {
                         current_language == Some(id),
                         &self.palette,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.select_language(Some(id), cx);
+                        this.select_language(Some(id), window, cx);
                     }))
                 }))
         });

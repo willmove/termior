@@ -58,21 +58,19 @@ impl WorkspaceView {
             None => (None, false),
         }
     }
-    fn apply_theme_preferences(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+    fn apply_theme_preferences(
+        &mut self,
+        settings: &Settings,
+        library: &ThemeLibrary,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.theme_id = settings.theme_id.clone();
         self.settings.light_theme_id = settings.light_theme_id.clone();
         self.settings.dark_theme_id = settings.dark_theme_id.clone();
         self.settings.editor_theme_id = settings.editor_theme_id.clone();
         self.settings.appearance = settings.appearance;
-        // 预览期间把设置里尚未入库的自定义主题并入列表。
-        if let Some(library) = self.data_dir.as_ref().and_then(|dir| {
-            termior_store::DataFiles::new(dir)
-                .themes::<ThemeLibrary>()
-                .load()
-                .ok()
-        }) {
-            self.themes = library.all();
-        }
+        // Imported themes are already in memory but may still await the debounced save.
+        self.themes = library.all();
         self.sync_theme_index();
         self.recompute_palette(cx);
         let (completer, completion_enabled) = self.completion_config();
@@ -161,13 +159,15 @@ impl WorkspaceView {
                 });
             }
         });
-        let on_theme_preview = Box::new(move |settings: &Settings, app: &mut gpui::App| {
-            if let Some(workspace) = preview_workspace.upgrade() {
-                workspace.update(app, |workspace, cx| {
-                    workspace.apply_theme_preferences(settings, cx);
-                });
-            }
-        });
+        let on_theme_preview = Box::new(
+            move |settings: &Settings, library: &ThemeLibrary, app: &mut gpui::App| {
+                if let Some(workspace) = preview_workspace.upgrade() {
+                    workspace.update(app, |workspace, cx| {
+                        workspace.apply_theme_preferences(settings, library, cx);
+                    });
+                }
+            },
+        );
         let bounds = Bounds::centered(None, size(px(880.0), px(600.0)), cx);
         let opening = ChildWindow::open(
             app_identity::window_options(WindowBounds::Windowed(bounds)),
@@ -273,6 +273,36 @@ impl WorkspaceView {
 mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext};
+
+    #[gpui::test]
+    fn preview_uses_an_imported_theme_before_the_settings_save(cx: &mut TestAppContext) {
+        let workspace = cx.new(|cx| {
+            WorkspaceView::from_startup(
+                std::env::temp_dir(),
+                false,
+                (Settings::default(), None, None),
+                cx,
+            )
+        });
+        let mut library = ThemeLibrary::default();
+        let theme = library
+            .based_on("nord-light", "new-light", "New Light")
+            .unwrap();
+        library
+            .import(&ThemeLibrary::export(&theme).unwrap())
+            .unwrap();
+        let settings = Settings {
+            appearance: termior_store::settings::Appearance::Light,
+            theme_id: theme.id.clone(),
+            ..Settings::default()
+        };
+        workspace.update(cx, |ws, cx| {
+            ws.apply_theme_preferences(&settings, &library, cx);
+            assert_eq!(ws.themes[ws.theme_index].id, theme.id);
+            assert_eq!(&ws.palette, theme.palette());
+            assert_eq!(ui::palette(cx), *theme.palette());
+        });
+    }
 
     #[gpui::test]
     fn settings_window_is_reused_activated_and_recreated_after_close(cx: &mut TestAppContext) {

@@ -987,15 +987,17 @@ impl gpui::Render for EditorView {
     }
 }
 
+pub(crate) const DEFAULT_EDITOR_THEME_ID: &str = "nord";
+
 fn default_editor_theme() -> EditorTheme {
     builtin_editor_themes()
         .into_iter()
-        .find(|theme| theme.id == "nord")
+        .find(|theme| theme.id == DEFAULT_EDITOR_THEME_ID)
         .unwrap_or_else(|| {
             // 内置目录应包含 nord。目录缺失时仍用同一套颜色，避免编辑器无法构造。
             log::warn!("bundled editor themes are missing nord; using the built-in fallback");
             EditorTheme {
-                id: "nord".into(),
+                id: DEFAULT_EDITOR_THEME_ID.into(),
                 name: "Nord".into(),
                 background: "#2e3440".into(),
                 foreground: "#d8dee9".into(),

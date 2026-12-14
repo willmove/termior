@@ -1,5 +1,225 @@
 use super::*;
-use gpui::TestAppContext;
+use gpui::{test::TestWindowExt, Modifiers, TestAppContext, VisualTestContext};
+
+// Kit's click redraws between press and release, unlike simulate_click.
+fn click_across_frames(cx: &mut VisualTestContext, id: &'static str) {
+    cx.update(|window, cx| window.click(id, cx));
+}
+
+fn press_and_redraw(cx: &mut VisualTestContext, key: &str) {
+    cx.update(|window, cx| window.press(key, cx));
+    cx.run_until_parked();
+    // Focus changes queued by an input subscription take effect on the next frame.
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn theme_clicks_preview_and_save_across_frames(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(
+            Settings::default(),
+            None,
+            Some(dir.path().to_owned()),
+            None,
+            None,
+            cx,
+        );
+        view.page = SettingsPage::Themes;
+        view.settings.appearance = Appearance::Dark;
+        view
+    });
+    cx.simulate_resize(gpui::size(px(880.), px(900.)));
+    click_across_frames(cx, "app-theme-select");
+    click_across_frames(cx, "app-theme-option-default-light");
+    cx.update(|_, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.select_menu, None);
+        assert_eq!(view.settings.appearance, Appearance::Light);
+        assert_eq!(view.settings.theme_id, "default-light");
+        assert_eq!(
+            crate::ui::palette(cx),
+            *termior_theme::default_light_theme().palette()
+        );
+    });
+    for id in [
+        "appearance-select",
+        "appearance-option-FollowSystem",
+        "light-theme-select",
+        "pair-theme-option-Light-nord-light",
+        "dark-theme-select",
+        "pair-theme-option-Dark-tide",
+        "editor-theme-select",
+        "editor-theme-option-github-light",
+    ] {
+        click_across_frames(cx, id);
+    }
+    cx.run_until_parked();
+    cx.executor().advance_clock(SETTINGS_SAVE_DEBOUNCE);
+    cx.run_until_parked();
+    let saved: Settings =
+        serde_json::from_slice(&std::fs::read(dir.path().join("Termior-settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved.appearance, Appearance::FollowSystem);
+    assert_eq!(saved.light_theme_id, "nord-light");
+    assert_eq!(saved.dark_theme_id, "tide");
+    assert_eq!(saved.editor_theme_id, "github-light");
+}
+
+#[gpui::test]
+fn manual_shell_shows_the_path_even_after_selecting_a_known_shell(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        SettingsView::new(Settings::default(), None, None, None, None, cx)
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.discovered_shells = vec![DiscoveredShell::Native {
+            program: "pwsh.exe".into(),
+        }];
+        view.set_page(SettingsPage::Terminal, cx);
+    });
+    for id in [
+        "shell-select",
+        "shell-option-0",
+        "shell-select",
+        "shell-option-manual",
+    ] {
+        click_across_frames(cx, id);
+    }
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("edit-ShellPath").is_some());
+        assert_eq!(view.read(cx).value_for(EditField::ShellPath), "pwsh.exe");
+    });
+}
+
+#[gpui::test]
+fn provider_selector_toggles_dismisses_and_switches(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsView::new(Settings::default(), None, None, None, None, cx);
+        view.page = SettingsPage::Models;
+        view
+    });
+    click_across_frames(cx, "provider-select");
+    click_across_frames(cx, "provider-select");
+    cx.update(|_, cx| assert_eq!(view.read(cx).select_menu, None));
+    click_across_frames(cx, "provider-select");
+    cx.simulate_click(gpui::point(px(180.), px(8.)), Modifiers::default());
+    cx.update(|_, cx| assert_eq!(view.read(cx).select_menu, None));
+    click_across_frames(cx, "provider-select");
+    click_across_frames(cx, "provider-option-openai");
+    cx.update(|_, cx| assert_eq!(view.read(cx).profile().unwrap().id, "openai"));
+}
+
+#[test]
+fn invalid_background_drafts_do_not_block_other_preferences() {
+    let mut cx = TestAppContext::single();
+    let view = cx.new(|cx| SettingsView::new(Settings::default(), None, None, None, None, cx));
+    view.update(&mut cx, |view, _| {
+        let original = view.settings.background.clone();
+        for (field, value) in [
+            (EditField::BackgroundOpacity, "2"),
+            (EditField::BackgroundBlur, "-1"),
+            (EditField::BackgroundBlur, "NaN"),
+        ] {
+            view.edit_field = Some(field);
+            view.draft = value.to_owned();
+            view.commit_edit();
+            assert_eq!(view.settings.background, original);
+            assert!(!view.status.is_empty());
+            assert!(!view.settings_dirty);
+        }
+        view.edit_field = Some(EditField::FontSize);
+        view.draft = "18".into();
+        view.commit_edit();
+        assert_eq!(view.settings.terminal.font_size, 18);
+        assert!(view.settings.validate().is_ok());
+    });
+}
+
+#[gpui::test]
+fn enter_adds_one_model_but_keeps_multiline_instructions_focused(cx: &mut TestAppContext) {
+    let view = cx.new(|cx| {
+        let mut view = SettingsView::new(Settings::default(), None, None, None, None, cx);
+        view.page = SettingsPage::Models;
+        view
+    });
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        window.focus(&view.focus_handle(cx), cx);
+        gpui::base::Root::new(view.clone(), window, cx)
+    });
+    // The test backend requires an activation event to deliver focus/blur.
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(880.), px(1400.)));
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let input = view.read(cx).inputs[&EditField::AddModel]
+            .as_input()
+            .unwrap()
+            .clone();
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.replace("extra", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    press_and_redraw(cx, "enter");
+    view.update(cx, |view, cx| {
+        assert_eq!(view.edit_field, None);
+        assert_eq!(
+            view.status,
+            tf!("settings.status.model_added", "model" => "extra").as_ref()
+        );
+        view.set_page(SettingsPage::General, cx);
+    });
+    let textarea = cx.update(|window, cx| {
+        window.render_frame(cx);
+        let input = view.read(cx).inputs[&EditField::Instructions]
+            .as_textarea()
+            .unwrap()
+            .clone();
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.replace("first", window, cx);
+        });
+        input
+    });
+    cx.run_until_parked();
+    press_and_redraw(cx, "enter");
+    cx.update(|window, cx| {
+        assert!(textarea.focus_handle(cx).is_focused(window));
+        textarea.update(cx, |input, cx| input.replace("second", window, cx));
+    });
+    cx.run_until_parked();
+    press_and_redraw(cx, "tab");
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).settings.custom_instructions, "first\nsecond");
+    });
+}
+
+#[gpui::test]
+fn leaving_shortcuts_cancels_capture(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        SettingsView::new(Settings::default(), None, None, None, None, cx)
+    });
+    click_across_frames(cx, "settings-nav-Shortcuts");
+    click_across_frames(cx, "shortcut-NewTerminalTab");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).capture_shortcut,
+            Some(KeyAction::NewTerminalTab)
+        )
+    });
+    click_across_frames(cx, "settings-nav-Terminal");
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).capture_shortcut, None);
+        assert!(view.read(cx).status.is_empty());
+    });
+}
 
 fn view_with_draft(cx: &mut TestAppContext, draft: &str) -> gpui::Entity<SettingsView> {
     cx.new(|cx| {

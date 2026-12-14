@@ -1,8 +1,15 @@
 //! Kit owns editing, selection and IME. Termior owns validation and persistence.
 use super::*;
 use gpui::component::input::{
-    AnyInputState, Input, InputEvent, InputState, Textarea, TextareaState,
+    AnyInputState, IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea,
+    TextareaState,
 };
+
+impl EditField {
+    fn is_multiline(self) -> bool {
+        matches!(self, Self::Instructions | Self::AgentPrompt)
+    }
+}
 
 impl SettingsView {
     pub(super) fn prepare_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -44,7 +51,7 @@ impl SettingsView {
                 String::new()
             };
             let state = self.inputs.entry(field).or_insert_with(|| {
-                if matches!(field, Instructions | AgentPrompt) {
+                if field.is_multiline() {
                     let state = cx.new(|cx| {
                         TextareaState::new(window, cx)
                             .rows(3)
@@ -115,12 +122,14 @@ impl SettingsView {
                 }
                 self.draft = value.to_string();
             }
-            InputEvent::Blur | InputEvent::PressEnter { .. } if self.edit_field == Some(field) => {
+            // Kit can emit a final Change after PressEnter. Commit once on blur,
+            // and let multiline fields keep focus when inserting a newline.
+            InputEvent::PressEnter { .. } if !field.is_multiline() => {
+                window.focus(&self.focus_handle, cx);
+            }
+            InputEvent::Blur if self.edit_field == Some(field) => {
                 self.commit_edit();
                 self.schedule_save_if_dirty(cx);
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    window.focus(&self.focus_handle, cx);
-                }
             }
             _ => return,
         }
@@ -175,7 +184,8 @@ impl SettingsView {
             return;
         };
         let value = self.draft.trim().to_owned();
-        let previous = self.settings.terminal.clone();
+        let previous_terminal = self.settings.terminal.clone();
+        let previous_background = self.settings.background.clone();
         let mut result: Result<(), String> = match field {
             EditField::FontFamily => {
                 if !value.is_empty() {
@@ -297,10 +307,13 @@ impl SettingsView {
                     | EditField::LetterSpacing
                     | EditField::LineHeight
                     | EditField::Scrollback
+                    | EditField::BackgroundOpacity
+                    | EditField::BackgroundBlur
             )
         {
             if let Err(error) = self.settings.validate() {
-                self.settings.terminal = previous;
+                self.settings.terminal = previous_terminal;
+                self.settings.background = previous_background;
                 result = Err(error.to_string());
             }
         }
@@ -378,6 +391,11 @@ impl SettingsView {
                 }
                 Err(error) => error.to_string(),
             };
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.select_menu.take().is_some() {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -473,6 +491,15 @@ impl SettingsView {
             gpui::component::v_flex()
                 .w_full()
                 .gap_1()
+                // In forms, Tab should leave the textarea instead of indenting it.
+                .capture_action(|_: &IndentInline, window, cx| {
+                    cx.stop_propagation();
+                    window.focus_next(cx);
+                })
+                .capture_action(|_: &OutdentInline, window, cx| {
+                    cx.stop_propagation();
+                    window.focus_prev(cx);
+                })
                 .child(labels)
                 .child(input)
                 .into_any_element()

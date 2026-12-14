@@ -3,29 +3,36 @@
 use super::*;
 
 impl SettingsView {
+    fn active_app_theme_id(&self, cx: &App) -> &str {
+        if self.settings.appearance != Appearance::FollowSystem {
+            return &self.settings.theme_id;
+        }
+        termior_theme::active_theme_id(
+            termior_theme::Appearance::FollowSystem,
+            &self.settings.theme_id,
+            &self.settings.light_theme_id,
+            &self.settings.dark_theme_id,
+            matches!(
+                cx.window_appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+        )
+    }
+
     pub(super) fn preview_theme_preferences(&self, cx: &mut Context<Self>) {
         if let Some(callback) = &self.on_theme_preview {
-            callback(&self.settings, cx);
+            callback(&self.settings, &self.themes, cx);
             return;
         }
 
-        let themes = self.themes.all();
-        let appearance = match self.settings.appearance {
-            Appearance::Light => termior_theme::Appearance::Light,
-            Appearance::Dark => termior_theme::Appearance::Dark,
-            Appearance::FollowSystem => termior_theme::Appearance::FollowSystem,
-        };
-        crate::ui::set_palette(
-            cx,
-            resolve_active_palette(
-                &themes,
-                appearance,
-                &self.settings.theme_id,
-                &self.settings.light_theme_id,
-                &self.settings.dark_theme_id,
-                true,
-            ),
-        );
+        let id = self.active_app_theme_id(cx);
+        let theme = self
+            .themes
+            .all()
+            .into_iter()
+            .find(|theme| theme.id == id)
+            .unwrap_or_else(termior_theme::default_theme);
+        crate::ui::set_palette(cx, theme.palette().clone());
     }
 
     pub(super) fn select_app_theme(&mut self, theme_id: String, cx: &mut Context<Self>) {
@@ -116,12 +123,8 @@ impl SettingsView {
     }
 
     pub(super) fn export_theme(&mut self, cx: &mut Context<Self>) {
-        let Some(theme) = self
-            .themes
-            .all()
-            .into_iter()
-            .find(|theme| theme.id == self.settings.theme_id)
-        else {
+        let id = self.active_app_theme_id(cx);
+        let Some(theme) = self.themes.all().into_iter().find(|theme| theme.id == id) else {
             self.status = t!("settings.status.theme_not_found").to_string();
             cx.notify();
             return;
@@ -249,11 +252,12 @@ impl SettingsView {
             .unwrap_or_else(|| t!("settings.themes.background_none"));
         let app_themes = self.themes.all();
         let follow_system = self.settings.appearance == Appearance::FollowSystem;
+        let active_id = self.active_app_theme_id(cx);
         let app_theme_name = app_themes
             .iter()
-            .find(|theme| theme.id == self.settings.theme_id)
+            .find(|theme| theme.id == active_id)
             .map(|theme| format!("{} · {}", theme.name, theme.native_appearance.as_str()))
-            .unwrap_or_else(|| self.settings.theme_id.clone());
+            .unwrap_or_else(|| active_id.to_owned());
         let app_menu_open = self.select_menu == Some(SelectMenu::ApplicationTheme);
         let app_theme_menu = app_menu_open.then(|| {
             div()
@@ -266,7 +270,7 @@ impl SettingsView {
                 .shadow_md()
                 .children(app_themes.iter().map(|theme| {
                     let theme_id = theme.id.clone();
-                    let selected = theme.id == self.settings.theme_id;
+                    let selected = theme.id == active_id;
                     let label = format!("{} · {}", theme.name, theme.native_appearance.as_str());
                     Self::select_option(
                         label,
@@ -301,9 +305,13 @@ impl SettingsView {
         });
 
         let editor_themes = termior_editor::builtin_editor_themes();
+        let editor_id = match self.settings.editor_theme_id.as_str() {
+            "default" => crate::editor_view::DEFAULT_EDITOR_THEME_ID,
+            id => id,
+        };
         let editor_theme_name = editor_themes
             .iter()
-            .find(|theme| theme.id == self.settings.editor_theme_id)
+            .find(|theme| theme.id == editor_id)
             .map(|theme| theme.name.clone())
             .unwrap_or_else(|| self.settings.editor_theme_id.clone());
         let editor_menu_open = self.select_menu == Some(SelectMenu::EditorTheme);
@@ -318,7 +326,7 @@ impl SettingsView {
                 .shadow_md()
                 .children(editor_themes.into_iter().map(|theme| {
                     let theme_id = theme.id.clone();
-                    let selected = theme.id == self.settings.editor_theme_id;
+                    let selected = theme.id == editor_id;
                     Self::select_option(
                         theme.name,
                         SharedString::from(format!("editor-theme-option-{}", theme.id)),

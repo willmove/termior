@@ -21,6 +21,7 @@ impl SettingsView {
     }
 
     pub(super) fn shortcuts_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui::TestSupportExt;
         let rows = default_keymap().into_iter().map(|entry| {
             let action = entry.action;
             let current = self.settings.keymap.bindings.get(&entry.action);
@@ -29,6 +30,7 @@ impl SettingsView {
                 .unwrap_or_else(|| entry.binding.display(Platform::current()));
             div()
                 .id(SharedString::from(format!("shortcut-{action:?}")))
+                .test_support()
                 .flex()
                 .justify_between()
                 .px_2()

@@ -27,9 +27,7 @@ use termior_store::{
     RetentionPolicy, Settings, ShellDetection, UserKeyBinding,
 };
 use termior_terminal::DiscoveredShell;
-use termior_theme::{
-    resolve_active_palette, themes_for_native_appearance, NativeAppearance, ThemeLibrary,
-};
+use termior_theme::{themes_for_native_appearance, NativeAppearance, ThemeLibrary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum EditField {
@@ -54,7 +52,7 @@ enum EditField {
 }
 
 type SaveCallback = Box<dyn Fn(&Settings, &mut App)>;
-type ThemePreviewCallback = Box<dyn Fn(&Settings, &mut App)>;
+type ThemePreviewCallback = Box<dyn Fn(&Settings, &ThemeLibrary, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectMenu {
@@ -110,6 +108,8 @@ pub struct SettingsView {
     /// 后台探测的本机 shell 列表（shell 下拉与 WSL 勾选用）；含 wsl.exe
     /// 子进程调用，异步填充。
     discovered_shells: Vec<DiscoveredShell>,
+    /// Keep the path editor open even when its value matches a discovered shell.
+    manual_shell: bool,
     /// 内容区滚动容器句柄 + 拖拽滚动条状态（配置项多时右侧出现滚动条）。
     scroll: gpui::ScrollHandle,
     agent_usage: Option<DiskUsage>,
@@ -199,6 +199,7 @@ impl SettingsView {
             save_generation: 0,
             settings_dirty: false,
             discovered_shells: Vec::new(),
+            manual_shell: false,
             scroll: gpui::ScrollHandle::new(),
             agent_usage: None,
             agent_usage_error: None,
@@ -237,6 +238,10 @@ impl SettingsView {
     }
 
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page || self.capture_shortcut.is_some() {
+            self.status.clear();
+        }
+        self.capture_shortcut = None;
         self.commit_edit();
         self.schedule_save_if_dirty(cx);
         self.inputs.clear();
@@ -323,6 +328,7 @@ impl Focusable for SettingsView {
 
 impl gpui::Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::TestSupportExt;
         self.palette = crate::ui::palette(cx);
         self.prepare_inputs(window, cx);
         let p = self.palette.clone();
@@ -343,6 +349,7 @@ impl gpui::Render for SettingsView {
             let active = self.page == page;
             div()
                 .id(SharedString::from(format!("settings-nav-{page:?}")))
+                .test_support()
                 .w_full()
                 .flex_shrink_0()
                 .px_3()
@@ -366,16 +373,16 @@ impl gpui::Render for SettingsView {
                 )
         });
         div()
+            .id("settings-root")
             .track_focus(&focus)
             .capture_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.select_menu.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
+            // Menu options consume clicks. Closing on mouse-down would unmount
+            // the option before mouse-up when a frame is drawn between them.
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.select_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .flex()
             .size_full()
             .bg(crate::ui::color(p.background))

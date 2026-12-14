@@ -156,6 +156,15 @@ pub struct UserKeyBinding {
 }
 
 impl UserKeyBinding {
+    // GPUI reports lowercase letters. Defaults use uppercase, and outside
+    // macOS the primary modifier and literal Ctrl dispatch the same chord.
+    fn same_chord(&self, other: &Self) -> bool {
+        (self.primary == other.primary || Platform::current() != Platform::Mac)
+            && self.shift == other.shift
+            && self.alt == other.alt
+            && self.key.eq_ignore_ascii_case(&other.key)
+    }
+
     pub fn display(&self, platform: Platform) -> String {
         let mut parts = Vec::new();
         parts.push(if self.primary && platform == Platform::Mac {
@@ -217,7 +226,7 @@ impl UserKeymap {
         if let Some((existing, _)) = self
             .bindings
             .iter()
-            .find(|(existing, value)| **existing != action && **value == binding)
+            .find(|(existing, value)| **existing != action && value.same_chord(&binding))
         {
             return Err(KeymapConflict {
                 existing: *existing,
@@ -230,7 +239,7 @@ impl UserKeymap {
     pub fn action_for(&self, binding: &UserKeyBinding) -> Option<KeyAction> {
         self.bindings
             .iter()
-            .find_map(|(action, value)| (value == binding).then_some(*action))
+            .find_map(|(action, value)| value.same_chord(binding).then_some(*action))
     }
 }
 
@@ -406,6 +415,25 @@ mod tests {
             assert_eq!(p, Platform::Mac);
         } else {
             assert_eq!(p, Platform::Linux);
+        }
+    }
+
+    #[test]
+    fn conflicts_match_the_keys_dispatched_by_the_platform() {
+        let mut map = UserKeymap::default();
+        let original = map.clone();
+        let mut chord = UserKeyBinding::from(&KeyBinding::primary("e"));
+        assert_eq!(map.action_for(&chord), Some(KeyAction::NewEditorTab));
+        let conflict = map
+            .rebind(KeyAction::NewTerminalTab, chord.clone())
+            .unwrap_err();
+        assert_eq!(conflict.existing, KeyAction::NewEditorTab);
+        assert_eq!(map, original);
+        chord.key = "tab".into();
+        if cfg!(target_os = "macos") {
+            assert_eq!(map.action_for(&chord), None);
+        } else {
+            assert_eq!(map.action_for(&chord), Some(KeyAction::CycleTabs));
         }
     }
 
