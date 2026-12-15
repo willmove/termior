@@ -3076,7 +3076,14 @@ mod protocol_tests {
                 cx,
             )
         });
-        let command=format!("$d='{path}'; [IO.File]::WriteAllText(\"$d/ready\",'1'); for($i=0;$i -lt 100;$i++){{ [Console]::WriteLine(('日志'*32)); Start-Sleep -Milliseconds 5 }}; [IO.File]::WriteAllText(\"$d/result\",[Console]::ReadLine())\r");
+        // Use the wide console reader. The runner's OEM code page otherwise
+        // replaces CJK input with '?' when the test process calls ReadLine.
+        let command = format!(
+            "[Console]::InputEncoding=[Text.Encoding]::Unicode; $d='{path}'; \
+             [IO.File]::WriteAllText(\"$d/ready\",'1'); \
+             for($i=0;$i -lt 100;$i++){{ [Console]::WriteLine(('日志'*32)); Start-Sleep -Milliseconds 5 }}; \
+             [IO.File]::WriteAllText(\"$d/result\",[Console]::ReadLine())\r"
+        );
         cx.update_window(window.into(), |terminal, window, cx| {
             window.draw(cx).clear(cx);
             window.simulate_next_frame(cx);
