@@ -60,7 +60,7 @@ def cargo_about(directory):
         # Upstream provides no Intel Mac binary for this version.
         subprocess.run(
             ["cargo", "install", "--locked", "--debug", "--root", str(directory),
-             "cargo-about", "--version", f"={VERSION}"],
+             "cargo-about", "--version", f"={VERSION}", "--features", "cli"],
             cwd=ROOT, check=True,
         )
         return directory / "bin/cargo-about"

@@ -205,11 +205,12 @@ jobs:
           (cd "$review_dir" && "$appimage" --appimage-extract >/dev/null)
           tarball="$review_dir/tar/$package"
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
+          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers fonts-dejavu-core rpm rpm2cpio cpio
           xvfb-run -a python scripts/verify-upgrade.py "$tarball"
           python packaging/verify-release-assets.py "$tarball" "$tarball" "$tarball/bin/termior"
           deb="$review_dir/deb"
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
+          bash packaging/linux/build-rpm.sh
           image="$review_dir/squashfs-root"
           archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
           if [[ "$TERMIOR_ARCH" == aarch64 ]]; then
@@ -283,6 +284,7 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*.deb
+            dist/*.rpm
             dist/*.AppImage
             dist/*.sha256
           if-no-files-found: error
@@ -303,14 +305,22 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           for arch in x86_64 aarch64; do
-            for suffix in windows-$arch{.zip,-setup.exe} macos-$arch{.tar.gz,.dmg} linux-$arch{.tar.gz,.deb,.AppImage}; do
+            for suffix in windows-$arch{.zip,-setup.exe} macos-$arch{.tar.gz,.dmg} linux-$arch{.tar.gz,.deb,.rpm,.AppImage}; do
               test -s "termior-$version-$suffix.sha256"
             done
           done
           test -s "termior-$version-third-party-sources.tar.gz.sha256"
           test -s "termior-$version-linux-aarch64-appimage-sources.tar.gz.sha256"
-          test "$(find . -type f | wc -l)" -eq 32
-          sha256sum --strict -c *.sha256
+          test "$(find . -type f | wc -l)" -eq 36
+          for checksum in *.sha256; do
+            asset=${checksum%.sha256}
+            test -s "$asset"
+            digest=$(sha256sum "$asset" | cut -d ' ' -f1)
+            if [[ "$(tr -d '\r' < "$checksum")" != "$digest  $asset" ]]; then
+              echo "Invalid checksum or filename in $checksum" >&2
+              exit 1
+            fi
+          done
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -321,5 +331,6 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*.deb
+            dist/*.rpm
             dist/*.AppImage
             dist/*.sha256

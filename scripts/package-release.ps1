@@ -44,7 +44,8 @@ function Assert-SizeAndChecksum {
         throw ("{0} is {1:N2} MiB, above the {2} MiB release limit" -f $info.Name, $mib, $MaxMiB)
     }
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-    Set-Content -LiteralPath "$Path.sha256" -Value "$hash  $($info.Name)" -Encoding ascii
+    # Keep checksum records portable to Unix tools even when packaged on Windows.
+    Set-Content -LiteralPath "$Path.sha256" -Value "$hash  $($info.Name)`n" -Encoding ascii -NoNewline
     Write-Output ("Packaged {0} ({1:N2} MiB)" -f $info.FullName, $mib)
     Write-Output $hash
 }

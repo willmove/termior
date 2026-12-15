@@ -1,6 +1,7 @@
 """Check the documents and embedded assets in an unpacked release package."""
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import sys
@@ -20,6 +21,22 @@ def same_file(expected, packaged):
         raise ValueError(f"{packaged} differs from {expected}")
 
 
+def executable_arch(data):
+    # Both Windows on ARM and Apple Silicon can run Intel apps via translation.
+    # Check the payload itself, even after a successful native launch test.
+    if data.startswith(b"MZ"):
+        offset = int.from_bytes(data[60:64], "little")
+        if data[offset:offset + 4] != b"PE\0\0":
+            raise ValueError("Missing PE signature")
+        return {0x8664: "x86_64", 0xAA64: "aarch64"}.get(
+            int.from_bytes(data[offset + 4:offset + 6], "little"))
+    if data.startswith(b"\x7fELF\x02\x01"):
+        return {62: "x86_64", 183: "aarch64"}.get(int.from_bytes(data[18:20], "little"))
+    if data.startswith(b"\xcf\xfa\xed\xfe"):
+        return {0x1000007: "x86_64", 0x100000C: "aarch64"}.get(int.from_bytes(data[4:8], "little"))
+    raise ValueError("Unsupported executable format")
+
+
 def verify(package, documents, binary, source_archive=None):
     for filename in DOCUMENTS:
         original = ROOT / ("target/release" if filename not in DOCUMENTS[:3] else "")
@@ -35,6 +52,9 @@ def verify(package, documents, binary, source_archive=None):
     icon_source = (ROOT / "crates/termior-ui-kit/src/icon.rs").read_text(encoding="utf-8")
     icons = re.findall(r'\w+\s*=>\s*"([a-z-]+)",', icon_source)
     data = binary.read_bytes()
+    expected_arch = os.environ.get("TERMIOR_ARCH")
+    if expected_arch and executable_arch(data) != expected_arch:
+        raise ValueError(f"{binary} does not match the {expected_arch} package")
     for icon in icons:
         artwork = (ROOT / f"assets/icons/ui/{icon}.svg").read_bytes()
         if artwork not in data:
