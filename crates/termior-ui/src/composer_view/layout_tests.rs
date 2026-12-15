@@ -436,6 +436,67 @@ fn snippet_command_saves_and_hash_completion_inserts_handle() {
     });
 }
 
+/// Kit's textarea binds Tab to its own indentation and Kit's Root binds Tab
+/// to focus traversal. Both resolve before `key_down`, so accepting a
+/// suggestion depends on the composer seeing the action first.
+#[test]
+fn tab_accepts_a_suggestion_through_kit_root() {
+    let mut cx = TestAppContext::single();
+    let (composer, _, cx) = crate::test_kit::in_kit_root(&mut cx, |_, cx| ComposerView::new(cx));
+    type_text(&composer, cx, "/pl");
+    draw(cx);
+    cx.update(|window, cx| {
+        let input = composer.read(cx).prompt.clone().unwrap();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("tab");
+    composer.read_with(cx, |view, _| {
+        assert_eq!(
+            view.mode,
+            Mode::Plan,
+            "Tab must run the highlighted command"
+        );
+        assert!(view.draft.input.is_empty());
+    });
+    cx.update(|window, cx| {
+        assert!(
+            composer
+                .read(cx)
+                .prompt
+                .as_ref()
+                .unwrap()
+                .focus_handle(cx)
+                .is_focused(window),
+            "Tab left the prompt"
+        );
+    });
+}
+
+/// The same holds for the arrows the textarea binds to cursor movement.
+#[test]
+fn arrow_keys_move_through_path_suggestions_through_kit_root() {
+    let mut cx = TestAppContext::single();
+    let (composer, _, cx) = crate::test_kit::in_kit_root(&mut cx, |_, cx| ComposerView::new(cx));
+    composer.update(cx, |view, _| {
+        view.workspace_paths = vec!["src/alpha.rs".into(), "src/beta.rs".into()];
+    });
+    type_text(&composer, cx, "@a");
+    draw(cx);
+    cx.update(|window, cx| {
+        let input = composer.read(cx).prompt.clone().unwrap();
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("down");
+    composer.read_with(cx, |view, _| {
+        assert_eq!(view.path_suggestions.len(), 2);
+        assert_eq!(view.selected_path_suggestion, 1);
+    });
+    cx.simulate_keystrokes("up");
+    composer.read_with(cx, |view, _| assert_eq!(view.selected_path_suggestion, 0));
+}
+
 #[test]
 fn invalid_snippet_command_keeps_input_for_correction() {
     let mut cx = TestAppContext::single();

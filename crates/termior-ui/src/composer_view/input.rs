@@ -390,16 +390,8 @@ impl ComposerView {
         }
         // Kit handles selection, navigation, text paste and Shift+Enter. Capture
         // only conversation shortcuts and completions before the textarea.
-        let suggested = !self.path_suggestions.is_empty()
-            || !self.slash_suggestions.is_empty()
-            || !self.snippet_suggestions.is_empty();
         let key = event.keystroke.key.as_str();
-        if (matches!(key, "enter" | "return") && !modifiers.shift)
-            || (suggested && matches!(key, "up" | "down" | "escape"))
-            || (!modifiers.shift
-                && key == "tab"
-                && (!self.slash_suggestions.is_empty() || !self.snippet_suggestions.is_empty()))
-        {
+        if self.suggestion_key_taken(key, modifiers.shift) {
             cx.stop_propagation();
         }
         if primary && event.keystroke.key.eq_ignore_ascii_case("c") && self.text_selection.is_some()
@@ -419,100 +411,8 @@ impl ComposerView {
             self.schedule_attach_clipboard(cx);
             return;
         }
-        if !self.slash_suggestions.is_empty() {
-            match event.keystroke.key.as_str() {
-                "up" => {
-                    self.selected_slash_suggestion =
-                        self.selected_slash_suggestion.saturating_sub(1);
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    self.selected_slash_suggestion = (self.selected_slash_suggestion + 1)
-                        .min(self.slash_suggestions.len().saturating_sub(1));
-                    cx.notify();
-                    return;
-                }
-                "enter" | "return" | "tab" if !event.keystroke.modifiers.shift => {
-                    if let Some(command) = self
-                        .slash_suggestions
-                        .get(self.selected_slash_suggestion)
-                        .copied()
-                    {
-                        self.run_slash_command(command, cx);
-                    }
-                    return;
-                }
-                "escape" => {
-                    self.slash_suggestions.clear();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if !self.snippet_suggestions.is_empty() {
-            match event.keystroke.key.as_str() {
-                "up" => {
-                    self.selected_snippet_suggestion =
-                        self.selected_snippet_suggestion.saturating_sub(1);
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    self.selected_snippet_suggestion = (self.selected_snippet_suggestion + 1)
-                        .min(self.snippet_suggestions.len().saturating_sub(1));
-                    cx.notify();
-                    return;
-                }
-                "enter" | "return" | "tab" if !event.keystroke.modifiers.shift => {
-                    if let Some(snippet) = self
-                        .snippet_suggestions
-                        .get(self.selected_snippet_suggestion)
-                    {
-                        let handle = snippet.handle.clone();
-                        self.accept_snippet_suggestion(handle, cx);
-                    }
-                    return;
-                }
-                "escape" => {
-                    self.snippet_suggestions.clear();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if !self.path_suggestions.is_empty() {
-            match event.keystroke.key.as_str() {
-                "up" => {
-                    self.selected_path_suggestion = self.selected_path_suggestion.saturating_sub(1);
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    self.selected_path_suggestion = (self.selected_path_suggestion + 1)
-                        .min(self.path_suggestions.len().saturating_sub(1));
-                    cx.notify();
-                    return;
-                }
-                "enter" | "return" if !modifiers.shift => {
-                    if let Some(path) = self
-                        .path_suggestions
-                        .get(self.selected_path_suggestion)
-                        .cloned()
-                    {
-                        self.accept_path_suggestion(path, cx);
-                    }
-                    return;
-                }
-                "escape" => {
-                    self.path_suggestions.clear();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
+        if self.handle_suggestion_key(key, modifiers.shift, cx) {
+            return;
         }
         match event.keystroke.key.as_str() {
             "escape" if self.mode_menu_open => self.mode_menu_open = false,
@@ -525,6 +425,121 @@ impl ComposerView {
         }
         self.update_suggestions();
         cx.notify();
+    }
+
+    /// Whether the composer, not the textarea, takes this key: unshifted
+    /// Enter submits, and an open suggestion list owns the arrows, Escape and
+    /// unshifted Tab.
+    fn suggestion_key_taken(&self, key: &str, shift: bool) -> bool {
+        let listed = !self.path_suggestions.is_empty()
+            || !self.slash_suggestions.is_empty()
+            || !self.snippet_suggestions.is_empty();
+        match key {
+            "enter" | "return" => !shift,
+            "up" | "down" | "escape" => listed,
+            "tab" => {
+                !shift
+                    && (!self.slash_suggestions.is_empty() || !self.snippet_suggestions.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Navigates, accepts or dismisses the open suggestion list. Returns
+    /// whether the key was consumed.
+    fn handle_suggestion_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        let key = match key {
+            "enter" | "return" if shift => return false,
+            "tab" if shift => return false,
+            other => other,
+        };
+        if !self.slash_suggestions.is_empty() {
+            match key {
+                "up" => {
+                    self.selected_slash_suggestion =
+                        self.selected_slash_suggestion.saturating_sub(1);
+                }
+                "down" => {
+                    self.selected_slash_suggestion = (self.selected_slash_suggestion + 1)
+                        .min(self.slash_suggestions.len().saturating_sub(1));
+                }
+                "enter" | "return" | "tab" => {
+                    if let Some(command) = self
+                        .slash_suggestions
+                        .get(self.selected_slash_suggestion)
+                        .copied()
+                    {
+                        self.run_slash_command(command, cx);
+                    }
+                }
+                "escape" => self.slash_suggestions.clear(),
+                _ => return false,
+            }
+        } else if !self.snippet_suggestions.is_empty() {
+            match key {
+                "up" => {
+                    self.selected_snippet_suggestion =
+                        self.selected_snippet_suggestion.saturating_sub(1);
+                }
+                "down" => {
+                    self.selected_snippet_suggestion = (self.selected_snippet_suggestion + 1)
+                        .min(self.snippet_suggestions.len().saturating_sub(1));
+                }
+                "enter" | "return" | "tab" => {
+                    if let Some(snippet) = self
+                        .snippet_suggestions
+                        .get(self.selected_snippet_suggestion)
+                    {
+                        let handle = snippet.handle.clone();
+                        self.accept_snippet_suggestion(handle, cx);
+                    }
+                }
+                "escape" => self.snippet_suggestions.clear(),
+                _ => return false,
+            }
+        } else if !self.path_suggestions.is_empty() {
+            match key {
+                "up" => {
+                    self.selected_path_suggestion = self.selected_path_suggestion.saturating_sub(1);
+                }
+                "down" => {
+                    self.selected_path_suggestion = (self.selected_path_suggestion + 1)
+                        .min(self.path_suggestions.len().saturating_sub(1));
+                }
+                "enter" | "return" => {
+                    if let Some(path) = self
+                        .path_suggestions
+                        .get(self.selected_path_suggestion)
+                        .cloned()
+                    {
+                        self.accept_path_suggestion(path, cx);
+                    }
+                }
+                "escape" => self.path_suggestions.clear(),
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Kit binds Tab and the arrows to textarea actions, which resolve before
+    /// `key_down`. While a suggestion list would take the key, this claims it
+    /// in the action's capture phase, ahead of the textarea's own handler.
+    pub(super) fn claim_suggestion_action(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.read(cx).is_composing())
+            || !self.suggestion_key_taken(key, false)
+        {
+            return;
+        }
+        if self.handle_suggestion_key(key, false, cx) {
+            cx.stop_propagation();
+        }
     }
 
     pub(super) fn render_attachment_chips(

@@ -1520,6 +1520,9 @@ impl Render for TerminalView {
                 }),
             )
             .track_focus(&focus)
+            // Kit's Root binds Tab to focus traversal and the copy chord to
+            // Copy. Leave both to `handle_key_down` while this pane is focused.
+            .key_context(termior_ui_kit::RAW_KEYS_CONTEXT)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
@@ -2982,6 +2985,116 @@ mod protocol_tests {
                 "Enter did not submit to PTY"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until the shell has written `expected` to `path`.
+    fn wait_for_file(path: &std::path::Path, expected: &[u8], what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(path).ok().as_deref() != Some(expected) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: {:?} never contained {expected:?}",
+                path.file_name()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Kit's Root binds Tab / Shift-Tab to focus traversal and the copy chord
+    /// to Copy, and GPUI resolves bindings before raw key-down handlers. Drive
+    /// the keys through the real dispatch path, under a Root with a second tab
+    /// stop, and read what the shell receives.
+    #[cfg(unix)]
+    #[test]
+    fn keys_bound_by_kit_root_reach_the_pty_and_keep_terminal_focus() {
+        struct Case {
+            name: &'static str,
+            keystroke: &'static str,
+            bytes: usize,
+            expected: &'static [u8],
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: String| directory.path().join(name);
+        let quoted = |name: String| path(name).to_string_lossy().replace('\'', "'\\''");
+        // Raw mode before the marker: a key that arrives before `head` starts
+        // waits in the input queue instead of being edited by the shell's
+        // line editor or turned into a signal.
+        let reader = |case: &Case| {
+            format!(
+                "stty -icanon -echo -isig; printf ok > '{}'; head -c {} > '{}'",
+                quoted(format!("ready-{}", case.name)),
+                case.bytes,
+                quoted(format!("out-{}", case.name))
+            )
+        };
+        let mut cases = vec![
+            Case {
+                name: "tab",
+                keystroke: "tab",
+                bytes: 1,
+                expected: b"\t",
+            },
+            Case {
+                name: "backtab",
+                keystroke: "shift-tab",
+                bytes: 3,
+                expected: b"\x1b[Z",
+            },
+        ];
+        #[cfg(not(target_os = "macos"))]
+        cases.push(Case {
+            name: "interrupt",
+            keystroke: "ctrl-c",
+            bytes: 1,
+            expected: b"\x03",
+        });
+
+        let mut cx = TestAppContext::single();
+        let bridge = TerminalBridge::spawn(&PtySessionConfig {
+            shell: Some(ShellKind::Bash),
+            shell_program: Some("/bin/bash".into()),
+            ..Default::default()
+        })
+        .expect("PTY spawn");
+        let (terminal, _, cx) = crate::test_kit::in_kit_root(&mut cx, |_, cx| {
+            TerminalView::from_bridge(
+                bridge,
+                default_theme().palette().clone(),
+                TerminalSettings::default(),
+                UserKeymap::default(),
+                cx,
+            )
+        });
+        let focus = cx.update(|window, cx| {
+            let focus = terminal.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            let _ = window.draw(cx);
+            focus
+        });
+
+        for case in &cases {
+            let command = reader(case);
+            cx.update(|_, cx| {
+                terminal.update(cx, |view, _| {
+                    view.write_input(command.as_bytes()).unwrap();
+                    view.write_input(b"\r").unwrap();
+                });
+            });
+            wait_for_file(&path(format!("ready-{}", case.name)), b"ok", case.name);
+            cx.simulate_keystrokes(case.keystroke);
+            cx.update(|window, _| {
+                assert!(
+                    focus.is_focused(window),
+                    "{} moved focus out of the terminal",
+                    case.keystroke
+                );
+            });
+            wait_for_file(
+                &path(format!("out-{}", case.name)),
+                case.expected,
+                case.name,
+            );
         }
     }
 

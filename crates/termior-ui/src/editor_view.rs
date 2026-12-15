@@ -468,15 +468,46 @@ impl EditorView {
             self.dismiss_completion();
             cx.notify();
         } else if key == "tab" && self.ghost_text().is_some() {
-            if let Some(text) = self.completion.accept(self.buffer.revision()) {
-                state.update(cx, |input, cx| input.replace(text, window, cx));
-                let (shown, used) = COMPLETIONS.get();
-                COMPLETIONS.set((shown, used + 1));
-            }
+            self.accept_ghost_text(window, cx);
         } else {
             return;
         }
         cx.stop_propagation();
+    }
+
+    /// Accepts the showing ghost suggestion. Returns whether there was one.
+    fn accept_ghost_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.completion.accept(self.buffer.revision()) else {
+            return false;
+        };
+        let Some(state) = self.state.clone() else {
+            return false;
+        };
+        state.update(cx, |input, cx| input.replace(text, window, cx));
+        let (shown, used) = COMPLETIONS.get();
+        COMPLETIONS.set((shown, used + 1));
+        true
+    }
+
+    /// Kit binds Tab to the editor's indentation, which resolves before
+    /// `key_down`. A showing suggestion takes the action in its capture phase,
+    /// under the conditions `handle_key_down` edits under.
+    fn claim_tab_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let edits = self.state.as_ref().is_some_and(|state| {
+            let state = state.read(cx);
+            !state.is_composing()
+                && !state.search_session().open
+                && !(self.vim_enabled && self.vim.mode() != VimMode::Insert)
+        });
+        if edits
+            && !self.loading
+            && self.load_error.is_none()
+            && !self.buffer.is_large()
+            && self.accept_ghost_text(window, cx)
+        {
+            cx.notify();
+            cx.stop_propagation();
+        }
     }
 
     fn sync_cursor(&mut self, state: &EditorState) -> bool {
@@ -930,6 +961,13 @@ impl gpui::Render for EditorView {
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_key_down))
+            // Kit binds Tab to the editor's indentation, and actions resolve
+            // before `key_down`. Let a ghost suggestion claim it first.
+            .capture_action(cx.listener(
+                |this, _: &gpui::component::input::IndentInline, window, cx| {
+                    this.claim_tab_action(window, cx)
+                },
+            ))
             .bg(parse_hex(&theme.background))
             .text_color(parse_hex(&theme.foreground))
             .flex()
@@ -1067,6 +1105,48 @@ mod tests {
                 "0".repeat(32)
             );
             assert_eq!(editor.read(cx).revision(), 32);
+        });
+    }
+
+    /// Kit binds Tab to the editor's own indentation, which resolves before
+    /// `key_down`, so accepting a ghost suggestion needs the key first.
+    #[gpui::test]
+    fn tab_accepts_ghost_text_through_kit_root(cx: &mut gpui::TestAppContext) {
+        let (editor, _, cx) = crate::test_kit::in_kit_root(cx, |_, cx| {
+            EditorView::from_buffer(
+                EditorBuffer::new("fn main() {\n    \n}\n"),
+                SyntaxLanguage::Rust,
+                "ghost.rs".into(),
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx).state.clone().unwrap();
+            state.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_selected_range(13..13, cx);
+            });
+        });
+        // A suggestion arrives once the edit's events have settled.
+        cx.run_until_parked();
+        editor.update(cx, |view, _| {
+            view.completion.set_enabled(true);
+            assert!(view.completion.request(view.buffer.revision()));
+            assert!(view
+                .completion
+                .receive(view.buffer.revision(), "println!(\"hi\");"));
+            assert!(view.ghost_text().is_some());
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|_, cx| {
+            let view = editor.read(cx);
+            assert!(
+                view.text().contains("println!(\"hi\");"),
+                "Tab must accept the suggestion, got {:?}",
+                view.text()
+            );
+            assert!(view.ghost_text().is_none());
         });
     }
 

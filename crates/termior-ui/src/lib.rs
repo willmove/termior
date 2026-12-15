@@ -30,6 +30,8 @@ pub mod ssh_askpass;
 mod ssh_view;
 mod terminal_output;
 mod terminal_view;
+#[cfg(test)]
+mod test_kit;
 mod text_selection;
 mod ui;
 mod updater;

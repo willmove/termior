@@ -376,6 +376,12 @@ impl gpui::Render for SettingsView {
             .id("settings-root")
             .track_focus(&focus)
             .capture_key_down(cx.listener(Self::handle_key_down))
+            // Kit's Root binds Tab to focus traversal. The forms rely on it to
+            // move between fields, but while a shortcut is being recorded the
+            // recorder answers every key, Tab included.
+            .when(self.capture_shortcut.is_some(), |root| {
+                root.key_context(termior_ui_kit::RAW_KEYS_CONTEXT)
+            })
             // Menu options consume clicks. Closing on mouse-down would unmount
             // the option before mouse-up when a frame is drawn between them.
             .on_click(cx.listener(|this, _, _, cx| {

@@ -1150,6 +1150,9 @@ impl Render for SshView {
                 .flex_col()
                 .gap(px(space::MD))
                 .track_focus(&self.focus)
+                // Kit's Root binds Tab to focus traversal; the form orders its
+                // own fields and keeps the key.
+                .key_context(termior_ui_kit::RAW_KEYS_CONTEXT)
                 .capture_key_down(cx.listener(Self::key))
                 .child(
                     div()
@@ -1644,6 +1647,7 @@ impl Render for SshView {
             .role(Role::Group)
             .aria_label(t!("ssh.manager.aria"))
             .track_focus(&self.focus)
+            .key_context(termior_ui_kit::RAW_KEYS_CONTEXT)
             .capture_key_down(cx.listener(Self::key))
             .size_full()
             .p(px(space::LG))
@@ -1912,6 +1916,59 @@ mod tests {
         assert!(credentials::load(&profile, Kind::Password)
             .unwrap()
             .is_none());
+    }
+
+    /// Kit's Root binds Tab to focus traversal and GPUI resolves bindings
+    /// before raw key handlers, so the form's own field order only applies to
+    /// a Tab that reaches `SshView::key`.
+    #[test]
+    fn tab_follows_the_field_order_through_kit_root() {
+        let mut cx = TestAppContext::single();
+        let (view, other, cx) = crate::test_kit::in_kit_root(&mut cx, |_, cx| {
+            SshView::new(None, Box::new(|_, _| {}), cx)
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+        };
+        draw(cx);
+
+        // Most fields are Kit inputs, whose own Tab binding outranks the form's.
+        cx.update(|window, cx| {
+            let input = view.read(cx).inputs[0].clone().unwrap();
+            input.update(cx, |state, cx| state.focus(window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.field, 9, "Tab must follow the form's field order");
+            assert!(v.focus.contains_focused(window, cx), "Tab left the form");
+            assert!(!other.is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        view.read_with(cx, |v, _| assert_eq!(v.field, 0));
+
+        // Secret fields edit through the view's own focus handle, not a Kit input.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.field = 7;
+                v.focus_requested = false;
+                window.focus(&v.focus, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.field, 8);
+            assert!(v.focus.contains_focused(window, cx), "Tab left the form");
+            assert!(!other.is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        view.read_with(cx, |v, _| assert_eq!(v.field, 7));
     }
 
     #[test]

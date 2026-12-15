@@ -47,11 +47,37 @@ pub use menu::{menu_hint, menu_item, menu_panel, menu_separator};
 #[cfg(feature = "gpui-kit")]
 pub use scroll::scrollbar;
 
+/// Key context for views that read Tab, Shift+Tab and the platform copy chord
+/// as raw keys (the terminal completes on Tab and interrupts on Ctrl+C).
+///
+/// Kit's Root binds those keystrokes to focus traversal and Copy, and GPUI
+/// resolves bindings before `key_down` handlers. The bindings below remove
+/// them for the subtree. Bindings from components deeper in the view still
+/// run first, so an input opened over such a view keeps its own keys.
+#[cfg(feature = "gpui-kit")]
+pub const RAW_KEYS_CONTEXT: &str = "TermiorRawKeys";
+
+/// Runs once per App, together with Kit's own bindings.
+#[cfg(feature = "gpui-kit")]
+fn bind_raw_keys(cx: &mut gpui::App) {
+    let copy_chord = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    cx.bind_keys([
+        gpui::KeyBinding::new("tab", gpui::NoAction, Some(RAW_KEYS_CONTEXT)),
+        gpui::KeyBinding::new("shift-tab", gpui::NoAction, Some(RAW_KEYS_CONTEXT)),
+        gpui::KeyBinding::new(copy_chord, gpui::NoAction, Some(RAW_KEYS_CONTEXT)),
+    ]);
+}
+
 /// Initialize the component globals once per App (including isolated test apps).
 #[cfg(feature = "gpui-kit")]
 pub fn init(cx: &mut gpui::App) {
     if !cx.has_global::<gpui::component::Theme>() {
         gpui::init(cx);
+        bind_raw_keys(cx);
     }
     gpui::component::set_locale(termior_i18n::current_locale());
 }
@@ -71,6 +97,7 @@ pub fn init_with_monospace(cx: &mut gpui::App, family: gpui::SharedString) {
     theme.mono_font_family = family;
     cx.set_global(theme);
     gpui::init(cx);
+    bind_raw_keys(cx);
     // Kit only installs the registry defaults itself when it creates the
     // Theme. Preserve both configurations, including syntax highlighting.
     let registry = ThemeRegistry::global(cx);

@@ -201,6 +201,41 @@ fn enter_adds_one_model_but_keeps_multiline_instructions_focused(cx: &mut TestAp
     });
 }
 
+/// Kit's Root binds Tab to focus traversal and resolves it before `key_down`,
+/// so a Tab pressed while recording a shortcut would move focus instead of
+/// being answered like any other unmodified key.
+#[gpui::test]
+fn tab_while_recording_a_shortcut_keeps_focus(cx: &mut TestAppContext) {
+    let (view, other, cx) = crate::test_kit::in_kit_root(cx, |_, cx| {
+        SettingsView::new(Settings::default(), None, None, None, None, cx)
+    });
+    // The test backend requires an activation event to deliver focus/blur.
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |view, cx| {
+            view.capture_shortcut(KeyAction::NewTerminalTab, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    press_and_redraw(cx, "tab");
+    cx.update(|window, cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.capture_shortcut,
+            Some(KeyAction::NewTerminalTab),
+            "the recorder stays armed"
+        );
+        assert!(
+            view.focus_handle(cx).is_focused(window),
+            "Tab moved focus while recording"
+        );
+        assert!(!other.is_focused(window));
+    });
+}
+
 #[gpui::test]
 fn leaving_shortcuts_cancels_capture(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| {

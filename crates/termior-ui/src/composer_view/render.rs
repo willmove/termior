@@ -198,6 +198,18 @@ impl gpui::Render for ComposerView {
             .text_color(crate::ui::color(p.foreground))
             .track_focus(&focus)
             .capture_key_down(cx.listener(Self::handle_key_down))
+            // Kit binds Tab and the arrows to textarea actions, and actions
+            // resolve before `key_down`. Let an open suggestion list claim
+            // them in the capture phase, ahead of the textarea.
+            .capture_action(
+                claim_for_suggestions::<gpui::component::input::IndentInline>(cx, "tab"),
+            )
+            .capture_action(claim_for_suggestions::<gpui::component::input::MoveUp>(
+                cx, "up",
+            ))
+            .capture_action(claim_for_suggestions::<gpui::component::input::MoveDown>(
+                cx, "down",
+            ))
             // 面板空白处点击收起模式下拉；chip 与菜单项各自 stop_propagation。
             .on_mouse_down(
                 MouseButton::Left,
@@ -592,5 +604,16 @@ impl gpui::Render for ComposerView {
             })
             .when_some(agent_menu, |root, menu| root.child(menu))
             .when_some(model_menu, |root, menu| root.child(menu))
+    }
+}
+
+/// Hands a textarea action to the composer's suggestion list, if one is open.
+fn claim_for_suggestions<A: gpui::Action>(
+    cx: &Context<ComposerView>,
+    key: &'static str,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let view = cx.weak_entity();
+    move |_, _, cx| {
+        let _ = view.update(cx, |view, cx| view.claim_suggestion_action(key, cx));
     }
 }
