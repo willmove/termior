@@ -131,7 +131,12 @@ fn verify(root: &Path, name: &str) {
 #[test]
 fn local_project_target() {
     let space = tempfile::tempdir().unwrap();
-    verify(&space.path().join("same-project"), "Local");
+    // Match valid_workspace in the desktop entry point. CI supplies an 8.3
+    // TEMP path (RUNNER~1), while libgit2 reports the expanded directory.
+    let canonical = space.path().canonicalize().unwrap();
+    let text = canonical.to_str().unwrap();
+    let root = Path::new(text.strip_prefix(r"\\?\").unwrap_or(text));
+    verify(&root.join("same-project"), "Local");
 }
 
 #[test]
