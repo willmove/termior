@@ -27,22 +27,30 @@ env:
 
 jobs:
   package:
-    name: Package (${{ matrix.platform }})
+    name: Package (${{ matrix.platform }}-${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(inputs.linux_windows_only && '["linux","windows"]' || '["linux","macos","windows"]') }}
-    runs-on: ${{ matrix.platform == 'linux' && 'ubuntu-latest' || format('{0}-latest', matrix.platform) }}
+        arch: [x86_64, aarch64]
+    runs-on: >-
+      ${{ matrix.platform == 'linux' && (matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') ||
+          matrix.platform == 'macos' && (matrix.arch == 'aarch64' && 'macos-15' || 'macos-15-intel') ||
+          (matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025') }}
+    env:
+      TERMIOR_ARCH: ${{ matrix.arch }}
     # Linux links inside an Ubuntu 20.04 image (glibc 2.31). Cold image builds
-    # plus a thin-LTO release need more than the previous 75 minute budget.
+    # plus a fat-LTO release need more than the previous 75 minute budget.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Resolve and validate version
         id: version
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          $requested = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}".TrimStart("v") }
+          $requested = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { $env:REQUESTED_VERSION } else { $env:GITHUB_REF_NAME.Substring(1) }
           $manifest = Get-Content Cargo.toml -Raw
           if ($manifest -notmatch '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') { throw "workspace package version not found" }
           if ($requested -ne $Matches[1]) { throw "Release version $requested does not match Cargo.toml version $($Matches[1])" }
@@ -60,6 +68,7 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: actions/setup-python@v5
+        if: runner.os != 'Windows' || matrix.arch != 'aarch64'
         with:
           python-version: '3.12'
       # Cargo registry and build cache. The action used to be spelled
@@ -74,24 +83,28 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-release-cargo-
         if: matrix.platform != 'linux'
       - name: Collect third-party notices and corresponding sources
         shell: bash
         run: |
           target=$(rustc -vV | sed -n 's/^host: //p')
-          if [[ '${{ matrix.platform }}' == linux ]]; then
+          [[ "$target" == "$TERMIOR_ARCH"-* ]] || { echo "Unexpected Rust host: $target"; exit 1; }
+          if [[ "$target" == x86_64-unknown-linux-gnu ]]; then
             python packaging/release-notices.py "$target" --collect-sources
             mkdir -p target/third-party-sources/rust
             cargo vendor --locked target/third-party-sources/rust/vendor > target/third-party-sources/rust/cargo-config.toml
             tar -czf target/third-party-sources/rust/vendor.tar.gz -C target/third-party-sources/rust vendor
             rm -r target/third-party-sources/rust/vendor
             git archive --format=tar.gz --prefix=termior/ HEAD > target/third-party-sources/termior-source.tar.gz
-            cp packaging/rebuild-distributed-sources.md target/third-party-sources/README.md
           else
             python packaging/release-notices.py "$target"
+          fi
+          if [[ '${{ matrix.platform }}' == linux ]]; then
+            mkdir -p target/third-party-sources
+            cp packaging/rebuild-distributed-sources.md target/third-party-sources/README.md
           fi
       # ubuntu-latest is glibc 2.39 (and moving to a newer image). Linking the
       # published binary there makes cargo-deb emit libc6 (>= 2.39). Linux
@@ -182,7 +195,7 @@ jobs:
         env:
           TERMIOR_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          package="termior-${TERMIOR_VERSION}-linux-x86_64"
+          package="termior-${TERMIOR_VERSION}-linux-$TERMIOR_ARCH"
           review_dir=$(mktemp -d)
           trap 'rm -rf "$review_dir"' EXIT
           mkdir "$review_dir/tar" "$review_dir/deb"
@@ -199,12 +212,19 @@ jobs:
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
           image="$review_dir/squashfs-root"
           archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
+          if [[ "$TERMIOR_ARCH" == aarch64 ]]; then
+            archive="$package-appimage-sources.tar.gz"
+          fi
           python packaging/verify-release-assets.py "$image" "$image/usr/share/doc/termior" "$image/usr/bin/termior" "dist/$archive"
           test -f "$image/usr/share/doc/termior/appimage-licenses/runtime/alpine-runtime.tsv"
           test -f "$image/usr/share/doc/termior/appimage-licenses/runtime/type2-runtime.LICENSE"
           (cd dist && sha256sum -c "$archive.sha256")
           tar -tzf "dist/$archive" > "$review_dir/source-files"
-          for path in termior-source.tar.gz rust/cargo-config.toml rust/vendor.tar.gz appimage-runtime/type2-runtime.tar.gz; do
+          required=(README.md appimage-runtime/type2-runtime.tar.gz ubuntu/ubuntu-libraries.tsv)
+          if [[ "$TERMIOR_ARCH" == x86_64 ]]; then
+            required+=(termior-source.tar.gz rust/cargo-config.toml rust/vendor.tar.gz)
+          fi
+          for path in "${required[@]}"; do
             grep -Fx "third-party-sources/$path" "$review_dir/source-files"
           done
       - name: Verify licenses in macOS release packages
@@ -233,7 +253,7 @@ jobs:
         env:
           TERMIOR_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $package = "termior-$env:TERMIOR_VERSION-windows-x86_64"
+          $package = "termior-$env:TERMIOR_VERSION-windows-$env:TERMIOR_ARCH"
           $reviewDir = Join-Path $env:RUNNER_TEMP "termior-release-check"
           $archiveDir = Join-Path $reviewDir "zip"
           $installDir = Join-Path $reviewDir "installed"
@@ -256,7 +276,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.platform }}
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist/*.zip
             dist/*.tar.gz
@@ -278,6 +298,19 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Verify complete release and checksum pairs
+        working-directory: dist
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for arch in x86_64 aarch64; do
+            for suffix in windows-$arch{.zip,-setup.exe} macos-$arch{.tar.gz,.dmg} linux-$arch{.tar.gz,.deb,.AppImage}; do
+              test -s "termior-$version-$suffix.sha256"
+            done
+          done
+          test -s "termior-$version-third-party-sources.tar.gz.sha256"
+          test -s "termior-$version-linux-aarch64-appimage-sources.tar.gz.sha256"
+          test "$(find . -type f | wc -l)" -eq 32
+          sha256sum --strict -c *.sha256
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

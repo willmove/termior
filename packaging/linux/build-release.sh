@@ -33,22 +33,29 @@ fi
 cargo build -p termior --release --locked
 
 arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')
-if [ "$arch" != "x86_64" ]; then
-  echo "error: Linux release packaging supports x86_64 only (host arch: ${arch:-unknown})" >&2
-  exit 1
-fi
+case "$arch" in
+  x86_64) deb_arch=amd64 ;;
+  aarch64) deb_arch=arm64 ;;
+  *) echo "Unsupported Linux architecture: $arch" >&2; exit 1 ;;
+esac
 
 mkdir -p dist
 deb="dist/termior-${TERMIOR_VERSION}-linux-${arch}.deb"
 rm -f "$deb" "$deb.sha256"
 cargo deb -p termior --no-build --no-strip --output "$deb"
+test "$(dpkg-deb -f "$deb" Architecture)" = "$deb_arch"
 hash=$(sha256sum "$deb" | awk '{ print $1 }')
 printf '%s  %s\n' "$hash" "$(basename "$deb")" >"$deb.sha256"
 
 bash packaging/linux/build-appimage.sh target/release/termior "$arch"
 
 source_archive="termior-${TERMIOR_VERSION}-third-party-sources.tar.gz"
-tar -czf "dist/$source_archive" -C target third-party-sources
+if [ "$arch" = aarch64 ]; then
+  source_archive="termior-${TERMIOR_VERSION}-linux-aarch64-appimage-sources.tar.gz"
+  tar -czf "dist/$source_archive" -C target third-party-sources/{README.md,appimage-runtime,ubuntu}
+else
+  tar -czf "dist/$source_archive" -C target third-party-sources
+fi
 (cd dist && sha256sum "$source_archive" > "$source_archive.sha256")
 
 bash packaging/linux/check-glibc-baseline.sh target/release/termior "$deb"

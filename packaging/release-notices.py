@@ -17,6 +17,8 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = "0.9.3"
 TOOLS = {
+    "aarch64-pc-windows-msvc": "f05a79c38eeffa45098091f6325682ef0801a1078b4e706e024585fa2bfb641b",
+    "aarch64-unknown-linux-musl": "eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e",
     "aarch64-apple-darwin": "45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349",
     "x86_64-unknown-linux-musl": "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4",
     "x86_64-pc-windows-msvc": "9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02",
@@ -54,7 +56,15 @@ def download(url, path, sha256):
 
 def cargo_about(directory):
     host = next(line[6:] for line in run("rustc", "-vV").splitlines() if line.startswith("host: "))
-    tool_target = "x86_64-unknown-linux-musl" if host == "x86_64-unknown-linux-gnu" else host
+    if host == "x86_64-apple-darwin":
+        # Upstream provides no Intel Mac binary for this version.
+        subprocess.run(
+            ["cargo", "install", "--locked", "--debug", "--root", str(directory),
+             "cargo-about", "--version", f"={VERSION}"],
+            cwd=ROOT, check=True,
+        )
+        return directory / "bin/cargo-about"
+    tool_target = host.replace("-unknown-linux-gnu", "-unknown-linux-musl")
     asset = f"cargo-about-{VERSION}-{tool_target}.tar.gz"
     archive = directory / asset
     download(
@@ -119,7 +129,8 @@ def generate(target, collect_sources):
         f"Termior third-party notices — {target}",
         "The termior-<version>-third-party-sources.tar.gz asset accompanies these packages "
         "on the same GitHub Releases page. It includes this release's Termior source, "
-        "the Cargo sources, the Linux AppImage sources and rebuild instructions. "
+        "the Cargo sources, x86_64 AppImage sources and rebuild instructions. "
+        "ARM64 AppImage sources are in termior-<version>-linux-aarch64-appimage-sources.tar.gz. "
         "Termior's own MIT terms are in LICENSE.",
         "Font rendering uses fonts installed on the host. These packages do not include font files.",
         "Lucide icons and Feather-derived icons: the upstream ISC and MIT texts follow.",

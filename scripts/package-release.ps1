@@ -18,9 +18,6 @@ if ($LASTEXITCODE -ne 0 -or $rustHost -notmatch '^(x86_64|aarch64)-') {
     throw "Unsupported Rust release host: $rustHost"
 }
 $architecture = $Matches[1]
-if ($Platform -eq "windows" -and $architecture -ne "x86_64") {
-    throw "The Windows installer currently supports x86_64 only"
-}
 $artifactName = "termior-$Version-$Platform-$architecture"
 $stage = Join-Path $distRoot $artifactName
 $binaryName = if ($Platform -eq "windows") { "termior.exe" } else { "termior" }
@@ -91,7 +88,7 @@ switch ($Platform) {
         if (-not $iscc) {
             throw "Inno Setup 6 (ISCC.exe) not found; install it or add it to PATH (winget install JRSoftware.InnoSetup)"
         }
-        $installerBuild = & $iscc "/DAppVersion=$Version" (Join-Path $repoRoot "packaging/windows/termior.iss")
+        $installerBuild = & $iscc "/DAppVersion=$Version" "/DAppArch=$architecture" (Join-Path $repoRoot "packaging/windows/termior.iss")
         $installerExit = $LASTEXITCODE
         $installerBuild | Write-Output
         if ($installerExit -ne 0) { throw "ISCC failed with exit code $installerExit" }

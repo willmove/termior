@@ -2,6 +2,7 @@
 # Build the release runtime on Alpine and retain its exact sources for relinking.
 set -euo pipefail
 
+arch=$(apk --print-arch)
 revision=dd6cebedcbddde9c82f89b011e8e1d40b6e43868
 output="$PWD/target/appimage-runtime"
 sources="$PWD/target/third-party-sources/appimage-runtime"
@@ -29,7 +30,7 @@ printf '%s\n' "$revision" > "$work/src/runtime/version"
   bash scripts/common/install-dependencies.sh
   bash scripts/build-runtime.sh
 )
-install -m 0755 "$work/out/runtime-x86_64" "$output/runtime-x86_64"
+install -m 0755 "$work/out/runtime-$arch" "$output/runtime-$arch"
 
 # The installed APK database records the exact Alpine aports commits. Copy the
 # matching recipes and patches, and fetch and verify all their declared inputs.
@@ -60,9 +61,9 @@ for apk in musl-dev zlib-static zstd-static mimalloc2-dev gcc; do
     tar -xf - --strip-components=2 -C "$destination"
   (
     cd "$destination"
-    CARCH=x86_64
+    CARCH=$arch
     CTARGET_ARCH=$CARCH
-    CBUILD=x86_64-alpine-linux-musl
+    CBUILD=$arch-alpine-linux-musl
     CHOST=$CBUILD
     CTARGET=$CHOST
     BOOTSTRAP=

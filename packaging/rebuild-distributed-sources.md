@@ -1,6 +1,12 @@
 # Third-party sources for the Termior release
 
-This archive is available beside the release binaries. `termior-source.tar.gz`
+Download `termior-<version>-third-party-sources.tar.gz` for Termior and Cargo
+sources on every platform. It also contains the x86_64 AppImage inputs.
+For the ARM64 AppImage, extract `termior-<version>-linux-aarch64-appimage-sources.tar.gz`
+into a separate directory and use its `ubuntu/` and `appimage-runtime/` instead.
+Build on a host matching the desired architecture.
+
+`termior-source.tar.gz`
 contains the Termior source at the commit used to build those binaries. The
 `rust/vendor.tar.gz` archive contains the Cargo dependency sources from that commit's
 lock file, including libgit2 and its bundled LibXDiff, and the MPL-covered

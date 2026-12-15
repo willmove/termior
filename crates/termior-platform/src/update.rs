@@ -100,7 +100,7 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
 
 fn asset_name(version: &Version, os: &str, arch: &str) -> Result<String, String> {
     let (platform, suffix) = match (os, arch) {
-        ("windows", "x86_64") => ("windows", "-setup.exe"),
+        ("windows", "x86_64" | "aarch64") => ("windows", "-setup.exe"),
         ("macos", "x86_64" | "aarch64") => ("macos", ".dmg"),
         ("linux", "x86_64" | "aarch64") => ("linux", ".deb"),
         _ => return Err("No installer for this platform; use the release downloads".into()),
@@ -342,16 +342,25 @@ mod tests {
         let mut r = release("v0.2.0");
         r.assets[0].browser_download_url = "https://evil.example/setup.exe".into();
         assert!(select_release(r, "0.1.6", "windows", "x86_64").is_err());
-        let v = Version::parse("0.2.0").unwrap();
-        assert_eq!(
-            asset_name(&v, "macos", "aarch64").unwrap(),
-            "termior-0.2.0-macos-aarch64.dmg"
-        );
-        assert_eq!(
-            asset_name(&v, "linux", "x86_64").unwrap(),
-            "termior-0.2.0-linux-x86_64.deb"
-        );
-        assert!(asset_name(&v, "windows", "aarch64").is_err());
+        assert!(select_release(release("v0.2.0"), "0.1.6", "windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn native_installers_are_architecture_specific() {
+        let v = Version::parse("0.4.0").unwrap();
+        for (os, suffix) in [
+            ("windows", "-setup.exe"),
+            ("macos", ".dmg"),
+            ("linux", ".deb"),
+        ] {
+            for arch in ["x86_64", "aarch64"] {
+                assert_eq!(
+                    asset_name(&v, os, arch).unwrap(),
+                    format!("termior-0.4.0-{os}-{arch}{suffix}")
+                );
+            }
+            assert!(asset_name(&v, os, "x86").is_err());
+        }
     }
 
     #[test]
