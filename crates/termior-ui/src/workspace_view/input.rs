@@ -3,6 +3,14 @@
 use super::commands::CommandMode;
 use super::*;
 
+/// 侧栏键盘导航的一次按键结果：先在只读阶段算好，再改状态。
+enum ExplorerKey {
+    Select { row: usize, path: PathBuf },
+    Toggle { entry: usize, path: PathBuf },
+    Open(PathBuf),
+    Keep,
+}
+
 impl WorkspaceView {
     pub(super) fn start_content_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.content_search_generation = self.content_search_generation.saturating_add(1);
@@ -211,78 +219,122 @@ impl WorkspaceView {
         ) {
             self.files.selected.clear();
         }
-        let Some(index) = self.explorer.as_ref() else {
-            return false;
+        let (action, scroll_row) = {
+            let Some(entries) = self.explorer.as_ref().map(|index| index.entries()) else {
+                return false;
+            };
+            let layout = self.visible_explorer_rows();
+            let rows = layout.rows();
+            if rows.is_empty() {
+                return false;
+            }
+            let selected_row = self.explorer_tree.selected().and_then(|path| {
+                rows.iter()
+                    .position(|&row| entries[row as usize].path == path)
+            });
+            let selected = selected_row.unwrap_or(0);
+            let entry_at = |row: usize| &entries[rows[row] as usize];
+            let action = match event.keystroke.key.as_str() {
+                "up" => {
+                    let row = selected.saturating_sub(1);
+                    ExplorerKey::Select {
+                        row,
+                        path: entry_at(row).path.clone(),
+                    }
+                }
+                "down" => {
+                    let row = (selected + 1).min(rows.len() - 1);
+                    ExplorerKey::Select {
+                        row,
+                        path: entry_at(row).path.clone(),
+                    }
+                }
+                "home" => ExplorerKey::Select {
+                    row: 0,
+                    path: entry_at(0).path.clone(),
+                },
+                "end" => {
+                    let row = rows.len() - 1;
+                    ExplorerKey::Select {
+                        row,
+                        path: entry_at(row).path.clone(),
+                    }
+                }
+                "right" => {
+                    let entry = rows[selected] as usize;
+                    let item = &entries[entry];
+                    if item.is_dir && !self.explorer_tree.is_expanded(&item.path) {
+                        ExplorerKey::Toggle {
+                            entry,
+                            path: item.path.clone(),
+                        }
+                    } else if item.is_dir {
+                        match layout
+                            .children_of(entry)
+                            .first()
+                            .and_then(|&child| layout.row_of(child as usize))
+                        {
+                            Some(row) => ExplorerKey::Select {
+                                row,
+                                path: entry_at(row).path.clone(),
+                            },
+                            None => ExplorerKey::Keep,
+                        }
+                    } else {
+                        ExplorerKey::Keep
+                    }
+                }
+                "left" => {
+                    let entry = rows[selected] as usize;
+                    let item = &entries[entry];
+                    if item.is_dir && self.explorer_tree.is_expanded(&item.path) {
+                        ExplorerKey::Toggle {
+                            entry,
+                            path: item.path.clone(),
+                        }
+                    } else {
+                        match layout
+                            .parent_of(entry)
+                            .and_then(|parent| layout.row_of(parent))
+                        {
+                            Some(row) => ExplorerKey::Select {
+                                row,
+                                path: entry_at(row).path.clone(),
+                            },
+                            None => ExplorerKey::Keep,
+                        }
+                    }
+                }
+                "enter" | "return" | "space" => {
+                    let entry = rows[selected] as usize;
+                    let item = &entries[entry];
+                    if item.is_dir {
+                        ExplorerKey::Toggle {
+                            entry,
+                            path: item.path.clone(),
+                        }
+                    } else {
+                        ExplorerKey::Open(item.path.clone())
+                    }
+                }
+                _ => return false,
+            };
+            let scroll_row = match &action {
+                ExplorerKey::Select { row, .. } => Some(*row),
+                _ => selected_row,
+            };
+            (action, scroll_row)
         };
-        let visible = self.visible_explorer_rows().indices.clone();
-        let entries = visible
-            .iter()
-            .map(|&i| &index.entries()[i])
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
-            return false;
+        match action {
+            ExplorerKey::Select { path, .. } => self.explorer_tree.select(path),
+            ExplorerKey::Toggle { entry, path } => self.toggle_explorer_dir(entry, path),
+            ExplorerKey::Open(path) => {
+                self.open_editor(path, window, cx);
+                return true;
+            }
+            ExplorerKey::Keep => {}
         }
-        let selected = self
-            .explorer_tree
-            .selected()
-            .and_then(|path| entries.iter().position(|entry| entry.path == path))
-            .unwrap_or(0);
-        match event.keystroke.key.as_str() {
-            "up" => self
-                .explorer_tree
-                .select(entries[selected.saturating_sub(1)].path.clone()),
-            "down" => self
-                .explorer_tree
-                .select(entries[(selected + 1).min(entries.len() - 1)].path.clone()),
-            "home" => self.explorer_tree.select(entries[0].path.clone()),
-            "end" => {
-                if let Some(entry) = entries.last() {
-                    self.explorer_tree.select(entry.path.clone());
-                }
-            }
-            "right" => {
-                let entry = &entries[selected];
-                if entry.is_dir && !self.explorer_tree.is_expanded(&entry.path) {
-                    self.explorer_rows.take();
-                    self.explorer_tree.toggle_expanded(entry.path.clone());
-                } else if entry.is_dir {
-                    if let Some(child) = entries
-                        .iter()
-                        .skip(selected + 1)
-                        .find(|child| child.path.parent() == Some(entry.path.as_path()))
-                    {
-                        self.explorer_tree.select(child.path.clone());
-                    }
-                }
-            }
-            "left" => {
-                let entry = &entries[selected];
-                if entry.is_dir && self.explorer_tree.is_expanded(&entry.path) {
-                    self.explorer_rows.take();
-                    self.explorer_tree.toggle_expanded(entry.path.clone());
-                } else if let Some(parent) = entry.path.parent() {
-                    if let Some(parent_entry) = entries.iter().find(|item| item.path == parent) {
-                        self.explorer_tree.select(parent_entry.path.clone());
-                    }
-                }
-            }
-            "enter" | "return" | "space" => {
-                let entry = entries[selected].clone();
-                if entry.is_dir {
-                    self.explorer_rows.take();
-                    self.explorer_tree.toggle_expanded(entry.path);
-                } else {
-                    self.open_editor(entry.path, window, cx);
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-        if let Some(row) = self
-            .explorer_tree
-            .selected()
-            .and_then(|path| entries.iter().position(|e| e.path == path))
-        {
+        if let Some(row) = scroll_row {
             self.explorer_scroll
                 .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }

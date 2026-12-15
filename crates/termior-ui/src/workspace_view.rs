@@ -48,7 +48,7 @@ use termior_ai::{
 };
 use termior_explorer::{
     debounced_rescan_action, ContentMatch, ContentSearch, DebouncedRescanAction, FileEntry,
-    FileIndex, IconKind, TreeState, WorkspaceWatcher,
+    FileIndex, IconKind, TreeState, VisibleRows, WorkspaceWatcher,
 };
 use termior_platform::{
     open_local_file, AgentIndicator, AgentStatus, NativeNotifier, Notification,
@@ -1263,7 +1263,7 @@ mod explorer_ui_tests {
             ws.explorer = Some(FileIndex::build(dir.path(), true).unwrap());
             assert_eq!(ws.explorer.as_ref().unwrap().entries().len(), 512);
             ws.explorer_rows.take();
-            assert_eq!(ws.visible_explorer_rows().indices.len(), 512);
+            assert_eq!(ws.visible_explorer_rows().rows().len(), 512);
             cx.notify();
         });
         vcx.update(|window, cx| {

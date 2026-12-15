@@ -14,20 +14,25 @@ impl WorkspaceView {
         let anchor = self.explorer_tree.selected().map(Path::to_owned);
         if range {
             let Some(index) = &self.explorer else { return };
-            let rows = self.visible_explorer_rows().indices.clone();
-            let paths = rows
-                .iter()
-                .map(|&i| &index.entries()[i].path)
-                .collect::<Vec<_>>();
-            let start = paths
-                .iter()
-                .position(|p| Some(*p) == anchor.as_ref())
-                .unwrap_or(0);
-            if let Some(end) = paths.iter().position(|p| **p == path) {
-                self.files.selected = paths[start.min(end)..=start.max(end)]
+            let selection = {
+                let rows = self.visible_explorer_rows().rows();
+                let paths = rows
                     .iter()
-                    .map(|p| (*p).clone())
-                    .collect();
+                    .map(|&row| &index.entries()[row as usize].path)
+                    .collect::<Vec<_>>();
+                let start = paths
+                    .iter()
+                    .position(|p| Some(*p) == anchor.as_ref())
+                    .unwrap_or(0);
+                paths.iter().position(|p| **p == path).map(|end| {
+                    paths[start.min(end)..=start.max(end)]
+                        .iter()
+                        .map(|p| (*p).clone())
+                        .collect::<std::collections::BTreeSet<PathBuf>>()
+                })
+            };
+            if let Some(selection) = selection {
+                self.files.selected = selection;
             }
         } else {
             if self.files.selected.is_empty() {

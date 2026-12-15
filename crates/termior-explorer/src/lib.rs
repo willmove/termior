@@ -8,6 +8,7 @@ mod index;
 mod search;
 pub mod transfer;
 mod tree;
+mod visible;
 mod watcher;
 
 pub use directory::{list_directory, DirectoryEntry};
@@ -17,6 +18,7 @@ pub use index::{
 };
 pub use search::{ContentMatch, ContentSearch, SearchError};
 pub use tree::{TreeError, TreeState};
+pub use visible::VisibleRows;
 pub use watcher::{
     debounced_rescan_action, rescan_worthy_kind, DebouncedRescanAction, FsChange, WorkspaceWatcher,
 };

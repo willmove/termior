@@ -4,7 +4,7 @@ use super::commands::CommandMode;
 use super::explorer_actions::ExplorerContextTarget;
 use super::helpers::{
     change_group_label, explorer_content_width, explorer_context_action_label,
-    explorer_context_actions, explorer_entry_visible, explorer_icon, explorer_tool_button,
+    explorer_context_actions, explorer_entry_width, explorer_icon, explorer_tool_button,
     gpui_color, gpui_color_alpha, new_tab_menu_item, paired_tab_layout, shell_menu_item,
     sidebar_button, split_menu_item, status_color, status_label, terminal_menu_item,
     TerminalMenuAction,
@@ -15,36 +15,125 @@ use gpui::component::{scroll::Scrollbar, v_virtual_list};
 use std::rc::Rc;
 
 pub(super) struct ExplorerRows {
-    pub(super) indices: Rc<Vec<usize>>,
+    rows: VisibleRows,
     sizes: Rc<Vec<Size<Pixels>>>,
     width: f32,
 }
 
+fn explorer_row_size() -> Size<Pixels> {
+    size(px(0.), px(26.))
+}
+
+impl ExplorerRows {
+    fn build(entries: &[FileEntry], tree: &TreeState) -> Self {
+        let rows = VisibleRows::build(entries, tree.root(), |path| tree.is_expanded(path));
+        let width =
+            explorer_content_width(rows.rows().iter().map(|&entry| &entries[entry as usize]));
+        Self {
+            sizes: Rc::new(vec![explorer_row_size(); rows.len()]),
+            rows,
+            width,
+        }
+    }
+
+    /// 可见行对应的条目下标，顺序即显示顺序。
+    pub(super) fn rows(&self) -> &[u32] {
+        self.rows.rows()
+    }
+
+    /// 条目当前的行号；不可见时为 None。
+    pub(super) fn row_of(&self, entry: usize) -> Option<usize> {
+        self.rows.row_of(entry)
+    }
+
+    /// 父条目下标；根级条目与不可达条目为 None。
+    pub(super) fn parent_of(&self, entry: usize) -> Option<usize> {
+        self.rows.parent_of(entry)
+    }
+
+    /// 按显示顺序排列的子条目。
+    pub(super) fn children_of(&self, entry: usize) -> &[u32] {
+        self.rows.children_of(entry)
+    }
+
+    /// 增量展开或折叠一个目录，返回可见行是否变化。
+    ///
+    /// 行顺序与尺寸表只拼接受影响的子树；内容宽度在展开时取最大值，折叠时只有
+    /// 最宽的行被移除才整体重算。
+    fn toggle(&mut self, entries: &[FileEntry], dir: usize, expanded: bool) -> bool {
+        if expanded {
+            let Some(range) = self.rows.expand(dir) else {
+                return false;
+            };
+            if range.is_empty() {
+                return false;
+            }
+            drop(Rc::make_mut(&mut self.sizes).splice(
+                range.clone(),
+                std::iter::repeat_n(explorer_row_size(), range.len()),
+            ));
+            let inserted = &self.rows.rows()[range];
+            self.width = self.width.max(explorer_content_width(
+                inserted.iter().map(|&entry| &entries[entry as usize]),
+            ));
+            true
+        } else {
+            let Some(removed) = self.rows.collapse(dir) else {
+                return false;
+            };
+            if removed.is_empty() {
+                return false;
+            }
+            let at = self.rows.row_of(dir).map_or(0, |row| row + 1);
+            drop(Rc::make_mut(&mut self.sizes).drain(at..at + removed.len()));
+            if removed
+                .iter()
+                .any(|&entry| explorer_entry_width(&entries[entry as usize]) >= self.width)
+            {
+                self.width = explorer_content_width(
+                    self.rows
+                        .rows()
+                        .iter()
+                        .map(|&entry| &entries[entry as usize]),
+                );
+            }
+            true
+        }
+    }
+}
+
 impl WorkspaceView {
-    // Reuse the filtered order on redraw and for keyboard navigation.
-    // The index is invalidated only when scanning a root or expanding a folder.
+    // 可见行按展开状态增量维护；只有扫描根目录或替换索引时才整体重建。
     pub(super) fn visible_explorer_rows(&self) -> &ExplorerRows {
         self.explorer_rows.get_or_init(|| {
             let entries = self
                 .explorer
                 .as_ref()
-                .map(|i| i.entries())
+                .map(|index| index.entries())
                 .unwrap_or_default();
-            let mut rows: Vec<_> = entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
-                    explorer_entry_visible(entry, &self.explorer_tree).then_some(i)
-                })
-                .collect();
-            rows.sort_unstable_by(|&a, &b| entries[a].relative.cmp(&entries[b].relative));
-            let width = explorer_content_width(rows.iter().map(|&i| &entries[i]));
-            ExplorerRows {
-                width,
-                sizes: Rc::new(vec![size(px(0.), px(26.)); rows.len()]),
-                indices: Rc::new(rows),
-            }
+            ExplorerRows::build(entries, &self.explorer_tree)
         })
+    }
+
+    /// 切换目录展开状态，并让行缓存只拼接受影响的子树。
+    ///
+    /// entry 必须对应当前索引里的 path；对不上说明行元素来自被替换前的索引，
+    /// 这时整表失效，下次访问时按新的展开状态重建。
+    pub(super) fn toggle_explorer_dir(&mut self, entry: usize, path: PathBuf) {
+        let expanded = self.explorer_tree.toggle_expanded(path.clone());
+        let Some(entries) = self.explorer.as_ref().map(|index| index.entries()) else {
+            return;
+        };
+        if !entries
+            .get(entry)
+            .is_some_and(|candidate| candidate.path == path)
+        {
+            self.explorer_rows.take();
+            return;
+        }
+        if let Some(rows) = self.explorer_rows.get_mut() {
+            rows.toggle(entries, entry, expanded);
+        }
     }
 
     fn layout_element(
@@ -261,8 +350,7 @@ impl WorkspaceView {
                     this.files.selected.clear();
                     this.explorer_tree.select(path.clone());
                     if is_dir {
-                        this.explorer_rows.take();
-                        this.explorer_tree.toggle_expanded(path.clone());
+                        this.toggle_explorer_dir(index, path.clone());
                         window.focus(&this.focus_handle, cx);
                     } else {
                         this.open_editor(path.clone(), window, cx);
@@ -434,7 +522,6 @@ impl WorkspaceView {
                             .collect()
                     } else {
                         let layout = self.visible_explorer_rows();
-                        let indices = layout.indices.clone();
                         let rows = v_virtual_list(
                             cx.entity(),
                             "explorer-rows",
@@ -442,18 +529,15 @@ impl WorkspaceView {
                             move |ws, range, _, cx| {
                                 range
                                     .filter_map(|row| {
-                                        ws.explorer_row(
-                                            *indices.get(row)?,
-                                            active_path.as_deref(),
-                                            cx,
-                                        )
+                                        let entry = *ws.visible_explorer_rows().rows().get(row)?;
+                                        ws.explorer_row(entry as usize, active_path.as_deref(), cx)
                                     })
                                     .collect()
                             },
                         )
                         .track_scroll(&self.explorer_scroll)
                         .size_full();
-                        if layout.indices.is_empty() {
+                        if layout.rows().is_empty() {
                             vec![]
                         } else {
                             vec![div()

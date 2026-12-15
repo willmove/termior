@@ -16,37 +16,22 @@ pub(super) fn new_preview_view(
     cx.new(|_| PreviewView::new(url))
 }
 
-pub(super) fn explorer_entry_visible(entry: &FileEntry, tree: &TreeState) -> bool {
-    let root = tree.root();
-    let mut parent = entry.path.parent();
-    while let Some(path) = parent {
-        if path == root {
-            return true;
-        }
-        if !path.starts_with(root) || !tree.is_expanded(path) {
-            return false;
-        }
-        parent = path.parent();
-    }
-    false
+pub(super) fn explorer_entry_width(entry: &FileEntry) -> f32 {
+    let name = entry
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&entry.relative);
+    entry.depth as f32 * 12.0
+        + 42.0
+        + name
+            .chars()
+            .map(|character| if character.is_ascii() { 7.0 } else { 12.0 })
+            .sum::<f32>()
 }
 
 pub(super) fn explorer_content_width<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> f32 {
-    entries
-        .map(|entry| {
-            let name = entry
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&entry.relative);
-            entry.depth as f32 * 12.0
-                + 42.0
-                + name
-                    .chars()
-                    .map(|character| if character.is_ascii() { 7.0 } else { 12.0 })
-                    .sum::<f32>()
-        })
-        .fold(1.0, f32::max)
+    entries.map(explorer_entry_width).fold(1.0, f32::max)
 }
 
 /// 文件树图标：Lucide SVG，颜色取自主题（禁止硬编码 rgba）。
