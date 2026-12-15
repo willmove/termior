@@ -6,6 +6,7 @@
 
 ## 用户文档 `user/`
 
+- [Termior 0.4 用户指南](user/getting-started.md) · [English](user/getting-started.en.md) 覆盖选包、校验、安装、升级和首次使用。
 - [`user/termior-spec.md`](user/termior-spec.md)：权威产品与工程规格（SDD，v0.2 草案）。
 - [`user/ssh.md`](user/ssh.md)：SSH / SFTP 的使用与验证说明。
 - [`user/agent-runtime.md`](user/agent-runtime.md)：Agent 扩展、权限、检查点、恢复与本地自动化的使用边界。
@@ -32,7 +33,6 @@
 - [0.4 桌面验收](process/desktop-workflows-0.4.md)覆盖编辑、回滚、命令审阅、WSL 和安装升级。
 - [终端吞吐与高频绘制复测](process/terminal-throughput-2026-12-13.md)记录 50 MiB 日志回放、真实 PTY 验证、重绘压力与启动和体积复测。
 - [GPUI Kit 桌面性能复测](process/gpui-kit-performance-2026-12-13.md)记录启动、回显、图形兼容性和安装体积的优化前后对比。
-- [Termior 与 Terax 对比及改进建议](process/terax-gap-analysis-2026-12-13.md)整理了功能差距、性能测量、优化顺序和对测方法。
 - [`process/release-process.md`](process/release-process.md)：GitHub Release 发布流程。已发布说明的归档位置见该文第 7 节。
 - [`process/nightly-integration.md`](process/nightly-integration.md)：ignored 集成测试与 nightly 步骤。
 - [`process/desktop-license-review.md`](process/desktop-license-review.md) 保留了 Issue #64 中旧版 Zed 依赖的许可核对记录。当前依赖见 [ADR 0008](adr/0008-gpui-kit.md)。

@@ -16,15 +16,17 @@ Termior は、本物の PTY ターミナル、軽量コードエディター、�
 
 ### インストール
 
-[最新のリリース](https://github.com/willmove/termior/releases/latest)からプラットフォームに合うアーティファクトをダウンロードしてください。Windows は Inno Setup インストーラー `*-setup.exe` またはポータブル `*.zip`、macOS はドラッグでインストールする `*.dmg` またはポータブル `*.tar.gz`、Linux は `*.deb`、`*.AppImage` または `*.tar.gz` です。すべてのアーティファクトに SHA-256 チェックサムが付きます。現在の macOS ビルドは macOS 13+ の Apple Silicon 向けで、Intel パッケージはまだありません。Linux パッケージは glibc 2.31 以降（Ubuntu 20.04、麒麟 V10、およびそれ以降のディストリビューション）が必要です。`.deb` とポータブル `.tar.gz` は同じバイナリです。`.AppImage` は Termior に必要な共有ライブラリを同梱し、インストールなしで実行できます。
+[最新リリース](https://github.com/willmove/termior/releases/latest)から OS と CPU に合うファイルを選んでください。[インストールと使い方（英語）](docs/user/getting-started.en.md)もご覧ください。
 
-**macOS Gatekeeper に関する注意。** リリースパイプラインに Apple Developer 資格情報が設定されている場合、アプリバンドルと DMG はコード署名・公証され、通常どおり開けます。未署名ビルドでは、Gatekeeper が「"Termior"が破損しているため開けません」という誤解を招くダイアログを表示します — ダウンロードしたファイル自体は壊れていません。この表示が出た場合は、`Termior.app` を `/Applications` にドラッグした後、隔離属性を解除してから開いてください：
+| OS | Intel / AMD 64 ビット | ARM64 | 形式 |
+| --- | --- | --- | --- |
+| Windows 10 22H2 以降 | `windows-x86_64` | `windows-aarch64` (Windows 11) | `-setup.exe`, `.zip` |
+| macOS 13 以降 | `macos-x86_64` | `macos-aarch64` (Apple Silicon) | `.dmg`, `.tar.gz` |
+| Linux、glibc 2.31 以降 | `linux-x86_64` | `linux-aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
 
-```bash
-xattr -cr /Applications/Termior.app
-```
+同名の `.sha256` でダウンロードを検証してください。AppImage は共有ライブラリを同梱し、描画にはシステムのドライバーを使います。ポータブル版、AppImage、RPM は手動で更新します。未署名のアプリを開く前に配布元と OS の警告を確認してください。
 
-右クリックの「開く」や システム設定 → プライバシーとセキュリティ → 「このまま開く」ではこのダイアログは解消されず、属性の削除が必要です。
+**0.4.0 の新機能** · ターミナルの過去の出力を検索し、失敗したコマンドの修正と再テストを Agent に依頼できます。再起動後はターミナルとエディターの分割配置が復元されます。外部で変更されたファイルは別名で保存できます。
 
 ### コアバリュー
 
@@ -57,8 +59,6 @@ xattr -cr /Applications/Termior.app
 - Claude Code OSC hooks の安全で冪等なインストールとアンインストール。
 
 これはまだ段階的なマイルストーンであり、仕様全体の最終受領ではありません。ベースラインとなるデスクトップ範囲は [docs/process/desktop-milestone.md](docs/process/desktop-milestone.md)、Agent ステージ A–E の実装証拠とプラットフォームサンドボックス、リモート MCP OAuth、実際の ACP クライアント、バックグラウンド自動実行の境界は [docs/process/ai-agent-implementation-status.md](docs/process/ai-agent-implementation-status.md) に記録されています。
-
-最新のリリースタグは `v0.2.1`、ワークスペースのバージョンは [Cargo.toml](Cargo.toml) で定義されます。
 
 ### ワークスペース
 
@@ -154,7 +154,7 @@ cargo run -p termior
 
 #### リリース
 
-リリースタグ（`v<workspace-version>`）は 3 プラットフォームのリリースビルドをトリガーし、SHA-256 チェックサム付きのポータブル ZIP/TAR アーカイブと、各プラットフォームのインストーラー（Windows は Inno Setup の `*-setup.exe`、macOS はドラッグでインストールする `.dmg`、Linux は `cargo-deb` による `.deb`）を生成します。パイプラインは Spec NFR-05 に従い、単一バイナリを 60 MiB、アーカイブ/インストーラーを 100 MiB に制限します。リポジトリに `release.yml` 記載の Apple Developer シークレットが設定されている場合、macOS パッケージングは app バンドルと DMG のコード署名、DMG の公証とステープル、チェックサムの再生成まで行い、未設定の場合は未署名のまま公開されます。ローカルでは `scripts/check-release-binary.ps1` と `scripts/package-release.ps1` で同じチェックとパッケージングを再現できます（Windows インストーラーには Inno Setup 6 が必要。ローカルの macOS パッケージングでは `-MacosSigningIdentity` を指定すると署名できます）。
+[リリースワークフロー](.github/workflows/release.yml)は各 OS で 2 種類の CPU 向けにネイティブビルドを行います。Linux の基準は glibc 2.31 です。実行ファイルは 60 MiB、各アプリパッケージは 100 MiB が上限です。ライセンス、ソース、検証、署名については[リリース手順](docs/process/release-process.md)をご覧ください。
 
 リリースサイズの大部分は、GPUI のネイティブレンダリングスタック、ターミナル/VTE 層、言語ごとの tree-sitter グラマー、そして TLS・キーチェーン・プロバイダークライアントです。Web プレビューは WebView を埋め込まずシステムブラウザーに委譲するため（ADR 0002）、依存面はプラットフォーム間で同一です。PNG デコードと tree-sitter 言語は明示的な最小 feature を使用しており、新しい UI・プレビュー・グラマー機能を追加する際は CI の依存ツリーとサイズレポートで評価する必要があります。
 

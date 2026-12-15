@@ -1,17 +1,17 @@
 # GitHub Release Process
 
-This runbook is the canonical procedure for publishing a Termior release to GitHub. It is adapted
-from the Markion release process (`markion/docs/release-process.md`) and records the process
-verified by the v0.1.4 release. A release is complete only after the tag workflow succeeds, all
-installers are attached, **curated bilingual release notes are present**, and the repository is
+This runbook is the canonical procedure for publishing a Termior release to GitHub.
+A release is complete only after the tag workflow succeeds, all installers are attached,
+**curated bilingual release notes are present**, and the repository is
 synchronized with GitHub.
 
 ## 1. Defaults and prerequisites
 
 - Publish from `main` with a clean worktree and a local branch synchronized with `origin/main`.
-- Use the version explicitly requested by the maintainer. If no version is supplied, increment
-  PATCH from the highest `vMAJOR.MINOR.PATCH` tag. Do not infer a major, minor, or prerelease
-  version.
+- Use the version explicitly requested by the maintainer. If no version is supplied and
+  `main` already contains a dedicated version bump for the next stable release, verify the
+  workspace and lockfile and use that prepared version. Otherwise increment PATCH from the
+  highest stable `vMAJOR.MINOR.PATCH` tag. Do not infer a major, minor or prerelease version.
 - Publish a stable, non-draft Release unless the maintainer explicitly requests otherwise.
 - **Every release must carry curated release notes describing this version's features and fixes**
   (see §7). The workflow's auto-generated notes are only a seed, never the final description.
@@ -134,7 +134,7 @@ git diff -- Cargo.toml Cargo.lock
 Check the full dependency graph for each published desktop target with cargo-deny 0.20.2:
 
 ```bash
-for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+for target in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin,pc-windows-msvc}; do
   cargo deny --locked --target "$target" check licenses || exit 1
 done
 ```
@@ -143,10 +143,16 @@ Stop before tagging if the diff includes unintended edits or the target tag/Rele
 Treat red `main` CI jobs as blockers unless they are the documented pre-existing failures from
 §1 (or newly understood and recorded here).
 
+Before pushing a public tag, exercise new packaging steps with
+`gh workflow run release.yml --ref main -f version=X.Y.Z`. A branch run uploads artifacts
+for review and skips publication. Check the six native jobs on a full run. Avoid the
+`linux_windows_only` option when verifying macOS changes.
+
 ## 5. Commit, tag, and push
 
-Create one dedicated version-bump commit and an annotated tag pointing at it (the v0.1.3
-precedent):
+If the version is already prepared, skip the first two commands. Commit any packaging
+and documentation changes before tagging. Point the annotated tag at the reviewed commit
+with the complete release contents.
 
 ```bash
 git add -- Cargo.toml Cargo.lock
@@ -165,9 +171,14 @@ gh run list --workflow release.yml --limit 5 --json databaseId,headBranch,event,
 gh run watch <tag-run-id> --exit-status --interval 15
 ```
 
-All of these jobs must succeed:
+The tag workflow must pass all six package jobs and the publish job. Each package job
+checks the Rust host and the packaged PE, Mach-O or ELF architecture, produces an architecture-specific
+license report and runs the packaged app twice with a temporary profile. This smoke
+check covers same-version startup and preference retention. Pass a previous unpacked
+release to [verify-upgrade.py](../../scripts/verify-upgrade.py) for a cross-version check.
+See [desktop acceptance](desktop-workflows-0.4.md) for details.
 
-- `Package (linux)` — tar.gz + .deb + .AppImage + checksums. The binary, the
+- `Package (linux-x86_64)` and `Package (linux-aarch64)` — tar.gz, DEB, RPM, AppImage and checksums. The binary, the
   `.deb`, and the `.AppImage` are linked and packaged inside Ubuntu 20.04
   (glibc 2.31), not on `ubuntu-latest`. `packaging/linux/check-glibc-baseline.sh`
   fails the job when `objdump -T` or `readelf -V` shows a `GLIBC_` version newer
@@ -175,10 +186,18 @@ All of these jobs must succeed:
   tarball is that same binary. `packaging/linux/build-appimage.sh` assembles the
   AppImage from it: the binary's shared-library dependencies are bundled
   (glibc and the graphics driver stack stay host-provided) using a pinned
-  appimagetool and type-2 runtime.
-- `Package (macos)` — tar.gz + .dmg + checksums.
-- `Package (windows)` — zip + Inno Setup `-setup.exe` + checksums.
-- `Publish GitHub Release` — attaches all artifacts and creates the Release with generated notes.
+  appimagetool and type-2 runtime. The native RPM recipe repackages the DEB payload,
+  verifies the architecture and ELF requirements, then compares the extracted files.
+  Both architectures publish the same program formats. The shared source bundle includes
+  Cargo and Termior sources and x86_64 AppImage inputs. The ARM64 AppImage has a separate
+  [source supplement](../../packaging/rebuild-distributed-sources.md).
+- `Package (macos-x86_64)` and `Package (macos-aarch64)` — tar.gz, DMG and checksums.
+  The Intel runner builds the pinned cargo-about CLI from source. Developer ID signing
+  and notarization are conditional on the repository secrets listed in the workflow.
+- `Package (windows-x86_64)` and `Package (windows-aarch64)` — ZIP, Inno Setup 6.7.1
+  `-setup.exe` and checksums. The job installs the matching executable and verifies the
+  installed directory as well as the portable copy.
+- `Publish GitHub Release` — checks the file count and all SHA-256 pairs before uploading.
 
 If the workflow fails, inspect it with `gh run view <tag-run-id> --log-failed`. Do not report the
 release as complete. If the public tag already exists, preserve it and either fix forward or ask
@@ -223,17 +242,14 @@ One-sentence summary of the release.
 - State whether settings or persisted data require migration.
 - State relevant platform limitations. Termior's Windows and macOS installers are unsigned, so
   SmartScreen or Gatekeeper bypass steps are normally required.
-- In-app updates on Linux deliver the `.deb` installer; `.AppImage` users update by downloading
-  the new `.AppImage`.
+- The Linux updater downloads a DEB. Update RPM, AppImage and portable copies manually.
 
 ## Downloads
 
-- Windows x64: Inno Setup installer (`termior-X.Y.Z-windows-x86_64-setup.exe`) and portable zip.
-- macOS: `termior-X.Y.Z-macos-x86_64.dmg` and `.tar.gz`.
-- Linux x86_64: `.deb`, `.AppImage`, and `.tar.gz`, built for glibc 2.31 or newer
-  (Ubuntu 20.04, Kylin V10, and later). The `.AppImage` bundles the shared
-  libraries Termior links against.
-- Every asset ships with a matching `.sha256` checksum.
+- Select `x86_64` for Intel/AMD or `aarch64` for ARM64 including Apple Silicon.
+- Windows offers Inno Setup and ZIP. macOS offers DMG and tar.gz.
+- Linux offers DEB, RPM, AppImage and tar.gz for glibc 2.31 or newer.
+- Each download, including both source bundles, has its own `.sha256` file.
 
 ## Verification
 
@@ -263,15 +279,14 @@ One-sentence summary of the release.
 - 说明设置或持久化数据是否需要迁移。
 - 说明相关的平台限制。Termior 的 Windows 与 macOS 安装包未签名，通常需要手动绕过
   SmartScreen 或 Gatekeeper。
-- Linux 的应用内更新下载的是 `.deb` 安装包；`.AppImage` 用户请下载新版 `.AppImage` 更新。
+- Linux 应用内更新下载 DEB。RPM、AppImage 和便携版请手动更新。
 
 ## 下载
 
-- Windows x64：Inno Setup 安装程序（`termior-X.Y.Z-windows-x86_64-setup.exe`）与便携版 zip。
-- macOS：`termior-X.Y.Z-macos-x86_64.dmg` 与 `.tar.gz`。
-- Linux x86_64：`.deb`、`.AppImage` 与 `.tar.gz`，面向 glibc 2.31 及以上（Ubuntu 20.04、
-  麒麟 V10 及更新的发行版）。`.AppImage` 自带 Termior 所需的动态库。
-- 每个产物均附带对应的 `.sha256` 校验文件。
+- Intel / AMD 选择 `x86_64`，ARM64 和 Apple 芯片选择 `aarch64`。
+- Windows 提供 Inno Setup 安装程序和 ZIP，macOS 提供 DMG 和 tar.gz。
+- Linux 提供 DEB、RPM、AppImage 和 tar.gz，要求 glibc 2.31 或更新版本。
+- 每个下载文件均有对应的 `.sha256` 校验文件，包含两份源码压缩包。
 
 ## 验证
 
@@ -304,8 +319,9 @@ Confirm that:
 - The title is `Termior vX.Y.Z` and the tag is `vX.Y.Z`.
 - The Release is published, not a draft, and not an unintended prerelease.
 - The curated bilingual notes and the full comparison link are present.
-- The assets include all 14 files: per platform (windows zip + setup.exe, macos tar.gz + dmg,
-  linux tar.gz + deb + AppImage), each with its `.sha256` sidecar.
+- Confirm all 36 files. Each CPU has two Windows, two macOS and four Linux downloads.
+  Also check `termior-X.Y.Z-third-party-sources.tar.gz` and
+  `termior-X.Y.Z-linux-aarch64-appimage-sources.tar.gz`. Every file has its own checksum.
 - Installer names must match the updater contract: `termior-X.Y.Z-<platform>-<arch>` plus
   `-setup.exe` (windows), `.dmg` (macos), or `.deb` (linux). `arch` is the actual Rust build
   architecture (`x86_64` or `aarch64`), not an assumed runner architecture. macOS native
@@ -314,8 +330,8 @@ Confirm that:
   The in-app updater refuses missing, malformed, mismatched, or oversized assets, and only
   consumes stable releases newer than the running application. Test an update from the
   preceding version on each supported platform before declaring in-app updates verified.
-- The tag workflow succeeded on all three platforms and in the publish job.
-- Local `main`, `origin/main`, the version-bump commit, and the annotated tag resolve to the
+- The tag workflow succeeded on all six targets and in the publish job.
+- Local `main`, `origin/main`, the release commit, and the annotated tag resolve to the
   intended release state, and the local worktree is clean.
 
 Only after every check passes should the release be reported as complete, with links to the

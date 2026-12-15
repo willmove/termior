@@ -16,15 +16,17 @@ Termior bündelt ein echtes PTY-Terminal, einen schlanken Code-Editor, einen Dat
 
 ### Installation
 
-Lade das Artefakt für deine Plattform vom [neuesten Release](https://github.com/willmove/termior/releases/latest) herunter: einen Inno-Setup-`*-setup.exe` oder ein portables `*.zip` unter Windows, ein per Drag-and-Drop zu installierendes `*.dmg` oder ein portables `*.tar.gz` unter macOS sowie ein `*.deb`, `*.AppImage` oder `*.tar.gz` unter Linux. Jedes Artefakt enthält eine SHA-256-Prüfsumme. Die aktuellen macOS-Builds zielen auf macOS 13+ mit Apple Silicon; ein Intel-Paket gibt es noch nicht. Linux-Pakete benötigen glibc 2.31 oder neuer (Ubuntu 20.04, Kylin V10 und spätere Distributionen). `.deb` und portables `.tar.gz` enthalten dasselbe Binary; das `*.AppImage` bündelt die von Termior benötigten Shared Libraries und läuft ohne Installation.
+Wähle im [aktuellen Release](https://github.com/willmove/termior/releases/latest) die Datei für dein Betriebssystem und deinen Prozessor. Die [englische Anleitung](docs/user/getting-started.en.md) erklärt Installation und erste Schritte.
 
-**Hinweis zu macOS Gatekeeper.** Läuft die Release-Pipeline mit konfigurierten Apple-Developer-Zugangsdaten, werden App-Bundle und DMG signiert und notarisiert und öffnen sich normal. Bei unsignierten Builds zeigt Gatekeeper den irreführenden Dialog „Termior ist beschädigt und kann nicht geöffnet werden“ — der Download selbst ist intakt. Falls er erscheint, ziehe `Termior.app` nach `/Applications`, entferne das Quarantäne-Attribut und öffne die App:
+| System | Intel / AMD 64 Bit | ARM64 | Formate |
+| --- | --- | --- | --- |
+| Windows ab 10 22H2 | `windows-x86_64` | `windows-aarch64` (Windows 11) | `-setup.exe`, `.zip` |
+| macOS ab 13 | `macos-x86_64` | `macos-aarch64` (Apple Silicon) | `.dmg`, `.tar.gz` |
+| Linux mit glibc ab 2.31 | `linux-x86_64` | `linux-aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
 
-```bash
-xattr -cr /Applications/Termior.app
-```
+Prüfe den Download mit der gleichnamigen `.sha256`-Datei. Das AppImage enthält die benötigten Bibliotheken und verwendet den Grafiktreiber des Systems. Aktualisiere portable Versionen, AppImages und RPMs manuell. Prüfe vor dem Öffnen unsignierter Apps die Quelle und die Warnhinweise des Systems.
 
-Weder Rechtsklick → Öffnen noch Systemeinstellungen → Datenschutz & Sicherheit → „Trotzdem öffnen“ hebt diesen speziellen Dialog auf — nur das Entfernen des Attributs hilft.
+**Neu in 0.4.0** · Durchsuche frühere Terminalausgaben und lass fehlgeschlagene Befehle vom Agenten korrigieren und erneut testen. Nach dem Neustart erscheinen Terminal und Editor wieder in ihren geteilten Bereichen. Bei externen Änderungen kannst du eine Kopie speichern.
 
 ### Kernwerte
 
@@ -57,8 +59,6 @@ Der Workspace hat sich von einem reinen Logik-Prototyp zu einer baubaren GPUI-De
 - Sichere, idempotente Installation und Entfernung der Claude-Code-OSC-Hooks.
 
 Dies bleibt ein gestufter Meilenstein, nicht die Endabnahme der gesamten Spezifikation. Der Basis-Umfang des Desktops ist in [docs/process/desktop-milestone.md](docs/process/desktop-milestone.md) (englisch) dokumentiert; Implementierungsnachweise für die Agent-Stufen A–E sowie Plattform-Sandboxing, Remote-MCP-OAuth, ein echter ACP-Client und die Grenzen der Hintergrundautomatisierung stehen in [docs/process/ai-agent-implementation-status.md](docs/process/ai-agent-implementation-status.md) (englisch).
-
-Das neueste getaggte Release ist `v0.2.1`; die Workspace-Version steht in [Cargo.toml](Cargo.toml).
 
 ### Workspace
 
@@ -154,7 +154,7 @@ cargo run -p termior
 
 #### Release
 
-Ein Release-Tag (`v<workspace-version>`) löst einen dreiplattformigen Release-Build aus, der portable ZIP/TAR-Archive mit SHA-256-Prüfsummen sowie plattformspezifische Installer erzeugt: ein Inno-Setup-`*-setup.exe` unter Windows, ein per Drag-and-Drop zu installierendes `.dmg` unter macOS und ein per `cargo-deb` erzeugtes `.deb` unter Linux. Die Pipeline erzwingt die 60-MiB-Grenze für einzelne Binärdateien und die 100-MiB-Grenze für Archive/Installer aus Spec NFR-05. Sind die in `release.yml` aufgeführten Apple-Developer-Secrets im Repository konfiguriert, signiert das macOS-Packaging zusätzlich App-Bundle und DMG, notarisiert und stapelt (staple) das DMG und erzeugt seine Prüfsumme neu; ohne sie werden die Artefakte unsigniert veröffentlicht. Lokal lassen sich Prüfung und Paketierung mit `scripts/check-release-binary.ps1` und `scripts/package-release.ps1` reproduzieren (der Windows-Installer erfordert Inno Setup 6 auf dem Rechner; mit `-MacosSigningIdentity` lässt sich ein lokaler macOS-Build signieren).
+Der [Release-Workflow](.github/workflows/release.yml) erstellt auf jedem System native Pakete für beide Architekturen. Linux setzt glibc 2.31 voraus. Die Obergrenzen liegen bei 60 MiB pro Programmdatei und 100 MiB pro App-Paket. Angaben zu Lizenzen, Quellcode, Prüfung und Signatur stehen im [Release-Handbuch](docs/process/release-process.md).
 
 Die Release-Größe stammt vor allem aus dem nativen GPUI-Rendering-Stack, der Terminal-/VTE-Schicht, den pro Sprache eingebundenen tree-sitter-Grammatiken sowie TLS-, Schlüsselbund- und Provider-Clients. Die Web-Vorschau übergibt an den Systembrowser, statt ein WebView einzubetten (ADR 0002), wodurch die Abhängigkeitsoberfläche plattformidentisch bleibt; PNG-Dekodierung und tree-sitter-Sprachen nutzen explizite Minimal-Features — neue UI-, Vorschau- oder Grammatikfähigkeiten müssen gegen die Abhängigkeitsbaum- und Größenberichte der CI bewertet werden.
 

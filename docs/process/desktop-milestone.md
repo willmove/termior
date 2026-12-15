@@ -31,11 +31,11 @@
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace --all-targets`
 4. `cargo build --workspace --release`
-5. `cargo deny --exclude termior check`（若本机已安装 cargo-deny；GPUI 上游许可单独审计）
+5. 按[发布流程](release-process.md#4-validate-before-publication)用 cargo-deny 核对六个目标的完整依赖图。
 6. `cargo llvm-cov --workspace --exclude termior --tests --fail-under-lines 80`
 7. `cargo bench -p termior-editor --bench large_file -- --quick`
 
-GitHub Actions 另在 Windows/macOS/Linux 构建 release 桌面二进制、记录依赖树并执行 Spec NFR-05 的 60 MiB 二进制门禁；tag `v*` 经版本校验后生成三平台 portable archive、SHA-256，并以 100 MiB 压缩包上限发布 GitHub Release。
+GitHub Actions 另在 Windows/macOS/Linux 构建 release 桌面二进制、记录依赖树并执行 Spec NFR-05 的 60 MiB 二进制门禁；tag `v*` 经版本校验后为三个系统分别生成 x86_64 和 ARM64 原生包，每个应用下载包上限为 100 MiB。格式、校验与升级步骤见[用户指南](../user/getting-started.md)。
 
 ## 后续仍需完成的 spec 项
 

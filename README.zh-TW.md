@@ -16,15 +16,17 @@ Termior 在單一原生視窗中組合真 PTY 終端機、輕量程式碼編輯�
 
 ### 安裝
 
-從[最新 release](https://github.com/willmove/termior/releases/latest) 下載對應平台產物：Windows 為 Inno Setup 安裝器 `*-setup.exe` 或可攜版 `*.zip`，macOS 為拖曳安裝的 `*.dmg` 或可攜版 `*.tar.gz`，Linux 為 `*.deb`、`*.AppImage` 或 `*.tar.gz`。所有產物均附帶 SHA-256 校驗檔案。目前 macOS 建置面向 macOS 13+ 的 Apple Silicon，尚無 Intel 版本。Linux 安裝包需要 glibc 2.31 或更高版本（Ubuntu 20.04、麒麟 V10 及更新的發行版）。`.deb` 與可攜版 `.tar.gz` 是同一個二進位；`.AppImage` 內含 Termior 所需的動態函式庫，無需安裝即可執行。
+從 [GitHub 最新版本](https://github.com/willmove/termior/releases/latest) 選擇符合系統與處理器的檔案。詳見[安裝與使用指南（簡體中文）](docs/user/getting-started.md)。
 
-**macOS Gatekeeper 說明。** 發布流水線設定了 Apple Developer 憑據時，應用與 DMG 會完成簽署與公證，可正常開啟。在未簽署建置上，Gatekeeper 會彈出誤導性的「"Termior"已損毀，無法開啟」提示——下載檔案本身並未損壞。遇到該提示時，把 `Termior.app` 拖入 `/Applications`，清除隔離屬性後再開啟：
+| 系統 | Intel / AMD 64 位元 | ARM64 | 格式 |
+| --- | --- | --- | --- |
+| Windows 10 22H2 以上 | `windows-x86_64` | `windows-aarch64` (Windows 11) | `-setup.exe`, `.zip` |
+| macOS 13 以上 | `macos-x86_64` | `macos-aarch64` (Apple Silicon) | `.dmg`, `.tar.gz` |
+| Linux，glibc 2.31 以上 | `linux-x86_64` | `linux-aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
 
-```bash
-xattr -cr /Applications/Termior.app
-```
+請下載同名的 `.sha256` 檔案核對完整性。AppImage 內含共用函式庫，仍需系統提供圖形驅動程式。可攜版、AppImage 與 RPM 請手動更新。開啟未簽署的應用程式前，請確認來源並閱讀系統提示。
 
-右鍵「打開」與「系統設定 → 隱私權與安全性 → 仍要開啟」對這類提示無效，必須移除該屬性。
+**0.4.0 新功能** · 搜尋終端歷史輸出、將失敗的命令交給 Agent 修復並重新測試，以及在重新啟動後還原終端與編輯器的混合分割配置。儲存時若發現檔案已在外部變更，可另存新檔。
 
 ### 核心價值
 
@@ -57,8 +59,6 @@ xattr -cr /Applications/Termior.app
 - Claude Code OSC hooks 的安全、冪等安裝與解除安裝。
 
 這仍是階段性里程碑，不等於整份 spec 已最終驗收。基礎桌面範圍見 [docs/process/desktop-milestone.md](docs/process/desktop-milestone.md)；Agent A–E 的實作證據與平台 sandbox、遠端 MCP OAuth、真實 ACP 用戶端和自動化背景執行等邊界見 [docs/process/ai-agent-implementation-status.md](docs/process/ai-agent-implementation-status.md)。
-
-最新發布 tag 為 `v0.2.1`，工作區版本號定義在 [Cargo.toml](Cargo.toml)。
 
 ### Workspace
 
@@ -158,7 +158,7 @@ cargo run -p termior
 
 #### 發布
 
-發布 tag（`v<workspace-version>`）會觸發三平台 release 建置，產出 portable ZIP/TAR 與 SHA-256 校驗檔案，並附帶各平台安裝包：Windows 為 Inno Setup 安裝器 `*-setup.exe`，macOS 為拖曳安裝的 `.dmg`，Linux 為 `cargo-deb` 產生的 `.deb`。流水線按 Spec NFR-05 將單一二進位限制為 60 MiB，並將壓縮包/安裝包限制為 100 MiB；倉庫設定了 `release.yml` 中列出的 Apple Developer secrets 時，macOS 打包會額外對 app bundle 與 DMG 簽署程式碼、對 DMG 公證並 staple、並重新產生其校驗檔案，否則產物以未簽署形式發布；本機可用 `scripts/check-release-binary.ps1` 和 `scripts/package-release.ps1` 重現檢查與打包（Windows 安裝器需本機裝有 Inno Setup 6，本機 macOS 打包可傳 `-MacosSigningIdentity` 完成簽署）。
+[發布工作流程](.github/workflows/release.yml) 在三個系統上分別原生建置兩種架構。Linux 採用 glibc 2.31 基準。程式上限為 60 MiB，每個應用程式下載包上限為 100 MiB。授權、原始碼、校驗與簽署方式詳見[發布流程](docs/process/release-process.md)。
 
 Release 體積主要來自 GPUI 原生渲染堆疊、終端機/VTE、按語言引入的 tree-sitter grammar，以及 TLS、鑰匙圈與 Provider 用戶端。Web 預覽統一交系統瀏覽器開啟、不內嵌 WebView（ADR 0002），三平台相依面一致；PNG 解碼和 tree-sitter 語言均採用顯式最小 feature，新增 UI、預覽或語法能力時須結合 CI 的相依樹和體積報告評估增量。
 

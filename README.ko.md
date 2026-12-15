@@ -16,15 +16,17 @@ Termior는 실제 PTY 터미널, 가벼운 코드 에디터, 파일 탐색기, G
 
 ### 설치
 
-[최신 릴리스](https://github.com/willmove/termior/releases/latest)에서 플랫폼에 맞는 아티팩트를 내려받으세요. Windows는 Inno Setup 설치 관리자 `*-setup.exe` 또는 포터블 `*.zip`, macOS는 드래그 설치 `*.dmg` 또는 포터블 `*.tar.gz`, Linux는 `*.deb`, `*.AppImage` 또는 `*.tar.gz`입니다. 모든 아티팩트에는 SHA-256 체크섬이 따릅니다. 현재 macOS 빌드는 macOS 13+ Apple Silicon 대상이며 Intel 패키지는 아직 없습니다. Linux 패키지는 glibc 2.31 이상(Ubuntu 20.04, Kylin V10 및 이후 배포판)이 필요합니다. `.deb`와 포터블 `.tar.gz`는 같은 바이너리입니다. `.AppImage`는 Termior에 필요한 공유 라이브러리를 포함하며 설치 없이 실행할 수 있습니다.
+[최신 릴리스](https://github.com/willmove/termior/releases/latest)에서 운영 체제와 CPU에 맞는 파일을 선택하세요. [설치 및 사용 안내서(영어)](docs/user/getting-started.en.md)에서 자세한 내용을 확인할 수 있습니다.
 
-**macOS Gatekeeper 안내.** 릴리스 파이프라인에 Apple Developer 자격 증명이 설정되어 있으면 앱 번들과 DMG가 코드 서명·공증되어 정상적으로 열립니다. 미서명 빌드에서는 Gatekeeper가 "Termior가 손상되어 열 수 없습니다"라는 오도하는 대화상자를 보여줍니다 — 내려받은 파일 자체는 문제 없습니다. 이 대화상자가 뜨면 `Termior.app`을 `/Applications`로 드래그한 뒤 격리 속성을 제거하고 실행하세요:
+| 운영 체제 | Intel / AMD 64비트 | ARM64 | 형식 |
+| --- | --- | --- | --- |
+| Windows 10 22H2 이상 | `windows-x86_64` | `windows-aarch64` (Windows 11) | `-setup.exe`, `.zip` |
+| macOS 13 이상 | `macos-x86_64` | `macos-aarch64` (Apple Silicon) | `.dmg`, `.tar.gz` |
+| Linux, glibc 2.31 이상 | `linux-x86_64` | `linux-aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
 
-```bash
-xattr -cr /Applications/Termior.app
-```
+이름이 같은 `.sha256` 파일로 다운로드를 확인하세요. AppImage에는 공유 라이브러리가 포함되며 그래픽 드라이버는 시스템에서 제공합니다. 포터블 버전, AppImage 및 RPM은 수동으로 업데이트하세요. 서명되지 않은 앱을 열기 전에 출처와 운영 체제의 경고를 확인하세요.
 
-우클릭 "열기"나 시스템 설정 → 개인 정보 보호 및 보안 → "그래도 열기"로는 이 대화상자를 넘길 수 없으며, 속성 제거가 필요합니다.
+**0.4.0의 새로운 기능** · 터미널의 이전 출력을 검색하고 실패한 명령의 수정과 재테스트를 에이전트에 요청할 수 있습니다. 다시 시작하면 터미널과 편집기의 분할 배치가 복원됩니다. 외부에서 변경된 파일은 다른 이름으로 저장할 수 있습니다.
 
 ### 핵심 가치
 
@@ -57,8 +59,6 @@ xattr -cr /Applications/Termior.app
 - Claude Code OSC hooks의 안전하고 멱등적인 설치와 제거.
 
 이는 여전히 단계적 마일스톤이며, 사양 전체의 최종 승인은 아닙니다. 기본 데스크톱 범위는 [docs/process/desktop-milestone.md](docs/process/desktop-milestone.md), Agent 스테이지 A–E의 구현 증거와 플랫폼 샌드박싱, 원격 MCP OAuth, 실제 ACP 클라이언트, 백그라운드 자동화 실행 경계는 [docs/process/ai-agent-implementation-status.md](docs/process/ai-agent-implementation-status.md)에 문서화되어 있습니다.
-
-최신 릴리스 태그는 `v0.2.1`이며, 워크스페이스 버전은 [Cargo.toml](Cargo.toml)에 정의됩니다.
 
 ### 워크스페이스
 
@@ -154,7 +154,7 @@ cargo run -p termior
 
 #### 릴리스
 
-릴리스 태그(`v<workspace-version>`)는 3 플랫폼 릴리스 빌드를 트리거하여 SHA-256 체크섬이 딸린 포터블 ZIP/TAR 아카이브와 각 플랫폼 설치 관리자(Windows는 Inno Setup `*-setup.exe`, macOS는 드래그 설치 `.dmg`, Linux는 `cargo-deb`가 만든 `.deb`)를 생성합니다. 파이프라인은 Spec NFR-05에 따라 단일 바이너리를 60 MiB, 아카이브/설치 관리자를 100 MiB로 제한합니다. 저장소에 `release.yml`에 나열된 Apple Developer 시크릿이 설정되어 있으면 macOS 패키징은 앱 번들과 DMG에 코드 서명하고 DMG를 공증·스테이플한 뒤 체크섬을 다시 생성하며, 설정되어 있지 않으면 미서명 상태로 게시합니다. 로컬에서는 `scripts/check-release-binary.ps1`과 `scripts/package-release.ps1`로 동일한 검사와 패키징을 재현할 수 있습니다(Windows 설치 관리자에는 Inno Setup 6 필요, 로컬 macOS 패키징은 `-MacosSigningIdentity`를 전달하면 서명 가능).
+[릴리스 워크플로](.github/workflows/release.yml)는 각 운영 체제에서 두 아키텍처를 네이티브로 빌드합니다. Linux 기준은 glibc 2.31입니다. 실행 파일은 60 MiB, 앱 패키지는 각각 100 MiB로 제한됩니다. 라이선스, 소스, 검증 및 서명은 [릴리스 절차](docs/process/release-process.md)를 참고하세요.
 
 릴리스 크기는 주로 GPUI 네이티브 렌더링 스택, 터미널/VTE 레이어, 언어별 tree-sitter 그래머, TLS·키체인·프로바이더 클라이언트에서 나옵니다. 웹 미리보기는 WebView를 내장하지 않고 시스템 브라우저에 위임하므로(ADR 0002) 의존성 면이 플랫폼 간 동일합니다. PNG 디코딩과 tree-sitter 언어는 명시적 최소 feature를 사용하며, 새 UI·미리보기·그래머 기능을 추가할 때는 CI의 의존성 트리와 크기 보고서로 평가해야 합니다.
 

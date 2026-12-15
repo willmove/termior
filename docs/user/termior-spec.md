@@ -108,7 +108,8 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 - **Linux** X11/Wayland（Vulkan；提供软件渲染回退开关），glibc ≥ 2.31 — P0
 - **Windows** 10 22H2+（DirectX 11+，ConPTY）— P0
 - 单窗口 = 单工作区；支持多窗口多工作区（P1）
-- 发行物：macOS `.dmg`（签名+公证）、Linux `.AppImage`/`.deb`、Windows `.msi`
+- 0.4 桌面发行覆盖 x86_64 与 aarch64。Windows ARM64 面向 Windows 11，macOS 包区分 Intel 与 Apple 芯片。
+- Windows 提供 Inno Setup `-setup.exe` 与 ZIP，macOS 提供 DMG 与 tar.gz，Linux 提供 DEB、RPM、AppImage 与 tar.gz。每份下载均配 SHA-256 校验文件。签名状态以具体发布说明为准，选包与升级见[用户指南](getting-started.md)。
 
 ---
 
@@ -370,7 +371,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 | FR-SET-03 | 默认键位采用跨平台桌面应用的通用习惯（见附录 A），macOS 使用 Cmd，Win/Linux 映射为 Ctrl | P0 |
 | FR-SET-04 | 自动更新默认开启：启动后延迟 15 秒及每 6 小时从 `willmove/termior` GitHub Releases 检查稳定版，按 SemVer 仅接受更高版本；自动下载当前 OS/CPU 的安装包，校验 SHA-256；About 提供开关、手动检查、状态/错误、安装与发行说明入口，主窗口提示已下载更新。用户点击后交给系统安装器，绝不自动关闭终端或重启应用 | P1 |
 
-**更新边界**：Windows 使用 Inno Setup，macOS 使用 DMG，Linux 使用 DEB。安装器的权限确认及最终安装步骤由用户完成；便携版、不支持 DEB 的 Linux 或缺失对应 CPU 产物时可转到发行下载页手动更新。更新只访问固定 GitHub 仓库与其 HTTPS 资产 CDN，不携带 Provider 凭据或遥测。此为应用维护通道，不向 Agent 工具暴露安装能力。校验和防止损坏，不等同于代码签名；现有发行物仍未签名。关闭自动更新后不再开始后台检查/下载，已在途请求可能完成但其结果作废。测试/基准启动不执行自动更新。
+**更新边界**：Windows 使用 Inno Setup，macOS 使用 DMG，Linux 使用 DEB。安装器的权限确认及最终安装步骤由用户完成；RPM、AppImage、便携版、不支持 DEB 的 Linux 或缺失对应 CPU 产物时可转到发行下载页手动更新。更新只访问固定 GitHub 仓库与其 HTTPS 资产 CDN，不携带 Provider 凭据或遥测。此为应用维护通道，不向 Agent 工具暴露安装能力。校验和防止损坏，不等同于代码签名；现有发行物仍未签名。关闭自动更新后不再开始后台检查/下载，已在途请求可能完成但其结果作废。测试/基准启动不执行自动更新。
 
 ### 6.16 可靠任务运行时（FR-ARUN）
 
@@ -485,13 +486,13 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 
 ## 7. 数据与持久化（FR-DATA）
 
-应用数据目录经 `dirs` crate 解析（bundle id 建议 `app.<org>.Termior`），绝不裸读 `$HOME`/`%APPDATA%`：
+应用数据目录经 `dirs` crate 解析（bundle id 为 `app.termior.Termior`），绝不裸读 `$HOME`/`%APPDATA%`：
 
 | 平台 | 路径 |
 |---|---|
-| macOS | `~/Library/Application Support/app.<org>.Termior/` |
-| Linux | `~/.local/share/app.<org>.Termior/` |
-| Windows | `%APPDATA%\app.<org>.Termior\` |
+| macOS | `~/Library/Application Support/app.termior.Termior/` |
+| Linux | `~/.local/share/app.termior.Termior/` |
+| Windows | `%APPDATA%\app.termior.Termior\` |
 
 | 文件 | 内容 |
 |---|---|

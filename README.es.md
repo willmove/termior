@@ -16,15 +16,17 @@ Termior reúne en una sola ventana nativa un terminal PTY real, un editor de có
 
 ### Instalación
 
-Descarga el artefacto de tu plataforma desde el [último release](https://github.com/willmove/termior/releases/latest): un `*-setup.exe` de Inno Setup o un `*.zip` portable en Windows, un `.dmg` de arrastrar-para-instalar o un `*.tar.gz` portable en macOS, y un `*.deb`, `*.AppImage` o `*.tar.gz` en Linux. Cada artefacto incluye un checksum SHA-256. Las builds actuales de macOS son para macOS 13+ en Apple Silicon; todavía no hay paquete para Intel. Los paquetes de Linux requieren glibc 2.31 o posterior (Ubuntu 20.04, Kylin V10 y distribuciones más nuevas). El `.deb` y el `.tar.gz` portable incluyen el mismo binario; el `.AppImage` incluye las bibliotecas compartidas que necesita Termior y se ejecuta sin instalación.
+Elige el archivo para tu sistema y procesador en la [última versión](https://github.com/willmove/termior/releases/latest). Consulta la [guía de instalación y primeros pasos en inglés](docs/user/getting-started.en.md).
 
-**Nota sobre Gatekeeper en macOS.** Cuando el pipeline de release se ejecuta con credenciales de Apple Developer configuradas, el bundle de la app y el DMG se firman y notarizan, y se abren con normalidad. En builds sin firmar, Gatekeeper muestra el engañoso diálogo "Termior está dañado y no se puede abrir" — la descarga está intacta. Si te aparece, arrastra `Termior.app` a `/Applications`, borra el atributo de cuarentena y abre la app:
+| Sistema | Intel / AMD de 64 bits | ARM64 | Formatos |
+| --- | --- | --- | --- |
+| Windows 10 22H2 o posterior | `windows-x86_64` | `windows-aarch64` (Windows 11) | `-setup.exe`, `.zip` |
+| macOS 13 o posterior | `macos-x86_64` | `macos-aarch64` (Apple Silicon) | `.dmg`, `.tar.gz` |
+| Linux con glibc 2.31 o posterior | `linux-x86_64` | `linux-aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
 
-```bash
-xattr -cr /Applications/Termior.app
-```
+Comprueba la descarga con el archivo `.sha256` del mismo nombre. AppImage incluye las bibliotecas compartidas y usa el controlador gráfico del sistema. Actualiza a mano las versiones portátiles, AppImage y RPM. Revisa el origen y los avisos del sistema antes de abrir una aplicación sin firmar.
 
-Ni el clic derecho → Abrir ni Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente descartan ese diálogo en concreto; lo que lo resuelve es eliminar el atributo.
+**Novedades de 0.4.0** · Busca en la salida anterior del terminal, pide al agente que corrija y vuelva a probar un comando fallido y recupera los paneles del terminal y del editor al reiniciar. Si el archivo cambió en disco, puedes guardar una copia.
 
 ### Valores fundamentales
 
@@ -57,8 +59,6 @@ El workspace ha pasado de un prototipo de lógica pura a un banco de trabajo de 
 - Instalación y desinstalación seguras e idempotentes de los hooks OSC de Claude Code.
 
 Sigue siendo un hito por etapas, no la aceptación final de toda la especificación. El alcance base de escritorio está documentado en [docs/process/desktop-milestone.md](docs/process/desktop-milestone.md) (en inglés); la evidencia de implementación de las etapas A–E del agente, junto con el sandboxing por plataforma, OAuth para MCP remoto, un cliente ACP real y los límites de ejecución de automatización en segundo plano, está en [docs/process/ai-agent-implementation-status.md](docs/process/ai-agent-implementation-status.md) (en inglés).
-
-La última versión etiquetada es `v0.2.1`; la versión del workspace vive en [Cargo.toml](Cargo.toml).
 
 ### Workspace
 
@@ -154,7 +154,7 @@ cargo run -p termior
 
 #### Publicación
 
-Una etiqueta de release (`v<versión-del-workspace>`) dispara una build de release en tres plataformas que produce archivos ZIP/TAR portables con checksums SHA-256 además de instaladores por plataforma: un `*-setup.exe` de Inno Setup en Windows, un `.dmg` de arrastrar-para-instalar en macOS y un `.deb` generado con `cargo-deb` en Linux. El pipeline aplica los límites de 60 MiB por binario y 100 MiB por archivo/instalador de la Spec NFR-05. Cuando los secrets de Apple Developer listados en `release.yml` están configurados en el repositorio, el empaquetado de macOS además firma el bundle de la app y el DMG, notariza y grapa (staple) el DMG y regenera su checksum; sin ellos, los artefactos se publican sin firmar. Localmente puedes reproducir la comprobación y el empaquetado con `scripts/check-release-binary.ps1` y `scripts/package-release.ps1` (el instalador de Windows requiere Inno Setup 6 en la máquina; con `-MacosSigningIdentity` puedes firmar un empaquetado local de macOS).
+El [flujo de publicación](.github/workflows/release.yml) compila de forma nativa las dos arquitecturas en cada sistema. Linux usa glibc 2.31 como base. Los límites son 60 MiB por ejecutable y 100 MiB por paquete de la aplicación. Consulta el [proceso de publicación](docs/process/release-process.md) para ver las licencias, el código fuente, la verificación y la firma.
 
 El tamaño de la release proviene sobre todo de la pila de renderizado nativa de GPUI, la capa de terminal/VTE, las gramáticas de tree-sitter por lenguaje y los clientes de TLS, llavero y providers. La vista previa web se traspasa al navegador del sistema en lugar de embeber un WebView (ADR 0002), lo que mantiene la superficie de dependencias idéntica entre plataformas; la decodificación PNG y los lenguajes de tree-sitter usan features mínimas explícitas, de modo que las nuevas capacidades de UI, vista previa o gramáticas deben evaluarse contra los informes de árbol de dependencias y tamaño de CI.
 
