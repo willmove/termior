@@ -59,6 +59,7 @@ sha256sum -c termior-0.4.0-linux-x86_64.deb.sha256
 | tar.gz | `tar -xzf termior-0.4.0-linux-x86_64.tar.gz && ./termior-0.4.0-linux-x86_64/bin/termior` |
 
 ARM64 用户将表中的 `x86_64` 全部替换为 `aarch64`。若软件包管理器报告依赖不满足，请保留系统依赖检查并尝试 AppImage。若 FUSE 不可用，可运行 `./termior-0.4.0-linux-x86_64.AppImage --appimage-extract`，然后执行 `./squashfs-root/AppRun`。
+直接解压 tar.gz 时需要系统提供动态库。在 Debian 或 Ubuntu 上，若启动报告缺少 `libxkbcommon-x11.so.0`，可运行 `sudo apt install libxkbcommon-x11-0`，也可改用 DEB 让包管理器解析依赖。
 
 ## 第一次使用
 

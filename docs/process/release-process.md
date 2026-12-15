@@ -186,7 +186,8 @@ See [desktop acceptance](desktop-workflows-0.4.md) for details.
   tarball is that same binary. `packaging/linux/build-appimage.sh` assembles the
   AppImage from it: the binary's shared-library dependencies are bundled
   (glibc and the graphics driver stack stay host-provided) using a pinned
-  appimagetool and type-2 runtime. The native RPM recipe repackages the DEB payload,
+  appimagetool and type-2 runtime. The runner installs the DEB, compares its executable with the tarball
+  and tests startup under Xvfb. The native RPM recipe repackages the DEB payload,
   verifies the architecture and ELF requirements, then compares the extracted files.
   Both architectures publish the same program formats. The shared source bundle includes
   Cargo and Termior sources and x86_64 AppImage inputs. The ARM64 AppImage has a separate

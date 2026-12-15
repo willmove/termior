@@ -59,6 +59,7 @@ sha256sum -c termior-0.4.0-linux-x86_64.deb.sha256
 | tar.gz | `tar -xzf termior-0.4.0-linux-x86_64.tar.gz && ./termior-0.4.0-linux-x86_64/bin/termior` |
 
 On ARM64, replace every `x86_64` above with `aarch64`. If the package manager reports missing dependencies, try the AppImage. Without FUSE, run `./termior-0.4.0-linux-x86_64.AppImage --appimage-extract` and then `./squashfs-root/AppRun`.
+The tarball uses system libraries. If startup reports a missing `libxkbcommon-x11.so.0` on Debian or Ubuntu, run `sudo apt install libxkbcommon-x11-0` or install the DEB so the package manager resolves the dependencies.
 
 ## Try the workspace
 

@@ -205,8 +205,12 @@ jobs:
           (cd "$review_dir" && "$appimage" --appimage-extract >/dev/null)
           tarball="$review_dir/tar/$package"
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth mesa-vulkan-drivers fonts-dejavu-core rpm rpm2cpio cpio
-          xvfb-run -a python scripts/verify-upgrade.py "$tarball"
+          # Install the DEB to resolve the same runtime dependencies a user
+          # gets, including libxkbcommon-x11 on minimal ARM64 runner images.
+          sudo apt-get install -y "./dist/$package.deb" xvfb xauth mesa-vulkan-drivers \
+            libegl1 libgl1-mesa-dri libx11-xcb1 fonts-dejavu-core rpm rpm2cpio cpio
+          cmp /usr/bin/termior "$tarball/bin/termior"
+          xvfb-run -a -s "-screen 0 1920x1080x24" python scripts/verify-upgrade.py "$tarball"
           python packaging/verify-release-assets.py "$tarball" "$tarball" "$tarball/bin/termior"
           deb="$review_dir/deb"
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
