@@ -750,6 +750,7 @@
   "updater.status_downloading": "正在下载 Termior {version}…",
   "updater.status_installer_failed": "无法打开安装包：{error}。可再次检查以重试，或使用发行版下载。",
   "updater.status_installer_opened": "安装包已打开。请完成终端中的任务，关闭 Termior 并完成安装。安装包：{path}",
+  "updater.status_installer_revealed": "未找到图形化软件安装器，已在文件管理器中定位安装包。请在终端中执行 sudo apt install \"{path}\" 手动安装。",
   "updater.status_not_checked": "尚未检查更新",
   "updater.status_opening_installer": "正在打开安装包…",
   "updater.status_ready": "Termior {version} 已就绪，可以安装（SHA-256 已校验）",

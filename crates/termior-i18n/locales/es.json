@@ -750,6 +750,7 @@
   "updater.status_downloading": "Descargando Termior {version}…",
   "updater.status_installer_failed": "No se pudo abrir el instalador: {error}. Comprobar de nuevo para reintentar o usar las descargas de versiones.",
   "updater.status_installer_opened": "Instalador abierto. Terminar las tareas de la terminal, cerrar Termior y completar la instalación. Instalador: {path}",
+  "updater.status_installer_revealed": "No se encontró un instalador gráfico de paquetes; el instalador se mostró en el gestor de archivos. Instálalo manualmente, p. ej. sudo apt install \"{path}\".",
   "updater.status_not_checked": "No se han comprobado actualizaciones",
   "updater.status_opening_installer": "Abriendo el instalador…",
   "updater.status_ready": "Termior {version} está listo para instalar (SHA-256 verificado)",

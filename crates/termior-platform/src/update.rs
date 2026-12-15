@@ -5,10 +5,12 @@ use reqwest::blocking::Client;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 use std::{
     fs::File,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -54,6 +56,16 @@ pub struct PreparedUpdate {
     directory: tempfile::TempDir,
     path: PathBuf,
     digest: [u8; 32],
+}
+
+/// Outcome of handing a verified installer to the desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallerHandoff {
+    /// A native installer UI accepted the package.
+    Opened(PathBuf),
+    /// No installer UI exists on this desktop; the package was revealed in the file
+    /// manager so the user can install it manually.
+    Revealed(PathBuf),
 }
 
 fn client() -> Result<Client, String> {
@@ -260,14 +272,100 @@ pub fn download(update: AvailableUpdate, progress: &AtomicU64) -> Result<Prepare
 impl PreparedUpdate {
     /// Recheck immediately before dispatching to the native installer. Keep its directory
     /// after handoff: the installer may still need it after Termior exits.
-    pub fn launch(self) -> Result<PathBuf, String> {
+    pub fn launch(self) -> Result<InstallerHandoff, String> {
         let file = File::open(&self.path).map_err(|e| e.to_string())?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         copy_verified(file, std::io::sink(), size, self.digest, |_| {})?;
-        super::open_local_file(&self.path).map_err(|e| e.to_string())?;
+        let handoff = hand_off_installer(&self.path)?;
         let _ = self.directory.keep();
-        Ok(self.path)
+        Ok(handoff)
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hand_off_installer(path: &Path) -> Result<InstallerHandoff, String> {
+    super::open_local_file(path).map_err(|e| e.to_string())?;
+    Ok(InstallerHandoff::Opened(path.to_path_buf()))
+}
+
+/// Desktop IDs (lowercase, `.desktop` suffix optional) that install a local package.
+/// Anything else — notably archive managers such as File Roller — only browses it.
+#[cfg(target_os = "linux")]
+const INSTALLER_DESKTOP_IDS: &[&str] = &[
+    "org.gnome.software",
+    "gnome-software",
+    "ubuntu-software",
+    "snap-store",
+    "io.elementary.appcenter",
+    "org.kde.discover",
+    "plasma-discover",
+    "discover",
+    "mintinstall",
+    "gdebi",
+    "gdebi-gtk",
+    "apturl",
+    "software-center",
+];
+
+#[cfg(target_os = "linux")]
+fn is_installer_desktop_id(id: &str) -> bool {
+    let id = id.trim().trim_end_matches(".desktop").to_ascii_lowercase();
+    INSTALLER_DESKTOP_IDS.contains(&id.as_str())
+}
+
+/// Spawn a detached GUI helper. A failed start (absent program) is the signal to try
+/// the next candidate; we never wait because installer windows outlive this call.
+#[cfg(target_os = "linux")]
+fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch {program}: {e}"))
+}
+
+/// On Linux, `xdg-open` hands a `.deb` to whatever owns
+/// `application/vnd.debian.binary-package` — an archive manager on desktops without a
+/// software-install app, which dead-ends the update. Only delegate when the registered
+/// handler actually installs; otherwise try known installer UIs directly and finally
+/// reveal the verified package for a manual install.
+#[cfg(target_os = "linux")]
+fn hand_off_installer(path: &Path) -> Result<InstallerHandoff, String> {
+    let default_handler = Command::new("xdg-mime")
+        .args(["query", "default", "application/vnd.debian.binary-package"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    if default_handler
+        .as_deref()
+        .is_some_and(is_installer_desktop_id)
+    {
+        super::open_local_file(path).map_err(|e| e.to_string())?;
+        return Ok(InstallerHandoff::Opened(path.to_path_buf()));
+    }
+    let local = path.display().to_string();
+    let candidates = [
+        ("gnome-software", vec![format!("--local-filename={local}")]),
+        ("gdebi-gtk", vec![local.clone()]),
+        ("gdebi", vec![local.clone()]),
+    ];
+    for (program, args) in candidates {
+        if spawn_detached(program, &args).is_ok() {
+            return Ok(InstallerHandoff::Opened(path.to_path_buf()));
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "installer has no parent directory".to_string())?
+        .to_path_buf();
+    spawn_detached("nautilus", &["--select".to_string(), local])
+        .or_else(|_| super::open_local_file(&parent).map_err(|e| e.to_string()))
+        .map(|_| InstallerHandoff::Revealed(path.to_path_buf()))
 }
 
 #[cfg(test)]
@@ -403,5 +501,17 @@ mod tests {
         };
         assert!(prepared.launch().unwrap_err().contains("mismatch"));
         assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_managers_do_not_count_as_installers() {
+        assert!(is_installer_desktop_id("org.gnome.Software.desktop"));
+        assert!(is_installer_desktop_id("gdebi-gtk.desktop"));
+        assert!(is_installer_desktop_id("plasma-discover"));
+        assert!(!is_installer_desktop_id("org.gnome.FileRoller.desktop"));
+        assert!(!is_installer_desktop_id("org.gnome.FileRoller"));
+        assert!(!is_installer_desktop_id("xarchiver.desktop"));
+        assert!(!is_installer_desktop_id(""));
     }
 }

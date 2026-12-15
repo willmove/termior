@@ -750,6 +750,7 @@
   "updater.status_downloading": "Termior {version} をダウンロードしています…",
   "updater.status_installer_failed": "インストーラーを開けませんでした：{error}。再確認で再試行するか、リリースのダウンロードをご利用ください。",
   "updater.status_installer_opened": "インストーラーを開きました。ターミナルの作業を終えて Termior を終了し、インストールを完了してください。インストーラー：{path}",
+  "updater.status_installer_revealed": "グラフィカルなパッケージインストーラーが見つからないため、ファイルマネージャーでインストーラーを表示しました。sudo apt install \"{path}\" などで手動インストールしてください。",
   "updater.status_not_checked": "アップデートは未確認です",
   "updater.status_opening_installer": "インストーラーを開いています…",
   "updater.status_ready": "Termior {version} のインストール準備ができました（SHA-256 検証済み）",

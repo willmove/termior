@@ -750,6 +750,7 @@
   "updater.status_downloading": "正在下載 Termior {version}…",
   "updater.status_installer_failed": "無法開啟安裝程式:{error}。請再檢查一次以重試,或改用發布頁下載。",
   "updater.status_installer_opened": "安裝程式已開啟。請先完成終端機中的工作,關閉 Termior 後完成安裝。安裝程式:{path}",
+  "updater.status_installer_revealed": "找不到圖形化軟體安裝器，已在檔案管理器中定位安裝包。請在終端機執行 sudo apt install \"{path}\" 手動安裝。",
   "updater.status_not_checked": "尚未檢查更新",
   "updater.status_opening_installer": "正在開啟安裝程式…",
   "updater.status_ready": "Termior {version} 已可安裝(SHA-256 已驗證)",

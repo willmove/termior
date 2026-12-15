@@ -750,6 +750,7 @@
   "updater.status_downloading": "Termior {version} wird heruntergeladen…",
   "updater.status_installer_failed": "Installationsprogramm konnte nicht geöffnet werden: {error}. Erneut prüfen, um es nochmals zu versuchen, oder die Release-Downloads verwenden.",
   "updater.status_installer_opened": "Installationsprogramm geöffnet. Terminal-Aufgaben beenden, Termior schließen und die Installation abschließen. Installationsprogramm: {path}",
+  "updater.status_installer_revealed": "Kein grafisches Paketinstallationsprogramm gefunden; das Installationsprogramm wurde im Dateimanager angezeigt. Manuell installieren, z. B. mit sudo apt install \"{path}\".",
   "updater.status_not_checked": "Es wurde nicht nach Updates gesucht",
   "updater.status_opening_installer": "Installationsprogramm wird geöffnet…",
   "updater.status_ready": "Termior {version} ist installierbereit (SHA-256 verifiziert)",

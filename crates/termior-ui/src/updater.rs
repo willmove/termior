@@ -8,7 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use termior_platform::update::{self, PreparedUpdate};
+use termior_platform::update::{self, InstallerHandoff, PreparedUpdate};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 /// Speed is averaged over this trailing window so the ETA does not jitter per chunk.
@@ -316,9 +316,16 @@ impl Updater {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(path) => {
+                    Ok(InstallerHandoff::Opened(path)) => {
                         this.status = tf!(
                             "updater.status_installer_opened",
+                            "path" => path.display().to_string()
+                        )
+                        .to_string()
+                    }
+                    Ok(InstallerHandoff::Revealed(path)) => {
+                        this.status = tf!(
+                            "updater.status_installer_revealed",
                             "path" => path.display().to_string()
                         )
                         .to_string()

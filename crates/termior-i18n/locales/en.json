@@ -750,6 +750,7 @@
   "updater.status_downloading": "Downloading Termior {version}…",
   "updater.status_installer_failed": "Could not open installer: {error}. Check again to retry or use release downloads.",
   "updater.status_installer_opened": "Installer opened. Finish your terminal tasks, close Termior, and complete installation. Installer: {path}",
+  "updater.status_installer_revealed": "No graphical package installer found; the installer was revealed in the file manager. Install it manually, e.g. sudo apt install \"{path}\".",
   "updater.status_not_checked": "Updates have not been checked",
   "updater.status_opening_installer": "Opening installer…",
   "updater.status_ready": "Termior {version} is ready to install (SHA-256 verified)",

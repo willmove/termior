@@ -78,4 +78,4 @@ ARM64 用户将表中的 `x86_64` 全部替换为 `aarch64`。若软件包管理
 | macOS | `~/Library/Application Support/app.termior.Termior` |
 | Linux | `$XDG_DATA_HOME/app.termior.Termior`，默认 `~/.local/share/app.termior.Termior` |
 
-“设置 → 关于 → 检查更新”查找版本号更高的稳定版，下载与当前程序架构匹配的 Windows 安装程序、macOS DMG 或 Linux DEB。安装需要手动确认。使用 RPM、AppImage 或便携版时，请从发行页下载并校验相同格式的新版本，按上述步骤更新。可在“关于”中关闭自动下载。升级后检查语言、快捷键、项目和终端设置，确认无误再清理旧版备份。
+“设置 → 关于 → 检查更新”查找版本号更高的稳定版，下载与当前程序架构匹配的 Windows 安装程序、macOS DMG 或 Linux DEB。安装需要手动确认。Linux 上若系统未安装图形化软件安装器（如 GNOME Software），Termior 会在文件管理器中定位已校验的 DEB，可在终端执行 `sudo apt install <安装包路径>` 完成安装。使用 RPM、AppImage 或便携版时，请从发行页下载并校验相同格式的新版本，按上述步骤更新。可在“关于”中关闭自动下载。升级后检查语言、快捷键、项目和终端设置，确认无误再清理旧版备份。
