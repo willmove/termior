@@ -59,23 +59,52 @@ pub struct RecoveryTaskSummary {
 }
 
 /// Scans the task index used by the runtime without trusting directory names or snapshots.
-pub struct RecoveryCenter;
+pub struct RecoveryCenter {
+    root: PathBuf,
+    task_ids: Vec<String>,
+}
 
 impl RecoveryCenter {
-    pub fn scan(tasks_root: &Path) -> Result<Vec<RecoveryTaskSummary>, JournalError> {
+    /// Freeze the restart boundary before new tasks can start. Journal recovery can
+    /// repair an incomplete tail, so a delayed scan must never open a new writer's log.
+    pub fn capture(tasks_root: &Path) -> Result<Self, JournalError> {
+        let mut center = Self {
+            root: tasks_root.to_owned(),
+            task_ids: Vec::new(),
+        };
         let entries = match std::fs::read_dir(tasks_root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(center),
             Err(error) => return Err(error.into()),
         };
-        let mut tasks = Vec::new();
         for entry in entries {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
+            if entry.file_type()?.is_dir() {
+                if let Ok(id) = entry.file_name().into_string() {
+                    center.task_ids.push(id);
+                }
             }
-            let task_id = entry.file_name().to_string_lossy().to_string();
-            let recovery = match TaskJournal::recover(tasks_root, &task_id, &[]) {
+        }
+        Ok(center)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn task_ids(&self) -> &[String] {
+        &self.task_ids
+    }
+
+    pub fn scan(tasks_root: &Path) -> Result<Vec<RecoveryTaskSummary>, JournalError> {
+        Self::capture(tasks_root)?.summaries()
+    }
+
+    pub fn summaries(&self) -> Result<Vec<RecoveryTaskSummary>, JournalError> {
+        let tasks_root = self.root();
+        let mut tasks = Vec::new();
+        for task_id in self.task_ids() {
+            let recovery = match TaskJournal::recover(tasks_root, task_id, &[]) {
                 Ok(recovery) => recovery,
                 Err(JournalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
@@ -83,7 +112,7 @@ impl RecoveryCenter {
                 Err(error) => {
                     tasks.push(RecoveryTaskSummary {
                         attempt_id: format!("{task_id}-attempt-1"),
-                        task_id,
+                        task_id: task_id.clone(),
                         project_dir: None,
                         backend_id: None,
                         persisted_state: "unreadable".into(),
@@ -97,7 +126,7 @@ impl RecoveryCenter {
                     continue;
                 }
             };
-            let snapshot = match TaskJournal::load_snapshot(tasks_root, &task_id) {
+            let snapshot = match TaskJournal::load_snapshot(tasks_root, task_id) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     tasks.push(RecoveryTaskSummary {
@@ -132,7 +161,7 @@ impl RecoveryCenter {
                 .and_then(|task| task.get("backend_id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            let persisted_recovery = load_recovered_operation(tasks_root, &task_id)?;
+            let persisted_recovery = load_recovered_operation(tasks_root, task_id)?;
             // External sessions are not trusted from the local snapshot until a query is recorded.
             // Built-in waiting states stay waiting; running work stays unknown.
             let recovered_state = if let Some(operation) = persisted_recovery.as_ref() {
@@ -361,6 +390,20 @@ fn snapshot_needs_backend_query(state: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn delayed_recovery_never_repairs_a_new_tasks_in_progress_write() {
+        let root = tempfile::tempdir().unwrap();
+        TaskJournal::create(root.path(), "previous").unwrap();
+        let center = RecoveryCenter::capture(root.path()).unwrap();
+        TaskJournal::create(root.path(), "new").unwrap();
+        let path = root.path().join("new/events.jsonl");
+        std::fs::write(&path, b"{partial").unwrap();
+        let tasks = center.summaries().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, "previous");
+        assert_eq!(std::fs::read(path).unwrap(), b"{partial");
+    }
 
     #[test]
     fn recovery_center_lists_actionable_tasks_and_marks_in_flight_unknown() {

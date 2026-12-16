@@ -53,6 +53,7 @@ impl ComposerView {
             transcript_tail: None,
             last_context_plan: None,
             open_center: None,
+            recovery_center: None,
             recovery_tasks: Vec::new(),
             automations: AutomationStore::default(),
             task_tree: TaskTreeSnapshot::default(),
@@ -123,6 +124,44 @@ impl ComposerView {
         cx.notify();
     }
 
+    fn start_recovery(&mut self, dir: Option<&Path>, cx: &mut Context<Self>) {
+        self.recovery_tasks.clear();
+        self.recovery_center = None;
+        let Some(dir) = dir else { return };
+        let center = match RecoveryCenter::capture(&dir.join("agent-tasks")) {
+            Ok(center) if center.task_ids().is_empty() => return,
+            Ok(center) => Arc::new(center),
+            Err(error) => {
+                log::warn!("failed to enumerate recovery tasks: {error}");
+                return;
+            }
+        };
+        self.recovery_center = Some(center.clone());
+        let worker = cx.background_executor().spawn(async move {
+            // Query before listing. Backend timeouts and journal replay must not
+            // block the first window or the terminal input loop.
+            if let Err(error) = reconcile_captured_bindings(&center) {
+                log::warn!("backend recovery failed: {error}");
+            }
+            let tasks = center.summaries().unwrap_or_default();
+            (center, tasks)
+        });
+        cx.spawn(async move |view, cx| {
+            let (center, tasks) = worker.await;
+            let _ = view.update(cx, |view, cx| {
+                if view
+                    .recovery_center
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &center))
+                {
+                    view.recovery_tasks = tasks;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn configure(
         &mut self,
         settings: &Settings,
@@ -132,6 +171,10 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) {
         self.workspace_root = root.to_path_buf();
+        // Settings changes also call configure. They are not a restart.
+        if self.data_dir != data_dir {
+            self.start_recovery(data_dir.as_deref(), cx);
+        }
         self.data_dir = data_dir;
         if let Some(dir) = &self.data_dir {
             let files = DataFiles::new(dir.clone());
@@ -145,10 +188,6 @@ impl ComposerView {
                 .load()
                 .unwrap_or_default()
                 .agents;
-            let tasks_root = dir.join("agent-tasks");
-            // Query persisted Codex/ACP sessions before listing them. Failures stay unknown.
-            let _ = reconcile_persisted_backend_bindings(&tasks_root);
-            self.recovery_tasks = RecoveryCenter::scan(&tasks_root).unwrap_or_default();
             self.automations = AutomationStore::load(dir).unwrap_or_default();
             self.checkpoints = CheckpointStore::new(dir.join("agent-checkpoints"))
                 .list_manifests()
@@ -562,5 +601,30 @@ impl ComposerView {
             return None;
         }
         self.needs_model_setup.then_some(self.status.as_str())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn delayed_recovery_cannot_replace_tasks_from_a_new_data_directory(cx: &mut TestAppContext) {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let composer = cx.new(ComposerView::new);
+        for (dir, id) in [(first.path(), "old"), (second.path(), "current")] {
+            termior_store::TaskJournal::create(&dir.join("agent-tasks"), id).unwrap();
+            composer.update(cx, |view, cx| {
+                view.start_recovery(Some(dir), cx);
+                assert!(view.recovery_tasks.is_empty());
+            });
+        }
+        cx.run_until_parked();
+        composer.read_with(cx, |view, _| {
+            assert_eq!(view.recovery_tasks.len(), 1);
+            assert_eq!(view.recovery_tasks[0].task_id, "current");
+        });
     }
 }

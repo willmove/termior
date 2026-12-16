@@ -7781,7 +7781,6 @@ dependencies = [
  "gpui-kit",
  "raw-window-handle",
  "rfd",
- "serde_json",
  "termior-i18n",
  "termior-store",
  "termior-ui",
@@ -8044,6 +8043,7 @@ name = "termior-ui"
 version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
+ "core-text",
  "futures",
  "gpui-kit",
  "image",

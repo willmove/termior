@@ -122,6 +122,8 @@ mod panes;
 mod remote_explorer;
 mod render;
 mod settings_theme;
+mod startup;
+pub use startup::WorkspaceStartup;
 mod tab_views;
 mod terminal_mgmt;
 mod tunnels;
@@ -211,6 +213,7 @@ enum SplitMenuAction {
 }
 
 pub struct WorkspaceView {
+    first_terminal: Option<(TabId, PaneId, terminal_mgmt::TerminalSpawn)>,
     pending_terminals: std::collections::HashSet<(TabId, PaneId)>,
     main_window: Option<gpui::AnyWindowHandle>,
     settings_window: Option<ChildWindow<SettingsView>>,
@@ -341,10 +344,34 @@ impl WorkspaceView {
     pub fn from_startup(
         root: PathBuf,
         system_is_dark: bool,
-        (settings, data_dir, migration_error): (Settings, Option<PathBuf>, Option<String>),
+        loaded: (Settings, Option<PathBuf>, Option<String>),
         cx: &mut Context<Self>,
     ) -> Self {
-        let completion_completer = build_completer_from_settings(&settings);
+        Self::from_prepared(WorkspaceStartup::load(loaded, |_| root), system_is_dark, cx)
+    }
+
+    pub fn from_prepared(
+        startup: WorkspaceStartup,
+        system_is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let WorkspaceStartup {
+            loaded: (settings, data_dir, migration_error),
+            quick_start,
+            mut model,
+            workspace_auth,
+            first_terminal,
+        } = startup;
+        // Terminal-only launches need neither a completion provider nor its keychain lookup.
+        let completion_completer = model
+            .tabs
+            .iter()
+            .any(|tab| {
+                matches!(tab.kind, TabKind::Editor | TabKind::Markdown)
+                    || !tab.file_panes.is_empty()
+            })
+            .then(|| build_completer_from_settings(&settings))
+            .flatten();
         let completion_enabled = settings.autocomplete_enabled && completion_completer.is_some();
         let themes = data_dir
             .as_ref()
@@ -376,33 +403,6 @@ impl WorkspaceView {
             system_is_dark,
         );
         ui::set_palette(cx, palette.clone());
-        let quick_start = data_dir
-            .as_ref()
-            .is_some_and(|dir| !dir.join("Termior-workspaces.json").exists());
-        let mut model = data_dir
-            .as_ref()
-            .and_then(
-                |dir| match std::fs::read_to_string(dir.join("Termior-workspaces.json")) {
-                    Ok(raw) => Some(raw),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => {
-                        log::warn!("failed to read workspace state: {error}");
-                        None
-                    }
-                },
-            )
-            .and_then(|raw| match serde_json::from_str::<WorkspaceState>(&raw) {
-                Ok(state) => Some(state),
-                Err(error) => {
-                    log::warn!("workspace state file is corrupt, starting fresh: {error}");
-                    None
-                }
-            })
-            .unwrap_or_else(|| WorkspaceState::new(root.clone()));
-        // 旧格式文件（Tab 无 project_dir）回填为全局 root，语义与旧版等价。
-        model.backfill_project_dirs();
-        // Tab 集合跨目录启动也恢复（不再按 root 相等过滤）；兜底根跟随本次启动目录。
-        model.root = root.clone();
         model.sidebar_width = model
             .sidebar_width
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
@@ -515,19 +515,6 @@ impl WorkspaceView {
                     .collect(),
             })
             .collect();
-        if model.tabs.is_empty() {
-            model.active = None;
-        }
-        let mut workspace_auth =
-            WorkspaceAuthRegistry::with_roots([root.to_string_lossy().replace('\\', "/")]);
-        // 恢复出的各 Tab 项目文件夹是此前会话显式授权的目录（打开文件夹即授权），
-        // 重启后继续授权，保证其 PTY spawn 的 cwd 不被 resolve_cwd 丢弃（多 root 并集）。
-        for tab in &model.tabs {
-            let dir = tab.project_dir.to_string_lossy().replace('\\', "/");
-            if !dir.is_empty() {
-                workspace_auth.authorize(&dir);
-            }
-        }
         let composer = cx.new(ComposerView::new);
         cx.subscribe(
             &composer,
@@ -639,6 +626,7 @@ impl WorkspaceView {
         let explorer_tree = TreeState::new(initial_project_root.clone());
         Self {
             model,
+            first_terminal,
             pending_terminals: Default::default(),
             main_window: None,
             settings_window: None,
@@ -737,6 +725,7 @@ impl WorkspaceView {
     pub fn restore_or_create_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.main_window = Some(window.window_handle());
         self.reload_ssh_profiles();
+        let mut first = self.first_terminal.take();
         let terminal_panes: Vec<(TabId, PaneId, Option<PathBuf>, bool)> = self
             .model
             .tabs
@@ -755,6 +744,24 @@ impl WorkspaceView {
             self.create_terminal(false, window, cx);
         } else {
             for (id, pane_id, cwd, private) in terminal_panes {
+                if let Some((_, _, mut task)) =
+                    first.take_if(|(tab, pane, _)| (*tab, *pane) == (id, pane_id))
+                {
+                    use futures::FutureExt;
+                    let handle = Some(window.window_handle());
+                    // Never wait on the UI thread. If the shell is ready, mount
+                    // its grid before GPUI draws the workspace for the first time.
+                    if let Some(result) = (&mut task).now_or_never() {
+                        if let Some(focus) = self.install_terminal(id, pane_id, handle, result, cx)
+                        {
+                            window.focus(&focus, cx);
+                        }
+                    } else {
+                        self.pending_terminals.insert((id, pane_id));
+                        self.attach_terminal(id, pane_id, handle, task, cx);
+                    }
+                    continue;
+                }
                 self.spawn_terminal_into(
                     id,
                     pane_id,

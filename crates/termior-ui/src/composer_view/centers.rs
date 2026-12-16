@@ -10,20 +10,19 @@ impl ComposerView {
         command: RecoveryCommand,
         cx: &mut Context<Self>,
     ) {
-        let Some(data_dir) = self.data_dir.as_ref() else {
+        let Some(center) = self.recovery_center.clone() else {
             self.set_status(t!("composer.recovery.storage_unavailable"));
             cx.notify();
             return;
         };
-        let tasks_root = data_dir.join("agent-tasks");
-        match RecoveryCenter::apply(&tasks_root, task_id, command) {
+        match RecoveryCenter::apply(center.root(), task_id, command) {
             Ok(operation) => {
                 self.set_status(tf!(
                     "composer.recovery.applied",
                     "attempt" => operation.attempt_id,
                     "state" => format!("{:?}", operation.state)
                 ));
-                self.recovery_tasks = RecoveryCenter::scan(&tasks_root).unwrap_or_default();
+                self.recovery_tasks = center.summaries().unwrap_or_default();
             }
             Err(error) => self.set_status(tf!("composer.recovery.action_failed", "error" => error)),
         }

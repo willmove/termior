@@ -23,14 +23,16 @@ pub fn run_desktop(launch: impl FnOnce(&mut gpui::App) + 'static) {
     if let Some(environment) = environment {
         return linux::connect(app, environment, launch);
     }
-    // DirectWrite can enumerate families while D3D creates its devices.
-    // Other platforms may need their event loop before accessing fonts.
-    #[cfg(windows)]
+    // CoreText and DirectWrite can resolve families during platform launch.
+    // The main thread shares the same OnceLock and still validates the result.
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let text = app.text_system();
         app.background_executor()
             .spawn(async move {
                 crate::monospace_font::init_default(&text);
+                #[cfg(target_os = "macos")]
+                text.prewarm_fonts(&[gpui::font(".SystemUIFont")]);
             })
             .detach();
     }

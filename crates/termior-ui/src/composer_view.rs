@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use termior_agent_host::{
-    reconcile_persisted_backend_bindings, BackendEvent, CodexBackend, ExternalRecoveryTarget,
+    reconcile_captured_bindings, BackendEvent, CodexBackend, ExternalRecoveryTarget,
     ManagedAgentSession, PumpOutcome, TaskLaunch,
 };
 use termior_ai::automation::{
@@ -241,6 +241,7 @@ pub struct ComposerView {
     last_context_plan: Option<ContextPlan>,
     /// 当前展开的检查面板；同一时间至多一个，避免多个面板堆叠挤占对话区。
     open_center: Option<ComposerCenter>,
+    recovery_center: Option<Arc<RecoveryCenter>>,
     recovery_tasks: Vec<RecoveryTaskSummary>,
     automations: AutomationStore,
     task_tree: TaskTreeSnapshot,

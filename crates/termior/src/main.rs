@@ -11,8 +11,11 @@
 use gpui::{
     px, size, App, AppContext, Bounds, Entity, KeyBinding, Window, WindowAppearance, WindowBounds,
 };
-use std::{ffi::OsString, path::PathBuf};
-use termior_ui::workspace_view::{self, OpenWorkspace, WorkspaceView};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+use termior_ui::workspace_view::{self, OpenWorkspace, WorkspaceStartup, WorkspaceView};
 
 /// Queue a native paint without dispatching into GPUI re-entrantly. Multiple
 /// invalidations coalesce in the window's update region. GPUI still owns
@@ -80,10 +83,16 @@ fn main() {
         || split_pane_smoke_test
         || nfr_measure
         || idle_redraw_probe_secs.is_some();
-    let root = resolve_workspace_root(headless);
+    let startup = WorkspaceStartup::load(loaded, |saved| resolve_workspace_root(headless, saved));
     phase("workspace_root");
+    // On Linux/FreeBSD, wait for display selection and any X11 retry before
+    // launching a shell. Other desktops can overlap the full platform startup.
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let startup = startup.begin();
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
         phase("event_loop");
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let startup = startup.begin();
         #[cfg(windows)]
         cx.set_global(termior_ui::gpu::InteractivePaint(request_interactive_paint));
 
@@ -112,9 +121,8 @@ fn main() {
                     WindowAppearance::Dark | WindowAppearance::VibrantDark
                 );
                 phase("window_created");
-                let workspace: Entity<WorkspaceView> = cx.new(|cx| {
-                    WorkspaceView::from_startup(root.clone(), system_is_dark, loaded, cx)
-                });
+                let workspace: Entity<WorkspaceView> =
+                    cx.new(|cx| WorkspaceView::from_prepared(startup, system_is_dark, cx));
                 phase("workspace_view");
                 workspace.update(cx, |workspace, cx| {
                     workspace.restore_or_create_runtime(window, cx);
@@ -176,6 +184,7 @@ fn main() {
                 eprintln!("failed to open Termior window: {error}");
                 std::process::exit(1);
             });
+            phase("window_ready");
             cx.update(|cx| cx.activate(true));
             // GPUI Kit mounts the Root asynchronously. Register frame probes
             // after the platform window is ready to request presentations.
@@ -444,7 +453,7 @@ fn schedule_smoke_exit(window: &mut Window) {
     });
 }
 
-fn resolve_workspace_root(smoke_test: bool) -> PathBuf {
+fn resolve_workspace_root(smoke_test: bool, saved: Option<&Path>) -> PathBuf {
     if let Some(path) = workspace_from_args(std::env::args_os().skip(1))
         .or_else(|| std::env::var_os("TERMIOR_WORKSPACE").map(PathBuf::from))
         .and_then(valid_workspace)
@@ -462,7 +471,7 @@ fn resolve_workspace_root(smoke_test: bool) -> PathBuf {
         }
     }
 
-    if let Some(root) = last_workspace_root() {
+    if let Some(root) = saved.and_then(|path| valid_workspace(path.to_owned())) {
         return root;
     }
 
@@ -512,15 +521,6 @@ fn normal_path(path: PathBuf) -> PathBuf {
     } else {
         path
     }
-}
-
-fn last_workspace_root() -> Option<PathBuf> {
-    let path = termior_store::app_data_dir()
-        .ok()?
-        .join("Termior-workspaces.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let state: termior_ui::WorkspaceState = serde_json::from_str(&raw).ok()?;
-    valid_workspace(state.root)
 }
 
 fn install_panic_log() {

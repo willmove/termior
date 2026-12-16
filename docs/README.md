@@ -29,6 +29,7 @@
 
 仍在使用的 runbook、路线和阶段验收：
 
+- [桌面启动复测](process/desktop-startup-2026-12-16.md)记录首帧、Shell 与终端响应，以及慢配置和外部会话恢复的影响。
 - [终端长帧与分屏调度复测](process/terminal-fairness-2026-12-14.md)记录单窗格、双分屏和四分屏的帧间隔、吞吐、进度差与回显复测。
 - [0.4 桌面验收](process/desktop-workflows-0.4.md)覆盖编辑、回滚、命令审阅、WSL 和安装升级。
 - [终端吞吐与高频绘制复测](process/terminal-throughput-2026-12-13.md)记录 50 MiB 日志回放、真实 PTY 验证、重绘压力与启动和体积复测。

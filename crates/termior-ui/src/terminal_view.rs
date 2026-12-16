@@ -26,8 +26,8 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 use termior_store::{TerminalSettings, UserKeymap};
 use termior_terminal::{
     shared_terminal_service, CommandCreate, CommandOwner, CommandSessionId, Controller,
-    LocalTerminalService, PtySessionConfig, SpawnError, TerminalBridge, TerminalEventProxy,
-    TerminalParser, TerminalService, TerminalServiceError,
+    LocalTerminalService, PtyData, PtySessionConfig, SpawnError, TerminalBridge,
+    TerminalEventProxy, TerminalParser, TerminalService, TerminalServiceError,
 };
 use termior_terminal_core::{
     find_hyperlinks,
@@ -48,6 +48,28 @@ use history_search::{GridSearch, Highlight};
 const MAX_PTY_BATCH_BYTES: usize = 128 * 1024;
 const INLINE_PTY_BYTES: usize = 8 * 1024;
 static NEXT_TERMINAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn collect_pty_output(
+    data: &mut PtyData,
+    rx: &mut futures::channel::mpsc::Receiver<PtyData>,
+    limit: usize,
+) {
+    while data.bytes.len() + data.events.len() < limit {
+        let Ok(next) = rx.try_recv() else {
+            break;
+        };
+        let shift = data.bytes.len();
+        if shift >= INLINE_PTY_BYTES && data.bytes.capacity() < MAX_PTY_BATCH_BYTES {
+            data.bytes.reserve_exact(MAX_PTY_BATCH_BYTES - shift);
+        }
+        data.bytes.extend_from_slice(&next.bytes);
+        data.events.extend(next.events);
+        data.event_offsets
+            .extend(next.event_offsets.into_iter().map(|offset| offset + shift));
+        data.localhost_urls.extend(next.localhost_urls);
+        data.forward_notices.extend(next.forward_notices);
+    }
+}
 
 /// 终端网格四周与窗格边缘之间保留的间隙（像素）。避免文字紧贴窗格边框。
 /// 取 `space::MD`——终端字号由用户设置驱动，但内边距仍落在 4px 栅格上。
@@ -286,16 +308,33 @@ impl TerminalView {
         // One ordered parser per pane. Keep short interactive responses on
         // the UI thread, but bound synchronous work even for a stream of tiny
         // reads. Await each bulk job before consuming the next batch.
+        let mut rx = output_rx;
+        let mut parser = TerminalParser::default();
+        // A prestarted shell can already have a prompt waiting. Paint that grid
+        // on the first draw. Leave tracking, events and large batches to the
+        // consumer below, retaining this parser across any split escape sequence.
+        let mut initial = if bulk_probe.is_none() {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        let mut parsed_initial = false;
+        if let Some(data) = &mut initial {
+            collect_pty_output(data, &mut rx, INLINE_PTY_BYTES);
+            if data.bytes.len() < INLINE_PTY_BYTES {
+                parser.advance_shared(&output_grid, &data.bytes);
+                parsed_initial = true;
+            }
+        }
         let consumer = cx.spawn(async move |this, cx| {
-            let mut rx = output_rx;
-            let mut parser = TerminalParser::default();
             let mut inline_bytes = 0usize;
             let mut last_batch = std::time::Instant::now();
             let mut first_byte_seen = false;
             loop {
-                let mut data = match rx.try_recv() {
-                    Ok(data) => data,
-                    Err(_) => {
+                let parsed = std::mem::take(&mut parsed_initial);
+                let mut data = match initial.take().or_else(|| rx.try_recv().ok()) {
+                    Some(data) => data,
+                    None => {
                         // A quiet split must never hold up its busy siblings.
                         share.idle();
                         let Some(data) = rx.next().await else {
@@ -304,20 +343,8 @@ impl TerminalView {
                         data
                     }
                 };
-                while data.bytes.len() < MAX_PTY_BATCH_BYTES {
-                    let Ok(next) = rx.try_recv() else {
-                        break;
-                    };
-                    let shift = data.bytes.len();
-                    if shift >= INLINE_PTY_BYTES && data.bytes.capacity() < MAX_PTY_BATCH_BYTES {
-                        data.bytes.reserve_exact(MAX_PTY_BATCH_BYTES - shift);
-                    }
-                    data.bytes.extend_from_slice(&next.bytes);
-                    data.events.extend(next.events);
-                    data.event_offsets
-                        .extend(next.event_offsets.into_iter().map(|offset| offset + shift));
-                    data.localhost_urls.extend(next.localhost_urls);
-                    data.forward_notices.extend(next.forward_notices);
+                if !parsed {
+                    collect_pty_output(&mut data, &mut rx, MAX_PTY_BATCH_BYTES);
                 }
                 let bytes = data.bytes;
                 let events = data.events;
@@ -329,7 +356,9 @@ impl TerminalView {
                 }
                 last_batch = std::time::Instant::now();
                 inline_bytes = inline_bytes.saturating_add(bytes.len());
-                let bytes = if inline_bytes >= INLINE_PTY_BYTES {
+                let bytes = if parsed {
+                    bytes
+                } else if inline_bytes >= INLINE_PTY_BYTES {
                     share.turn(&frame_executor).await;
                     let grid = output_grid.clone();
                     let (next, bytes) = frame_executor
@@ -2928,6 +2957,30 @@ mod protocol_tests {
     use alacritty_terminal::vte::ansi::{Processor as VteProcessor, StdSyncHandler};
     use gpui::{size, TestAppContext};
     use termior_theme::default_theme;
+
+    #[test]
+    fn buffered_prompt_keeps_event_offsets_and_leaves_large_output_queued() {
+        let chunk = |bytes: Vec<u8>| PtyData {
+            event_offsets: vec![bytes.len()],
+            bytes,
+            events: vec![OscEvent::CommandExit { code: Some(0) }],
+            localhost_urls: Vec::new(),
+            forward_notices: Vec::new(),
+        };
+        let (mut tx, mut rx) = futures::channel::mpsc::channel(4);
+        let mut prompt = chunk(b"user".to_vec());
+        tx.try_send(chunk(b"$ ".to_vec())).unwrap();
+        collect_pty_output(&mut prompt, &mut rx, INLINE_PTY_BYTES);
+        assert_eq!(prompt.bytes, b"user$ ");
+        assert_eq!(prompt.event_offsets, [4, 6]);
+        assert_eq!(prompt.events.len(), 2);
+
+        let mut large = chunk(vec![b'x'; INLINE_PTY_BYTES]);
+        tx.try_send(chunk(b"later".to_vec())).unwrap();
+        collect_pty_output(&mut large, &mut rx, INLINE_PTY_BYTES);
+        assert_eq!(large.bytes.len(), INLINE_PTY_BYTES);
+        assert_eq!(rx.try_recv().unwrap().bytes, b"later");
+    }
 
     #[cfg(unix)]
     #[test]

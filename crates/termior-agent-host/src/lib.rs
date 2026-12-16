@@ -57,8 +57,9 @@ pub use mcp_oauth::{
 };
 pub use projection::BackendTaskProjector;
 pub use restore::{
-    checkpoint_session, reconcile_persisted_backend_bindings, restore_external_session,
-    ExternalRecoveryTarget, ExternalRestoreReport, ExternalSessionCheckpoint,
+    checkpoint_session, reconcile_captured_bindings, reconcile_persisted_backend_bindings,
+    restore_external_session, ExternalRecoveryTarget, ExternalRestoreReport,
+    ExternalSessionCheckpoint,
 };
 pub use session::{ManagedAgentSession, ManagedSessionState, PumpOutcome};
 pub use transport::{

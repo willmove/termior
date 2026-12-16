@@ -87,36 +87,40 @@ const RAW_TABLES: &[(&str, &str)] = &[
     ("de", include_str!("../locales/de.json")),
 ];
 
+type Dictionary = HashMap<String, Arc<str>>;
+
 struct Tables {
-    by_locale: HashMap<&'static str, HashMap<String, Arc<str>>>,
+    by_locale: HashMap<&'static str, (&'static str, OnceLock<Dictionary>)>,
 }
 
-static TABLES: OnceLock<Tables> = OnceLock::new();
+impl Tables {
+    fn new(raw: &[(&'static str, &'static str)]) -> Self {
+        Self {
+            by_locale: raw
+                .iter()
+                .map(|&(id, json)| (id, (json, OnceLock::new())))
+                .collect(),
+        }
+    }
 
-fn parse_locale_table(id: &str, raw: &str) -> HashMap<String, Arc<str>> {
-    let value: serde_json::Value = serde_json::from_str(raw)
-        .unwrap_or_else(|error| panic!("termior-i18n: locale {id} is not valid JSON: {error}"));
-    let object = value
-        .as_object()
-        .unwrap_or_else(|| panic!("termior-i18n: locale {id} must be a flat key/value object"));
-    object
-        .iter()
-        .map(|(key, value)| {
-            let text = value.as_str().unwrap_or_else(|| {
-                panic!("termior-i18n: locale {id} key {key} must map to a string")
-            });
-            (key.clone(), Arc::from(text))
-        })
-        .collect()
+    // Most launches only touch one language. Even English is lazy until a key
+    // needs the fallback. Keep the parsed tables for subsequent locale switches.
+    fn get(&self, id: &str) -> Option<&Dictionary> {
+        let (raw, table) = self.by_locale.get(id)?;
+        Some(table.get_or_init(|| {
+            let entries: HashMap<String, String> = serde_json::from_str(raw)
+                .unwrap_or_else(|error| panic!("termior-i18n: invalid locale {id}: {error}"));
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, Arc::from(value)))
+                .collect()
+        }))
+    }
 }
 
 fn tables() -> &'static Tables {
-    TABLES.get_or_init(|| Tables {
-        by_locale: RAW_TABLES
-            .iter()
-            .map(|(id, raw)| (*id, parse_locale_table(id, raw)))
-            .collect(),
-    })
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    TABLES.get_or_init(|| Tables::new(RAW_TABLES))
 }
 
 /// 设置页下拉所需的全部语言。
@@ -201,26 +205,23 @@ pub fn init(preferred: Option<&str>) -> &'static str {
 
 /// 按当前语言取键值；回退英文；再缺则原样返回键名（开发期可见漏网键）。
 pub fn text(key: &str) -> Arc<str> {
-    text_in(current_locale(), key)
+    lookup(tables(), current_locale(), key)
 }
 
 /// 按指定语言取键值，回退链同 [`text`]。
 pub fn text_in(locale: &str, key: &str) -> Arc<str> {
-    resolve(tables(), locale, key)
+    lookup(
+        tables(),
+        canonicalize(locale).unwrap_or(DEFAULT_LOCALE),
+        key,
+    )
 }
 
 /// 回退链实现：目标语言 → 英文 → 键名本身。拆成自由函数便于用合成表测试。
-fn resolve(tables: &Tables, locale: &str, key: &str) -> Arc<str> {
-    let lookup = |id: &str| {
-        tables
-            .by_locale
-            .get(id)
-            .and_then(|table| table.get(key))
-            .cloned()
-    };
-    let locale = canonicalize(locale).unwrap_or(DEFAULT_LOCALE);
-    lookup(locale)
-        .or_else(|| lookup(DEFAULT_LOCALE))
+fn lookup(tables: &Tables, locale: &str, key: &str) -> Arc<str> {
+    let find = |id: &str| tables.get(id).and_then(|table| table.get(key)).cloned();
+    find(locale)
+        .or_else(|| find(DEFAULT_LOCALE))
         .unwrap_or_else(|| Arc::from(key))
 }
 
@@ -369,20 +370,16 @@ mod tests {
     #[test]
     fn resolve_falls_back_through_the_chain() {
         // 合成表直接驱动回退链：目标语言缺键时取英文，英文也缺时返回键名。
-        let mut by_locale = HashMap::new();
-        let mut ja = HashMap::new();
-        ja.insert("only.ja".to_owned(), Arc::from("日本語"));
-        by_locale.insert("ja", ja);
-        let mut en = HashMap::new();
-        en.insert("only.en".to_owned(), Arc::from("English"));
-        by_locale.insert("en", en);
-        let tables = Tables { by_locale };
-
-        assert_eq!(&*resolve(&tables, "ja", "only.ja"), "日本語");
-        assert_eq!(&*resolve(&tables, "ja", "only.en"), "English");
-        assert_eq!(&*resolve(&tables, "ja", "nowhere"), "nowhere");
-        // 无法识别的语言标签回退英文。
-        assert_eq!(&*resolve(&tables, "xx", "only.en"), "English");
+        let tables = Tables::new(&[
+            ("ja", r#"{"only.ja":"日本語"}"#),
+            ("en", r#"{"only.en":"English"}"#),
+        ]);
+        assert_eq!(&*lookup(&tables, "ja", "only.ja"), "日本語");
+        assert!(tables.by_locale["en"].1.get().is_none());
+        assert_eq!(&*lookup(&tables, "ja", "only.en"), "English");
+        assert!(tables.by_locale["en"].1.get().is_some());
+        assert_eq!(&*lookup(&tables, "ja", "nowhere"), "nowhere");
+        assert_eq!(&*text_in("xx", "action.send"), "Send");
     }
 
     #[test]
@@ -463,9 +460,10 @@ mod tests {
     #[test]
     fn locale_tables_have_identical_key_sets() {
         let tables = tables();
-        let base = &tables.by_locale[DEFAULT_LOCALE];
+        let base = tables.get(DEFAULT_LOCALE).unwrap();
         assert!(!base.is_empty(), "en.json must not be empty");
-        for (id, table) in &tables.by_locale {
+        for &(id, _) in RAW_TABLES {
+            let table = tables.get(id).unwrap();
             for key in base.keys() {
                 assert!(
                     table.contains_key(key),
@@ -483,7 +481,8 @@ mod tests {
 
     #[test]
     fn locale_tables_have_no_empty_values() {
-        for (id, table) in &tables().by_locale {
+        for &(id, _) in RAW_TABLES {
+            let table = tables().get(id).unwrap();
             for (key, value) in table {
                 assert!(
                     !value.trim().is_empty(),

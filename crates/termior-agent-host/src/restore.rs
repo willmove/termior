@@ -106,18 +106,17 @@ pub fn checkpoint_session(checkpoint: &ExternalSessionCheckpoint) -> Result<(), 
 pub fn reconcile_persisted_backend_bindings(
     tasks_root: &Path,
 ) -> Result<Vec<ExternalRestoreReport>, JournalError> {
-    let entries = match std::fs::read_dir(tasks_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    reconcile_captured_bindings(&RecoveryCenter::capture(tasks_root)?)
+}
+
+/// Query only sessions that existed before the UI started accepting new tasks.
+pub fn reconcile_captured_bindings(
+    center: &RecoveryCenter,
+) -> Result<Vec<ExternalRestoreReport>, JournalError> {
+    let tasks_root = center.root();
     let mut reports = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let path = entry.path().join("backend-binding.json");
+    for id in center.task_ids() {
+        let path = tasks_root.join(id).join("backend-binding.json");
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -127,7 +126,7 @@ pub fn reconcile_persisted_backend_bindings(
             Ok(binding) => binding,
             Err(_) => continue,
         };
-        if settled_recovery(tasks_root, &binding.task_id)? {
+        if binding.task_id != *id || settled_recovery(tasks_root, id)? {
             continue;
         }
         let _ = TaskJournal::create(tasks_root, &binding.task_id);

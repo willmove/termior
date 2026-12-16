@@ -95,7 +95,19 @@ fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString 
     // One inventory for the default and the configured terminal family.
     // Termior uses system fonts only and caches its choices for this process.
     static FAMILIES: OnceLock<HashSet<String>> = OnceLock::new();
-    let available = FAMILIES.get_or_init(|| text_system.all_font_names().into_iter().collect());
+    let available = FAMILIES.get_or_init(|| {
+        // GPUI on macOS builds a descriptor for every face and reads its attributes.
+        // CoreText can provide the family names directly. Keep GPUI's glyph width
+        // checks below, and its inventory as a fallback for an empty list.
+        #[cfg(target_os = "macos")]
+        {
+            let names = core_text::font_manager::copy_available_font_family_names();
+            if !names.is_empty() {
+                return names.iter().map(|name| name.to_string()).collect();
+            }
+        }
+        text_system.all_font_names().into_iter().collect()
+    });
     let picked = pick_family(configured, available, |name| {
         is_monospace(text_system, name)
     });
@@ -135,7 +147,7 @@ fn pick_family(
 /// 用几个宽窄差异最大的字符判定等宽。
 ///
 /// 注意 `resolve_font` 在 family 不存在时会静默回退，所以调用方必须先确认 family
-/// 在 `all_font_names()` 里，否则这里量到的是回退字体的宽度。
+/// 在已安装字体清单里，否则这里量到的是回退字体的宽度。
 fn is_monospace(text_system: &TextSystem, family: &str) -> bool {
     let font = Font {
         family: SharedString::from(family.to_owned()),

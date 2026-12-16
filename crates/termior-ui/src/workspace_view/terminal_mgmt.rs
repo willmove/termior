@@ -3,6 +3,70 @@
 use super::helpers::{single_pane, terminal_agent_status};
 use super::*;
 
+type SpawnResult = Result<
+    (
+        termior_terminal::TerminalBridge,
+        Option<Vec<super::tunnels::TunnelEntry>>,
+    ),
+    termior_terminal::SpawnError,
+>;
+pub(super) type TerminalSpawn = futures::future::BoxFuture<'static, SpawnResult>;
+
+// Shared by early launch, normal restoration, new tabs and splits.
+pub(super) fn session_config(
+    settings: &Settings,
+    workspace_auth: &WorkspaceAuthRegistry,
+    cwd: Option<PathBuf>,
+    private: bool,
+    tab: &mut crate::TabState,
+    shell_override: Option<termior_terminal::DiscoveredShell>,
+) -> termior_terminal::PtySessionConfig {
+    // shell 选择：选择器的本次手选覆盖默认（Native 清空 WSL、Wsl 覆盖）；
+    // 无覆盖时按设置推导（FR-TERM-05）。
+    let settings_shell_program = match &settings.terminal.shell_detection {
+        ShellDetection::Auto => None,
+        ShellDetection::Manual { path } if !path.trim().is_empty() => Some(path.clone()),
+        ShellDetection::Manual { .. } => None,
+    };
+    let saved = tab.wsl.clone();
+    let native = tab.native_shell.clone();
+    let project_distro = cwd
+        .as_deref()
+        .and_then(termior_terminal_core::shell_integration::wsl_project)
+        .map(|(name, _)| name);
+    let (shell_program, wsl_distribution) = match &shell_override {
+        Some(termior_terminal::DiscoveredShell::Native { program }) => {
+            (Some(program.clone()), None)
+        }
+        Some(termior_terminal::DiscoveredShell::Wsl { distribution }) => {
+            (None, Some(distribution.clone()))
+        }
+        None if native.is_some() => (native, None),
+        None => (
+            settings_shell_program,
+            project_distro
+                .or(saved)
+                .or_else(|| settings.wsl_distribution.clone()),
+        ),
+    };
+    if tab.remote.is_none() {
+        tab.wsl = wsl_distribution.clone();
+        if shell_override.is_some() {
+            tab.native_shell = shell_program.clone();
+        }
+    }
+    termior_terminal::PtySessionConfig {
+        remote: tab.remote.clone(),
+        shell_program,
+        shell_integration: true,
+        inherit_environment: !private,
+        cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
+        workspace_auth: Some(workspace_auth.clone()),
+        wsl_distribution,
+        ..Default::default()
+    }
+}
+
 impl WorkspaceView {
     pub(super) fn create_terminal(
         &mut self,
@@ -138,52 +202,21 @@ impl WorkspaceView {
         if !self.pending_terminals.insert((tab_id, pane_id)) {
             return;
         }
-        let palette = self.palette.clone();
-        let terminal_settings = self.settings.terminal.clone();
-        let keymap = self.settings.keymap.clone();
-        let workspace_auth = self.workspace_auth.clone();
-        // shell 选择：选择器的本次手选覆盖默认（Native 清空 WSL、Wsl 覆盖）；
-        // 无覆盖时按设置推导（FR-TERM-05）。
-        let settings_shell_program = match &terminal_settings.shell_detection {
-            ShellDetection::Auto => None,
-            ShellDetection::Manual { path } if !path.trim().is_empty() => Some(path.clone()),
-            ShellDetection::Manual { .. } => None,
+        let Some(tab) = self.model.tab_mut(tab_id) else {
+            self.pending_terminals.remove(&(tab_id, pane_id));
+            return;
         };
-        let saved = self.model.tab(tab_id).and_then(|t| t.wsl.clone());
-        let native = self.model.tab(tab_id).and_then(|t| t.native_shell.clone());
-        let project_distro = cwd
-            .as_deref()
-            .and_then(termior_terminal_core::shell_integration::wsl_project)
-            .map(|(name, _)| name);
-        let (shell_program, wsl_distribution) = match &shell_override {
-            Some(termior_terminal::DiscoveredShell::Native { program }) => {
-                (Some(program.clone()), None)
-            }
-            Some(termior_terminal::DiscoveredShell::Wsl { distribution }) => {
-                (None, Some(distribution.clone()))
-            }
-            None if native.is_some() => (native, None),
-            None => (
-                settings_shell_program,
-                project_distro
-                    .or(saved)
-                    .or_else(|| self.settings.wsl_distribution.clone()),
-            ),
-        };
-        let mut remote = self
-            .model
-            .tabs
-            .iter()
-            .find(|tab| tab.id == tab_id)
-            .and_then(|tab| tab.remote.clone());
-        if let Some(tab) = self.model.tab_mut(tab_id).filter(|_| remote.is_none()) {
-            tab.wsl = wsl_distribution.clone();
-            if shell_override.is_some() {
-                tab.native_shell = shell_program.clone();
-            }
-        }
-        let tunnel_plan = self.plan_tunnels(tab_id, pane_id, remote.as_mut(), cx);
-        let auth_session = match remote
+        let mut config = session_config(
+            &self.settings,
+            &self.workspace_auth,
+            cwd,
+            private,
+            tab,
+            shell_override,
+        );
+        let tunnel_plan = self.plan_tunnels(tab_id, pane_id, config.remote.as_mut(), cx);
+        config.auth_session = match config
+            .remote
             .as_ref()
             .map(|remote| self.ensure_remote_auth(tab_id, &remote.profile, cx))
             .transpose()
@@ -197,19 +230,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let config = termior_terminal::PtySessionConfig {
-            remote,
-            auth_session,
-            shell_program,
-            shell_integration: true,
-            inherit_environment: !private,
-            cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
-            workspace_auth: Some(workspace_auth),
-            wsl_distribution,
-            ..Default::default()
-        };
         let spawn_task = cx.background_executor().spawn(async move {
-            let mut config = config;
             // 预检本地端口：已占用的转发不交给 OpenSSH，直接在状态栏标为失败。
             let tunnels = tunnel_plan.map(|forwards| {
                 let (requested, entries) = super::tunnels::preflight(&forwards);
@@ -220,175 +241,170 @@ impl WorkspaceView {
             });
             termior_terminal::TerminalBridge::spawn(&config).map(|bridge| (bridge, tunnels))
         });
+        self.attach_terminal(tab_id, pane_id, window_handle, spawn_task, cx);
+    }
+
+    pub(super) fn attach_terminal(
+        &mut self,
+        tab_id: TabId,
+        pane_id: PaneId,
+        window_handle: Option<AnyWindowHandle>,
+        spawn_task: impl std::future::Future<Output = SpawnResult> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |workspace, cx| {
-            let (bridge, tunnels) = match spawn_task.await {
-                Ok(spawned) => spawned,
-                Err(error) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.pending_terminals.remove(&(tab_id, pane_id));
-                        workspace.pending_terminal_input.remove(&(tab_id, pane_id));
-                        if let Some(tab) = workspace.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                            if let Some(pane) = tab.panes.get_mut(&pane_id) {
-                                *pane = PaneContent::Placeholder(
-                                    tf!(
-                                        "ws.terminal_failed_detail",
-                                        "reason" => t!("empty.terminal_failed"),
-                                        "error" => error
-                                    )
-                                    .into(),
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
+            let result = spawn_task.await;
             let _ = workspace.update(cx, |workspace, cx| {
-                workspace.pending_terminals.remove(&(tab_id, pane_id));
-                if !workspace
-                    .tabs
-                    .iter()
-                    .any(|tab| tab.id == tab_id && tab.panes.contains_key(&pane_id))
-                {
-                    return;
+                let focus = workspace.install_terminal(tab_id, pane_id, window_handle, result, cx);
+                if let (Some(handle), Some(focus)) = (window_handle, focus) {
+                    let _ = cx.update_window(handle, |_, window, cx| window.focus(&focus, cx));
                 }
-                // Share progress only with terminals in this tab. The first
-                // successful spawn creates the group, regardless of spawn order.
-                let group = workspace
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .and_then(|tab| {
-                        tab.panes.values().find_map(|pane| match pane {
-                            PaneContent::Terminal(view) => Some(view.read(cx).output_group.clone()),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or_default();
-                let entity = cx.new(|cx| {
-                    TerminalView::from_bridge_in_group(
-                        bridge,
-                        palette,
-                        terminal_settings,
-                        keymap,
-                        group,
-                        cx,
-                    )
-                });
-                let register_tunnels = tunnels;
-                let terminal_focus = entity.read(cx).focus_handle(cx);
-                let agent_id = format!("terminal-agent-{}-{}", tab_id.0, pane_id.0);
-                let agent_title = workspace
-                    .model
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .map(|tab| tf!("ws.terminal_agent_title", "title" => tab.title.clone()))
-                    .unwrap_or_else(|| tf!("ws.terminal_agent_fallback", "id" => tab_id.0))
-                    .to_string();
-                cx.subscribe(
-                    &entity,
-                    move |workspace, _terminal, state: &AgentState, cx| {
-                        workspace.queue_agent_update(
-                            &agent_id,
-                            &agent_title,
-                            Some(tab_id.0),
-                            NotificationTarget::Tab(tab_id.0),
-                            terminal_agent_status(*state),
-                            cx,
-                        );
-                    },
-                )
-                .detach();
-                cx.subscribe(
-                    &entity,
-                    move |workspace, _terminal, event: &TerminalViewEvent, cx| {
-                        // A shell that exits (e.g. via `exit`) closes its pane — and the
-                        // whole tab when it was the tab's final pane — regardless of
-                        // which pane is focused.
-                        if let TerminalViewEvent::HandBack(session_id) = event {
-                            let session_id = session_id.clone();
-                            workspace.composer.update(cx, |composer, cx| {
-                                composer.hand_back_terminal(&session_id, cx);
-                            });
-                            return;
-                        }
-                        if let TerminalViewEvent::Exited(code) = event {
-                            workspace.handle_terminal_exited(
-                                tab_id,
-                                pane_id,
-                                *code,
-                                window_handle,
-                                cx,
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        let focused = workspace
-                            .model
-                            .tabs
-                            .iter()
-                            .find(|tab| tab.id == tab_id)
-                            .is_some_and(|tab| tab.layout.focused == pane_id);
-                        if focused {
-                            if let Some(tab) =
-                                workspace.model.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                            {
-                                match event {
-                                    TerminalViewEvent::TitleChanged(title) => {
-                                        if tab.remote.is_none() {
-                                            tab.title = title
-                                                .clone()
-                                                .unwrap_or_else(|| t!("ws.tab_terminal").into());
-                                        }
-                                    }
-                                    TerminalViewEvent::Bell => {
-                                        log::debug!("terminal bell in tab {}", tab_id.0);
-                                    }
-                                    TerminalViewEvent::Exited(_)
-                                    | TerminalViewEvent::HandBack(_) => {}
-                                }
-                            }
-                        }
-                        cx.notify();
-                    },
-                )
-                .detach();
-                if let Some(input) = workspace.pending_terminal_input.remove(&(tab_id, pane_id)) {
-                    // PTY 会缓冲输入，shell 就绪后读取；无需等待提示符。
-                    if let Err(error) = entity.read(cx).write_input(input.as_bytes()) {
-                        log::warn!("failed to start CLI agent in new terminal: {error}");
-                    }
-                }
-                if let Some(tab) = workspace.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    if let Some(pane) = tab.panes.get_mut(&pane_id) {
-                        *pane = PaneContent::Terminal(entity);
-                    }
-                }
-                if let Some(entries) = register_tunnels {
-                    workspace.register_tunnels(tab_id, pane_id, entries, cx);
-                }
-                if workspace.model.active == Some(tab_id) {
-                    workspace.follow_active_tab_project(cx);
-                }
-                let should_focus = workspace.model.active == Some(tab_id)
-                    && workspace
-                        .model
-                        .active_tab()
-                        .is_some_and(|tab| tab.layout.focused == pane_id);
-                if should_focus {
-                    if let Some(window_handle) = window_handle {
-                        let _ = cx.update_window(window_handle, |_, window, cx| {
-                            window.focus(&terminal_focus, cx);
-                        });
-                    }
-                }
-                cx.notify();
             });
         })
         .detach();
     }
+
+    /// Mount a completed launch on its original pane. The opening window is
+    /// not yet in GPUI's window map, so let the caller apply focus directly.
+    pub(super) fn install_terminal(
+        &mut self,
+        tab_id: TabId,
+        pane_id: PaneId,
+        window_handle: Option<AnyWindowHandle>,
+        result: SpawnResult,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.pending_terminals.remove(&(tab_id, pane_id));
+        let input = self.pending_terminal_input.remove(&(tab_id, pane_id));
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == tab_id)?;
+        let pane = tab.panes.get_mut(&pane_id)?;
+        let (bridge, tunnels) = match result {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                *pane = PaneContent::Placeholder(
+                    tf!(
+                        "ws.terminal_failed_detail",
+                        "reason" => t!("empty.terminal_failed"),
+                        "error" => error
+                    )
+                    .into(),
+                );
+                cx.notify();
+                return None;
+            }
+        };
+        // Share progress only with terminals in this tab. The first
+        // successful spawn creates the group, regardless of spawn order.
+        let group = tab
+            .panes
+            .values()
+            .find_map(|pane| match pane {
+                PaneContent::Terminal(view) => Some(view.read(cx).output_group.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let entity = cx.new(|cx| {
+            TerminalView::from_bridge_in_group(
+                bridge,
+                self.palette.clone(),
+                self.settings.terminal.clone(),
+                self.settings.keymap.clone(),
+                group,
+                cx,
+            )
+        });
+        let terminal_focus = entity.read(cx).focus_handle(cx);
+        let agent_id = format!("terminal-agent-{}-{}", tab_id.0, pane_id.0);
+        let agent_title = self
+            .model
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tf!("ws.terminal_agent_title", "title" => tab.title.clone()))
+            .unwrap_or_else(|| tf!("ws.terminal_agent_fallback", "id" => tab_id.0))
+            .to_string();
+        cx.subscribe(
+            &entity,
+            move |workspace, _terminal, state: &AgentState, cx| {
+                workspace.queue_agent_update(
+                    &agent_id,
+                    &agent_title,
+                    Some(tab_id.0),
+                    NotificationTarget::Tab(tab_id.0),
+                    terminal_agent_status(*state),
+                    cx,
+                );
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &entity,
+            move |workspace, _terminal, event: &TerminalViewEvent, cx| {
+                // A shell that exits (e.g. via `exit`) closes its pane — and the
+                // whole tab when it was the tab's final pane — regardless of
+                // which pane is focused.
+                if let TerminalViewEvent::HandBack(session_id) = event {
+                    let session_id = session_id.clone();
+                    workspace.composer.update(cx, |composer, cx| {
+                        composer.hand_back_terminal(&session_id, cx);
+                    });
+                    return;
+                }
+                if let TerminalViewEvent::Exited(code) = event {
+                    workspace.handle_terminal_exited(tab_id, pane_id, *code, window_handle, cx);
+                    cx.notify();
+                    return;
+                }
+                let focused = workspace
+                    .model
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_some_and(|tab| tab.layout.focused == pane_id);
+                if focused {
+                    if let Some(tab) = workspace.model.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                    {
+                        match event {
+                            TerminalViewEvent::TitleChanged(title) => {
+                                if tab.remote.is_none() {
+                                    tab.title = title
+                                        .clone()
+                                        .unwrap_or_else(|| t!("ws.tab_terminal").into());
+                                }
+                            }
+                            TerminalViewEvent::Bell => {
+                                log::debug!("terminal bell in tab {}", tab_id.0);
+                            }
+                            TerminalViewEvent::Exited(_) | TerminalViewEvent::HandBack(_) => {}
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        if let Some(input) = input {
+            // PTY 会缓冲输入，shell 就绪后读取；无需等待提示符。
+            if let Err(error) = entity.read(cx).write_input(input.as_bytes()) {
+                log::warn!("failed to start CLI agent in new terminal: {error}");
+            }
+        }
+        tab.panes.insert(pane_id, PaneContent::Terminal(entity));
+        if let Some(entries) = tunnels {
+            self.register_tunnels(tab_id, pane_id, entries, cx);
+        }
+        if self.model.active == Some(tab_id) {
+            self.follow_active_tab_project(cx);
+        }
+        let should_focus = self.model.active == Some(tab_id)
+            && self
+                .model
+                .active_tab()
+                .is_some_and(|tab| tab.layout.focused == pane_id);
+        cx.notify();
+        should_focus.then_some(terminal_focus)
+    }
+
     pub(super) fn reconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.model.active_tab().filter(|tab| tab.remote.is_some()) else {
             return;
