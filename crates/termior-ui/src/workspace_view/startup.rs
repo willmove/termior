@@ -61,28 +61,38 @@ impl WorkspaceStartup {
     }
 
     /// Give the focused local shell a head start while the platform creates the
-    /// window. Its bounded bridge buffers output until the regular view attaches.
-    pub fn begin(mut self) -> Self {
+    /// window. Signal the handoff once the display is ready, even on a silent PTY.
+    pub fn begin(mut self) -> (Self, impl FnOnce()) {
+        let (handoff, ready) = futures::channel::oneshot::channel();
         if self.model.tabs.is_empty() {
             self.model
                 .new_tab(TabKind::Terminal, t!("ws.tab_terminal"), false);
         }
         if let Some((tab, pane, config)) = self.initial_session() {
             // The platform executor itself is not available until after graphics
-            // initialization. The worker hands off the bridge and exits immediately.
+            // initialization. Use the same worker to answer early shell queries.
+            let scrollback = self.loaded.0.terminal.scrollback_lines as usize;
             let (tx, rx) = futures::channel::oneshot::channel();
             let launch = std::thread::Builder::new()
                 .name("termior-initial-pty".into())
                 .spawn(move || {
-                    let _ = tx.send(termior_terminal::TerminalBridge::spawn(&config));
+                    let result = termior_terminal::TerminalBridge::spawn(&config).map(|bridge| {
+                        let mut terminal =
+                            crate::terminal_view::PreparedTerminal::new(bridge, scrollback);
+                        if !crate::nfr::bulk_enabled() {
+                            futures::executor::block_on(terminal.read_until_handoff(ready));
+                        }
+                        terminal
+                    });
+                    let _ = tx.send(result);
                 });
             match launch {
                 Ok(_) => {
                     let task = Box::pin(async move {
-                        let bridge = rx.await.map_err(|_| {
+                        let terminal = rx.await.map_err(|_| {
                             termior_terminal::SpawnError::Spawn("PTY launch worker exited".into())
                         })??;
-                        Ok((bridge, None))
+                        Ok((terminal, None))
                     });
                     self.first_terminal = Some((tab, pane, task));
                 }
@@ -90,7 +100,9 @@ impl WorkspaceStartup {
                 Err(error) => log::warn!("could not start early PTY worker: {error}"),
             }
         }
-        self
+        (self, move || {
+            let _ = handoff.send(());
+        })
     }
 
     fn initial_session(&mut self) -> Option<(TabId, PaneId, termior_terminal::PtySessionConfig)> {

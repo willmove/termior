@@ -34,6 +34,21 @@ fn request_interactive_paint(window: &Window) {
     }
 }
 
+/// Retain the backing layer only for the first presentation. Calling into
+/// AppKit while GPUI still holds an App borrow would re-enter its frame handler.
+#[cfg(target_os = "macos")]
+fn first_frame_layer(window: &Window) -> Option<objc2::rc::Retained<objc2_quartz_core::CALayer>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: AppKitWindowHandle points to the live window's NSView. GPUI
+    // runs this callback on the main thread. The borrowed view never escapes.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.layer()
+}
+
 fn main() {
     let process_start = std::time::Instant::now();
     if std::env::var_os("TERMIOR_SSH_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
@@ -88,11 +103,20 @@ fn main() {
     // On Linux/FreeBSD, wait for display selection and any X11 retry before
     // launching a shell. Other desktops can overlap the full platform startup.
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let startup = startup.begin();
+    let (startup, hand_off_terminal) = startup.begin();
+    // Metal device discovery can overlap AppKit initialization. GPUI still
+    // chooses the actual device, including on Macs with multiple GPUs.
+    #[cfg(target_os = "macos")]
+    let _ = std::thread::Builder::new()
+        .name("termior-metal".into())
+        .spawn(|| {
+            let _ = objc2_metal::MTLCopyAllDevices();
+        });
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
         phase("event_loop");
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let startup = startup.begin();
+        let (startup, hand_off_terminal) = startup.begin();
+        hand_off_terminal();
         #[cfg(windows)]
         cx.set_global(termior_ui::gpu::InteractivePaint(request_interactive_paint));
 
@@ -188,7 +212,7 @@ fn main() {
             cx.update(|cx| cx.activate(true));
             // GPUI Kit mounts the Root asynchronously. Register frame probes
             // after the platform window is ready to request presentations.
-            let _ = handle.update(cx, |_, window, _| {
+            let _layer = handle.update(cx, |_, window, _| {
                 if smoke_test
                     && !markdown_preview_smoke_test
                     && !settings_close_smoke_test
@@ -199,7 +223,20 @@ fn main() {
                     schedule_nfr_measurement(window, workspace, nfr_echo_samples);
                 }
                 window.refresh();
+                if nfr_measure {
+                    window.on_next_frame(move |_, _| phase("first_draw_callback"));
+                }
+                #[cfg(target_os = "macos")]
+                first_frame_layer(window)
             });
+            // The initial scene is ready. Let Core Animation drive GPUI's own
+            // draw/present callback now, without waiting for the display link
+            // to start. The ordinary refresh above remains the fallback.
+            #[cfg(target_os = "macos")]
+            if let Ok(Some(layer)) = _layer {
+                layer.setNeedsDisplay();
+                layer.displayIfNeeded();
+            }
         })
         .detach();
         // 跨平台：macOS 用 `cmd-o`，Windows/Linux 用 `ctrl-o`。两条显式绑定

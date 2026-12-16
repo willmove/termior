@@ -58,17 +58,21 @@ fn collect_pty_output(
         let Ok(next) = rx.try_recv() else {
             break;
         };
-        let shift = data.bytes.len();
-        if shift >= INLINE_PTY_BYTES && data.bytes.capacity() < MAX_PTY_BATCH_BYTES {
-            data.bytes.reserve_exact(MAX_PTY_BATCH_BYTES - shift);
-        }
-        data.bytes.extend_from_slice(&next.bytes);
-        data.events.extend(next.events);
-        data.event_offsets
-            .extend(next.event_offsets.into_iter().map(|offset| offset + shift));
-        data.localhost_urls.extend(next.localhost_urls);
-        data.forward_notices.extend(next.forward_notices);
+        append_pty_output(data, next);
     }
+}
+
+fn append_pty_output(data: &mut PtyData, next: PtyData) {
+    let shift = data.bytes.len();
+    if shift >= INLINE_PTY_BYTES && data.bytes.capacity() < MAX_PTY_BATCH_BYTES {
+        data.bytes.reserve_exact(MAX_PTY_BATCH_BYTES - shift);
+    }
+    data.bytes.extend_from_slice(&next.bytes);
+    data.events.extend(next.events);
+    data.event_offsets
+        .extend(next.event_offsets.into_iter().map(|offset| offset + shift));
+    data.localhost_urls.extend(next.localhost_urls);
+    data.forward_notices.extend(next.forward_notices);
 }
 
 /// 终端网格四周与窗格边缘之间保留的间隙（像素）。避免文字紧贴窗格边框。
@@ -187,6 +191,79 @@ pub struct TerminalView {
     agent_controller: Option<String>,
 }
 
+/// The parser, its event stream and the grid move together from the launch
+/// worker to the view. No second reader or competing parser touches the PTY.
+pub(crate) struct PreparedTerminal {
+    bridge: TerminalBridge,
+    term: Term<TerminalEventProxy>,
+    parser: TerminalParser,
+    event_rx: futures::channel::mpsc::UnboundedReceiver<AlacrittyEvent>,
+    output_rx: futures::channel::mpsc::Receiver<PtyData>,
+    initial: Option<PtyData>,
+}
+
+impl PreparedTerminal {
+    pub(crate) fn new(mut bridge: TerminalBridge, scrollback: usize) -> Self {
+        let output_rx = bridge.take_output().unwrap_or_else(|| {
+            // 不变量破坏时不 panic：已关闭的 channel 会让 UI 按 PTY EOF 处理。
+            log::warn!("terminal bridge output channel already taken");
+            let (tx, rx) = futures::channel::mpsc::channel(1);
+            drop(tx);
+            rx
+        });
+        let (event_proxy, event_rx) = TerminalEventProxy::new(bridge.writer());
+        let size = PtySessionConfig::default();
+        let term = Term::new(
+            TermConfig {
+                scrolling_history: scrollback,
+                ..Default::default()
+            },
+            &TermSize {
+                columns: size.cols as usize,
+                screen_lines: size.rows as usize,
+            },
+            event_proxy,
+        );
+        Self {
+            bridge,
+            term,
+            parser: TerminalParser::default(),
+            event_rx,
+            output_rx,
+            initial: None,
+        }
+    }
+
+    /// Shell plugins can wait for terminal replies before they finish loading.
+    /// Parse a short prefix during platform startup. Stop at a packet boundary
+    /// as soon as the UI requests the grid or the preview budget is reached.
+    pub(crate) async fn read_until_handoff(
+        &mut self,
+        mut ready: futures::channel::oneshot::Receiver<()>,
+    ) {
+        loop {
+            let next = futures::select_biased! {
+                _ = ready => return,
+                next = self.output_rx.next() => match next {
+                    Some(data) => data,
+                    None => return,
+                },
+            };
+            self.parser.advance(&mut self.term, &next.bytes);
+            let batch = match &mut self.initial {
+                Some(batch) => {
+                    append_pty_output(batch, next);
+                    batch
+                }
+                None => self.initial.insert(next),
+            };
+            if batch.bytes.len() + batch.events.len() >= INLINE_PTY_BYTES {
+                return;
+            }
+        }
+    }
+}
+
 impl TerminalView {
     /// 创建终端视图：内部 spawn PTY、启动字节消费循环。
     /// 生产路径用 `from_bridge`（在 GPUI borrow 周期外 spawn，避免 RefCell 重入）；
@@ -211,11 +288,12 @@ impl TerminalView {
         keymap: UserKeymap,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::from_bridge_in_group(bridge, palette, settings, keymap, Default::default(), cx)
+        let terminal = PreparedTerminal::new(bridge, settings.scrollback_lines as usize);
+        Self::from_prepared(terminal, palette, settings, keymap, Default::default(), cx)
     }
 
-    pub(crate) fn from_bridge_in_group(
-        mut bridge: TerminalBridge,
+    pub(crate) fn from_prepared(
+        terminal: PreparedTerminal,
         palette: ResolvedPalette,
         settings: TerminalSettings,
         keymap: UserKeymap,
@@ -223,15 +301,16 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         termior_ui_kit::init(cx);
-        let cols = PtySessionConfig::default().cols as usize;
-        let rows = PtySessionConfig::default().rows as usize;
-        let output_rx = bridge.take_output().unwrap_or_else(|| {
-            // 不变量破坏时不 panic：已关闭的 channel 会让 UI 按 PTY EOF 处理。
-            log::warn!("terminal bridge output channel already taken");
-            let (tx, rx) = futures::channel::mpsc::channel(1);
-            drop(tx);
-            rx
-        });
+        let PreparedTerminal {
+            mut bridge,
+            term,
+            mut parser,
+            mut event_rx,
+            output_rx,
+            mut initial,
+        } = terminal;
+        let cols = term.columns();
+        let rows = term.screen_lines();
         let (bulk_probe, output_rx) = if crate::nfr::bulk_enabled() {
             match crate::nfr::BulkProbe::prepare(cx) {
                 Ok((probe, rx)) => (Some(Box::new(probe)), rx),
@@ -249,7 +328,6 @@ impl TerminalView {
             drop(tx);
             rx
         });
-        let (event_proxy, mut event_rx) = TerminalEventProxy::new(bridge.writer());
         let command_service = shared_terminal_service();
         let pane_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let command_session_id = if bridge.is_remote() {
@@ -286,19 +364,6 @@ impl TerminalView {
         let observed_session = command_session_id.clone();
         log::info!("PTY attached: cols={cols} rows={rows}");
 
-        let term_config = TermConfig {
-            scrolling_history: settings.scrollback_lines as usize,
-            ..Default::default()
-        };
-        let term = Term::new(
-            term_config,
-            &TermSize {
-                columns: cols,
-                screen_lines: rows,
-            },
-            event_proxy,
-        );
-
         let focus_handle = cx.focus_handle();
         let frame_executor = cx.background_executor().clone();
 
@@ -309,21 +374,19 @@ impl TerminalView {
         // the UI thread, but bound synchronous work even for a stream of tiny
         // reads. Await each bulk job before consuming the next batch.
         let mut rx = output_rx;
-        let mut parser = TerminalParser::default();
-        // A prestarted shell can already have a prompt waiting. Paint that grid
-        // on the first draw. Leave tracking, events and large batches to the
-        // consumer below, retaining this parser across any split escape sequence.
-        let mut initial = if bulk_probe.is_none() {
-            rx.try_recv().ok()
-        } else {
-            None
-        };
-        let mut parsed_initial = false;
-        if let Some(data) = &mut initial {
-            collect_pty_output(data, &mut rx, INLINE_PTY_BYTES);
-            if data.bytes.len() < INLINE_PTY_BYTES {
-                parser.advance_shared(&output_grid, &data.bytes);
-                parsed_initial = true;
+        // The launch worker may already have parsed a prefix. Include any
+        // short tail that arrived during window creation before the first draw.
+        let mut parsed_prefix = initial.as_ref().map_or(0, |data| data.bytes.len());
+        if bulk_probe.is_none() {
+            if initial.is_none() {
+                initial = rx.try_recv().ok();
+            }
+            if let Some(data) = &mut initial {
+                collect_pty_output(data, &mut rx, INLINE_PTY_BYTES);
+                if data.bytes.len() < INLINE_PTY_BYTES {
+                    parser.advance_shared(&output_grid, &data.bytes[parsed_prefix..]);
+                    parsed_prefix = data.bytes.len();
+                }
             }
         }
         let consumer = cx.spawn(async move |this, cx| {
@@ -331,7 +394,7 @@ impl TerminalView {
             let mut last_batch = std::time::Instant::now();
             let mut first_byte_seen = false;
             loop {
-                let parsed = std::mem::take(&mut parsed_initial);
+                let parsed = std::mem::take(&mut parsed_prefix);
                 let mut data = match initial.take().or_else(|| rx.try_recv().ok()) {
                     Some(data) => data,
                     None => {
@@ -343,7 +406,7 @@ impl TerminalView {
                         data
                     }
                 };
-                if !parsed {
+                if parsed == 0 {
                     collect_pty_output(&mut data, &mut rx, MAX_PTY_BATCH_BYTES);
                 }
                 let bytes = data.bytes;
@@ -356,14 +419,14 @@ impl TerminalView {
                 }
                 last_batch = std::time::Instant::now();
                 inline_bytes = inline_bytes.saturating_add(bytes.len());
-                let bytes = if parsed {
+                let bytes = if parsed == bytes.len() {
                     bytes
                 } else if inline_bytes >= INLINE_PTY_BYTES {
                     share.turn(&frame_executor).await;
                     let grid = output_grid.clone();
                     let (next, bytes) = frame_executor
                         .spawn(async move {
-                            parser.advance_shared(&grid, &bytes);
+                            parser.advance_shared(&grid, &bytes[parsed..]);
                             (parser, bytes)
                         })
                         .await;
@@ -373,7 +436,7 @@ impl TerminalView {
                     bytes
                 } else {
                     share.idle();
-                    parser.advance_shared(&output_grid, &bytes);
+                    parser.advance_shared(&output_grid, &bytes[parsed..]);
                     bytes
                 };
                 let _ = this.update(cx, |view, cx| {
@@ -2980,6 +3043,91 @@ mod protocol_tests {
         collect_pty_output(&mut large, &mut rx, INLINE_PTY_BYTES);
         assert_eq!(large.bytes.len(), INLINE_PTY_BYTES);
         assert_eq!(rx.try_recv().unwrap().bytes, b"later");
+    }
+
+    fn startup_packet(bytes: Vec<u8>) -> PtyData {
+        PtyData {
+            bytes,
+            events: Vec::new(),
+            event_offsets: Vec::new(),
+            localhost_urls: Vec::new(),
+            forward_notices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn quiet_or_flooded_shell_cannot_hold_the_startup_worker() {
+        use futures::FutureExt;
+
+        let bridge = TerminalBridge::spawn(&PtySessionConfig::default()).unwrap();
+        let mut terminal = PreparedTerminal::new(bridge, 100);
+        let (mut tx, rx) = futures::channel::mpsc::channel(4);
+        terminal.output_rx = rx;
+
+        let (handoff, ready) = futures::channel::oneshot::channel();
+        let mut worker = Box::pin(terminal.read_until_handoff(ready));
+        assert!(worker.as_mut().now_or_never().is_none());
+        handoff.send(()).unwrap();
+        assert!(worker.now_or_never().is_some());
+        assert!(terminal.initial.is_none());
+
+        let (_handoff, ready) = futures::channel::oneshot::channel();
+        tx.try_send(startup_packet(vec![b'x'; INLINE_PTY_BYTES]))
+            .unwrap();
+        tx.try_send(startup_packet(b"later".to_vec())).unwrap();
+        assert!(terminal.read_until_handoff(ready).now_or_never().is_some());
+        assert_eq!(terminal.output_rx.try_recv().unwrap().bytes, b"later");
+    }
+
+    #[test]
+    fn handoff_preserves_partial_utf8_and_escape_sequences_without_replay() {
+        use futures::FutureExt;
+        use gpui::AppContext;
+
+        // Exercise both inline and background parsing of the suffix.
+        for (prefix, suffix, background) in [
+            (&b"A\xe4"[..], &b"\xb8\xad\x1b[31mB"[..], false),
+            (&b"A\xe4\xb8\xad\x1b[31"[..], &b"mB"[..], true),
+        ] {
+            let mut cx = TestAppContext::single();
+            let bridge = TerminalBridge::spawn(&PtySessionConfig::default()).unwrap();
+            let mut terminal = PreparedTerminal::new(bridge, 100);
+            let (mut tx, rx) = futures::channel::mpsc::channel(4);
+            terminal.output_rx = rx;
+            tx.try_send(startup_packet(prefix.to_vec())).unwrap();
+            let (handoff, ready) = futures::channel::oneshot::channel();
+            let mut worker = Box::pin(terminal.read_until_handoff(ready));
+            assert!(worker.as_mut().now_or_never().is_none());
+            let mut tail = suffix.to_vec();
+            if background {
+                tail.resize(INLINE_PTY_BYTES, 0);
+            }
+            // Both signals are ready. The worker must give priority to the UI.
+            tx.try_send(startup_packet(tail)).unwrap();
+            handoff.send(()).unwrap();
+            assert!(worker.now_or_never().is_some());
+            assert_eq!(terminal.initial.as_ref().unwrap().bytes, prefix);
+            let view = cx.new(|cx| {
+                TerminalView::from_prepared(
+                    terminal,
+                    default_theme().palette().clone(),
+                    TerminalSettings::default(),
+                    UserKeymap::default(),
+                    Default::default(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            view.read_with(&cx, |view, _| {
+                let term = view.term.lock();
+                assert_eq!(terminal_buffer_tail_to_text(&term, 24).trim(), "A中B");
+                assert_eq!(
+                    term.grid()[Line(0)][Column(3)].fg,
+                    VteColor::Named(NamedColor::Red)
+                );
+                assert_eq!(view.output_sequence, 1);
+            });
+        }
     }
 
     #[cfg(unix)]

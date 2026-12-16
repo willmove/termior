@@ -2,12 +2,10 @@
 
 use super::helpers::{single_pane, terminal_agent_status};
 use super::*;
+use crate::terminal_view::PreparedTerminal;
 
 type SpawnResult = Result<
-    (
-        termior_terminal::TerminalBridge,
-        Option<Vec<super::tunnels::TunnelEntry>>,
-    ),
+    (PreparedTerminal, Option<Vec<super::tunnels::TunnelEntry>>),
     termior_terminal::SpawnError,
 >;
 pub(super) type TerminalSpawn = futures::future::BoxFuture<'static, SpawnResult>;
@@ -230,6 +228,7 @@ impl WorkspaceView {
                 return;
             }
         };
+        let scrollback = self.settings.terminal.scrollback_lines as usize;
         let spawn_task = cx.background_executor().spawn(async move {
             // 预检本地端口：已占用的转发不交给 OpenSSH，直接在状态栏标为失败。
             let tunnels = tunnel_plan.map(|forwards| {
@@ -239,7 +238,8 @@ impl WorkspaceView {
                 }
                 entries
             });
-            termior_terminal::TerminalBridge::spawn(&config).map(|bridge| (bridge, tunnels))
+            termior_terminal::TerminalBridge::spawn(&config)
+                .map(|bridge| (PreparedTerminal::new(bridge, scrollback), tunnels))
         });
         self.attach_terminal(tab_id, pane_id, window_handle, spawn_task, cx);
     }
@@ -278,7 +278,7 @@ impl WorkspaceView {
         let input = self.pending_terminal_input.remove(&(tab_id, pane_id));
         let tab = self.tabs.iter_mut().find(|tab| tab.id == tab_id)?;
         let pane = tab.panes.get_mut(&pane_id)?;
-        let (bridge, tunnels) = match result {
+        let (terminal, tunnels) = match result {
             Ok(spawned) => spawned,
             Err(error) => {
                 *pane = PaneContent::Placeholder(
@@ -304,8 +304,8 @@ impl WorkspaceView {
             })
             .unwrap_or_default();
         let entity = cx.new(|cx| {
-            TerminalView::from_bridge_in_group(
-                bridge,
+            TerminalView::from_prepared(
+                terminal,
                 self.palette.clone(),
                 self.settings.terminal.clone(),
                 self.settings.keymap.clone(),

@@ -4,7 +4,7 @@
 
 ## 桌面终端的补充验证
 
-[桌面启动复测](desktop-startup-2026-12-16.md)用真实 zsh 和光标位置应答补充首帧指标，覆盖普通启动、慢 Shell 配置和慢 Agent 恢复。可用[对照脚本](../../scripts/compare-startup.py)在 macOS 上复测两个 Release 版本。
+[桌面启动复测](desktop-startup-2026-12-16.md)用真实 zsh 和光标位置应答补充首帧指标，覆盖普通启动、慢 Shell 配置、依赖终端应答的配置和慢 Agent 恢复。加上 `--fresh-copies` 后，还会逐次复制可执行文件，单列新副本首次执行的结果。可用[对照脚本](../../scripts/compare-startup.py)在 macOS 上复测两个 Release 版本。
 
 `nfr-pty` 单独测量 VTE 解析与网格写入。验证持续输出时的窗口响应，可在前台使用 [50 MiB 回放脚本](../../scripts/compare-terminal-bulk.ps1)。[Linux PTY 冒烟测试](../../scripts/linux-terminal-smoke.py) 另用系统 cat 和两次光标位置查询检查真实读写。两项的环境要求、测量边界和复测命令见[终端吞吐与高频绘制复测](terminal-throughput-2026-12-13.md)。高频重绘请求产生的回调次数不能用于认定物理屏幕帧率。
 
@@ -34,7 +34,7 @@ macOS 上设了基线；Windows 的回显方差太大，先只记录。
 
 | 协议行 | 含义 |
 |---|---|
-| `TERMIOR_NFR_PHASE <name>=<ms>` | 冷启动分阶段时间戳（相对 main 入口）：`settings` / `workspace_root` / `event_loop` / `fonts` / `app_init` / `before_window` / `window_created` / `workspace_view` / `runtime_restored` / `window_ready` |
+| `TERMIOR_NFR_PHASE <name>=<ms>` | 冷启动分阶段时间戳（相对 main 入口）：`settings` / `workspace_root` / `event_loop` / `fonts` / `app_init` / `before_window` / `window_created` / `workspace_view` / `runtime_restored` / `window_ready` / `first_draw_callback`（第一次帧回调，早于提交画面） |
 | `TERMIOR_NFR_FIRST_FRAME` | 首帧 **draw + present 之后**打印（GPUI 的 next-frame 回调先于同 tick 的 draw 执行，故在第二次回调里打印；最多多计一个刷新间隔，偏保守） |
 | `TERMIOR_NFR_WARMUP_MS=NN shell_ready=0\|1` | 首帧后强制重绘预热：至少 1s，且 shell 首次输出后再稳定 1s；上限 8s |
 | `TERMIOR_NFR_FPS=NN` / `TERMIOR_NFR_FPS_WINDOWS=a,b,..` / `TERMIOR_NFR_FRAME_P99_MS=NN.N` | 预热后采样 5 个 1s 窗口，**每个 tick 强制整窗重绘**（`window.refresh()` 绕过视图缓存）；报告窗口帧率中位数、逐窗口值与全程帧间隔 p99 |
