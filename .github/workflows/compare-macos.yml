@@ -1,0 +1,67 @@
+# Manual diagnostic. The regular Desktop job and its gates remain independent.
+name: Compare macOS startup
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Full SHA of a baseline ancestor with NFR phase reporting
+        required: true
+      intermediate:
+        description: Optional second ancestor SHA to isolate a change
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build releases and alternate launch order
+        shell: bash
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          INTERMEDIATE: ${{ inputs.intermediate }}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --locked --release -p termior-bench --features run-harness --bin nfr-run
+          builds=()
+          for sha in "$BASELINE" "$INTERMEDIATE" "$GITHUB_SHA"; do
+            if [[ -z "$sha" ]]; then continue; fi
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+            git merge-base --is-ancestor "$sha" HEAD
+            src="$RUNNER_TEMP/source-$sha"
+            mkdir "$src"
+            git archive "$sha" | tar -x -C "$src"
+            # Archives carry commit timestamps. Refresh path dependencies to
+            # avoid reusing a local crate built for an older source tree.
+            find "$src/crates" "$src/vendor" -name '*.rs' -exec touch {} +
+            (cd "$src" && cargo build --locked --release -p termior)
+            cp target/release/termior "$src/termior"
+            builds+=("$src/termior")
+          done
+          python3 scripts/compare-desktop-startup.py target/release/nfr-run "${builds[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-comparison
+          path: desktop-comparison.json
+          if-no-files-found: error

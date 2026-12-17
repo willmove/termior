@@ -57,3 +57,7 @@
 - WSL 使用 Xvfb、Openbox 和 Mesa 软件 OpenGL。两种顺序均节省约 3 MiB，四组门禁通过。60 秒空闲零重绘，12 次采样的 RSS 为 159.10–159.16 MiB。进程映射中仅 LLVM 共享库就驻留约 61 MiB。Linux 仍超过 150 MB 目标，需要原生硬件加速环境复验。另测 Wayland、失效连接回退到 X11、软件 Vulkan 和四路 PTY 共 200 MiB 输出，收到全部 8 次应答。
 - Direct3D 图集 4 项和 WGPU 渲染器 55 项测试通过，包括大图独占纹理、首张纹理溢出后继续使用旧图元和 4,096 个矩形触发实例缓冲扩容后的像素校验。WGPU 测试环境见 [图形后端补丁](../../vendor/README.md)。
 - [上一轮 macOS 托管运行](https://github.com/willmove/termior/actions/runs/50037146714) 回显 P99 为 20.5 ms，写入到网格不足 0.5 ms，主要耗时在等待下一帧。新路径只在活动窗口的焦点终端收到按键后的首个短响应时申请提前绘制。冷启动时并行查询 Metal 设备和系统字体，复用同一次字体查询，仍由 GPUI 校验等宽字体并呈现。[首轮优化后的 macOS 桌面任务](https://github.com/willmove/termior/actions/runs/50058955957/job/154324411310) 回显 P99 为 2.7 ms，三轮分别为 2.4、2.7 和 3.6 ms。冷启动中位数仍为 321 ms，其中建窗耗时 75.1 ms。后续将 Metal 管线构建与 AppKit 启动并行，复测时继续对照相同的首帧终点。
+
+#### macOS 同机复测
+
+[手动对照工作流](../../.github/workflows/compare-macos.yml) 以当前提交为候选，输入一个基线和可选的中间版本，均用本分支祖先的完整 SHA。三个版本依次作为首个启动项的次数相同。脚本用同一个 `nfr-run` 每版启动六次，每次使用独立数据目录并采集 40 次回显。日志保留每次数据与中位数，原有 CI 门禁仍独立运行。对照脚本也可在本机运行，例如 `python3 scripts/compare-desktop-startup.py <nfr-run> <旧版程序> <新版程序>`。
