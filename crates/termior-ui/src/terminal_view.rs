@@ -2266,12 +2266,15 @@ fn paint_terminal(
     let lh = layout.line_height;
     let cw = layout.cell_width;
     let origin = layout.origin;
-    // 1) 整体刷背景
-    let total_bounds = Bounds {
-        origin,
-        size: gpui::size(px(layout.cols as f32 * cw), lh * (layout.rows as f32)),
-    };
-    window.paint_quad(fill(total_bounds, default_bg));
+    // The parent already fills the whole pane, including its padding.
+    // Keep the original two compositing steps for translucent themes.
+    if default_bg.a < 1.0 {
+        let total_bounds = Bounds {
+            origin,
+            size: gpui::size(px(layout.cols as f32 * cw), lh * (layout.rows as f32)),
+        };
+        window.paint_quad(fill(total_bounds, default_bg));
+    }
 
     // 绘制顺序必须是「全部背景 → 搜索高亮 → 全部文字 → 光标」：GPUI 按绘制先后与
     // 包围盒重叠决定层级，背景若与文字交错绘制，后一个 cell 的背景会盖住前一个 cell

@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    opaque_prepass: u32,
 }
 
 struct GammaParams {
@@ -574,7 +574,8 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
+    // Termior: software adapters draw every quad in painter order.
+    if (globals.opaque_prepass != 0u && is_opaque_rectangle(quad)) {
         out.position = CULLED_POSITION;
         return out;
     }

@@ -51,7 +51,8 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -69,6 +70,10 @@ use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+// Termior: GPUI uses constant, discrete layers rather than a 3D projection.
+// At this limit adjacent layers are still almost two D16 units apart, even
+// for the non-quad batch after the last quad. Use D32 for denser scenes.
+const MAX_D16_QUADS: usize = (1 << 15) - 1;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Renders GPUI scenes into a window using Direct3D 11.
@@ -420,6 +425,23 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        if scene.quads.len() > MAX_D16_QUADS {
+            let resources = self.resources.as_mut().context("resources missing")?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { resources.depth_stencil_texture.GetDesc(&mut desc) };
+            if desc.Format != DXGI_FORMAT_D32_FLOAT {
+                let device = &self.devices.as_ref().context("devices missing")?.device;
+                (
+                    resources.depth_stencil_texture,
+                    resources.depth_stencil_view,
+                ) = create_depth_stencil_texture_and_view(
+                    device,
+                    desc.Width,
+                    desc.Height,
+                    DXGI_FORMAT_D32_FLOAT,
+                )?;
+            }
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(
             &match background_appearance {
@@ -446,6 +468,9 @@ impl D3D11Renderer {
             self.draw_opaque_quads(scene.quads.len())?;
         }
 
+        // pre_draw has already set the full depth range. Consecutive sprite
+        // and path batches often share a layer and can reuse the viewport.
+        let mut fixed_depth = false;
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -455,11 +480,15 @@ impl D3D11Renderer {
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+            let fixed = !matches!(&batch, PrimitiveBatch::Quads(_));
+            if fixed != fixed_depth {
+                if fixed {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
+                } else {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                }
+                fixed_depth = fixed;
             }
 
             match batch {
@@ -1459,8 +1488,15 @@ fn create_resources(
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (depth_stencil_texture, depth_stencil_view) =
-        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+    let (depth_stencil_texture, depth_stencil_view) = create_depth_stencil_texture_and_view(
+        &devices.device,
+        width,
+        height,
+        DXGI_FORMAT_D16_UNORM,
+    )
+    .or_else(|_| {
+        create_depth_stencil_texture_and_view(&devices.device, width, height, DXGI_FORMAT_D32_FLOAT)
+    })?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
@@ -1501,6 +1537,7 @@ fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
     let texture = unsafe {
         let mut output = None;
@@ -1509,7 +1546,7 @@ fn create_depth_stencil_texture_and_view(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -1831,5 +1868,24 @@ pub(crate) mod shader_resources {
             "gpui_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn compact_depth_preserves_order_including_clear_and_trailing_sprites() {
+        for count in [0, 1, 2, 128, 1023, MAX_D16_QUADS] {
+            let mut previous = 0;
+            for cursor in 0..=count {
+                let z = quad_depth(cursor as u32, quad_depth_scale(count));
+                let quantized = (z * u16::MAX as f32).round() as u16;
+                assert!(quantized > previous, "layer {cursor} of {count}");
+                previous = quantized;
+            }
+        }
+        assert!(quad_depth_scale(MAX_D16_QUADS + 1) * (u16::MAX as f32) < 1.0);
     }
 }

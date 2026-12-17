@@ -97,12 +97,6 @@ fn main() {
             });
     }
     let _ = env_logger::try_init();
-    // wgpu 会同时探测 Vulkan 和 GLES。无 DRM render node 的 Linux（虚拟机、
-    // 未加入 video/render 组）需要在创建 GPUI 实例之前选择 Mesa 软件 OpenGL，
-    // 避免失效的厂商 EGL 实现让窗口无法创建。
-    let loaded = workspace_view::load_settings();
-    let preset = &loaded.0;
-    termior_ui::gpu::prepare(preset.prefer_software_rendering);
     let smoke_test = std::env::var_os("TERMIOR_SMOKE_TEST").is_some();
     let nfr_measure = std::env::var_os("TERMIOR_NFR_MEASURE").is_some();
     // NFR-01 分阶段计时：从 main 入口起算（不含进程加载/动态链接，那部分由
@@ -115,9 +109,6 @@ fn main() {
             ));
         }
     };
-    // 在首个视图创建前初始化界面语言。
-    termior_i18n::init(preset.language.as_deref());
-    phase("settings");
     let markdown_preview_smoke_test =
         std::env::var_os("TERMIOR_MARKDOWN_PREVIEW_SMOKE_TEST").is_some();
     let settings_close_smoke_test = std::env::var_os("TERMIOR_SETTINGS_CLOSE_SMOKE_TEST").is_some();
@@ -137,22 +128,55 @@ fn main() {
         || split_pane_smoke_test
         || nfr_measure
         || idle_redraw_probe_secs.is_some();
-    let file = workspace_from_args(std::env::args_os().skip(1)).and_then(file_target);
-    let startup = WorkspaceStartup::load(loaded, |saved| {
-        file.as_ref()
-            .and_then(|(p, _)| p.parent())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| resolve_workspace_root(headless, saved))
-    });
-    phase("workspace_root");
-    // On Linux/FreeBSD, wait for display selection and any X11 retry before
-    // launching a shell. Other desktops can overlap the full platform startup.
+    let load_workspace = move || {
+        // wgpu 会同时探测 Vulkan 和 GLES。无 DRM render node 的 Linux（虚拟机、
+        // 未加入 video/render 组）需要在创建 GPUI 实例之前选择 Mesa 软件 OpenGL，
+        // 避免失效的厂商 EGL 实现让窗口无法创建。
+        let loaded = workspace_view::load_settings();
+        let preset = &loaded.0;
+        termior_ui::gpu::prepare(preset.prefer_software_rendering);
+        // 在首个视图创建前初始化界面语言。
+        termior_i18n::init(preset.language.as_deref());
+        phase("settings");
+        let file = workspace_from_args(std::env::args_os().skip(1)).and_then(file_target);
+        let startup = WorkspaceStartup::load(loaded, |saved| {
+            file.as_ref()
+                .and_then(|(p, _)| p.parent())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| resolve_workspace_root(headless, saved))
+        });
+        phase("workspace_root");
+        (file, startup)
+    };
+    // CoreText/DirectWrite and native windowing can start on the main
+    // thread while the profile, CLI paths and authorized PTY are prepared.
+    // The worker is joined before any localized views are constructed.
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let (startup, hand_off_terminal) = startup.begin();
+    let prepared = {
+        let prepare = move || {
+            let (file, startup) = load_workspace();
+            (file, startup.begin())
+        };
+        let worker = std::thread::Builder::new()
+            .name("termior-profile".into())
+            .spawn(prepare);
+        move || match worker {
+            Ok(worker) => worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => prepare(),
+        }
+    };
+    // Mesa configuration must precede threads, and the PTY must wait for
+    // display selection (including a possible Wayland to X11 retry).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let prepared = {
+        let (file, startup) = load_workspace();
+        move || (file, startup.begin())
+    };
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
+        let (file, (startup, hand_off_terminal)) = prepared();
         phase("event_loop");
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let (startup, hand_off_terminal) = startup.begin();
         hand_off_terminal();
         #[cfg(any(windows, target_os = "macos"))]
         cx.set_global(termior_ui::gpu::InteractivePaint(request_interactive_paint));
@@ -262,6 +286,10 @@ fn main() {
                 } else if nfr_measure {
                     schedule_nfr_measurement(window, workspace, nfr_echo_samples);
                 }
+                // App::open_window_sync has already drawn the initial scene.
+                // On macOS displayIfNeeded presents it, and GPUI redraws if
+                // e.g. a PTY update has since dirtied the window.
+                #[cfg(not(target_os = "macos"))]
                 window.refresh();
                 if nfr_measure {
                     window.on_next_frame(move |_, _| phase("first_draw_callback"));
@@ -271,7 +299,7 @@ fn main() {
             });
             // The initial scene is ready. Let Core Animation drive GPUI's own
             // draw/present callback now, without waiting for the display link
-            // to start. The ordinary refresh above remains the fallback.
+            // to start. GPUI also schedules a frame for pending presentation.
             #[cfg(target_os = "macos")]
             if let Ok(Some(layer)) = _layer {
                 present_pending_layer(&layer);

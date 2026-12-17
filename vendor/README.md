@@ -9,12 +9,17 @@ pins their dependencies. Termior changes are marked in the Rust files.
 
 The published crate has SHA-256
 `12b6dcd2d72f51b62968b5824ffd44bc14ad6de8ee5c4dcf24e35f2d8c72942c`.
-The only local source change is in `src/directx_atlas.rs`. The first packed
+In `src/directx_atlas.rs` the first packed
 glyph or icon page for each unused format starts at 512 × 512, the largest
 non-dedicated tile size. Subsequent pages and image pages retain their
 original size. Dedicated textures, the swap chain and text quality are
-unchanged. On Windows run
-`cargo test --locked -p gpui-pre-d3d11 --lib directx_atlas` after upgrades.
+unchanged.
+
+In `src/directx_renderer.rs` ordinary windows use a D16 depth attachment.
+GPUI assigns discrete depths to quads. The renderer promotes to D32 before
+drawing more than 32,767 quads and falls back to D32 if D16 is unavailable.
+Consecutive sprite batches at the same depth reuse the viewport. On Windows
+run `cargo test --locked -p gpui-pre-d3d11 --lib` after upgrades.
 
 ## gpui_wgpu (gpui-pre-wgpu 0.3.16)
 
@@ -27,6 +32,12 @@ The same atlas policy applies in `src/wgpu_atlas.rs`. In `src/wgpu_renderer.rs`
 the instance buffer or fallback texture starts at 128 KiB and grows through
 the existing allocation path. The renderer skips creating a pipeline for
 surface primitives, which this backend already ignores.
+
+On CPU adapters, `src/wgpu_renderer.rs` and `src/shaders.wgsl` draw opaque
+rectangles in the normal ordered quad batches. This avoids a full-window
+depth buffer and a separate pass over the quads. Hardware adapters still use
+the upstream opaque pass. The `painter_order_matches_opaque_prepass` test
+compares the two paths on a single device, including clipping and resizing.
 
 To exercise the renderer tests, use a scratch checkout. The published
 crate omits its upstream test fixtures. Restore Lilex Regular and Bold,

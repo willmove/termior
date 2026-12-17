@@ -71,7 +71,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    opaque_prepass: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -105,7 +105,7 @@ pub struct WgpuSurfaceConfig {
 
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
-    opaque_quads: wgpu::RenderPipeline,
+    opaque_quads: Option<wgpu::RenderPipeline>,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
@@ -663,6 +663,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        opaque_prepass: bool,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -760,7 +761,7 @@ impl WgpuRendererCore {
                     unclipped_depth: false,
                     conservative: false,
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
+                depth_stencil: opaque_prepass.then_some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(depth_write_enabled),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
@@ -786,22 +787,24 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-            &shader_module,
-        );
+        let opaque_quads = opaque_prepass.then(|| {
+            create_pipeline(
+                "opaque_quads",
+                "vs_opaque_quad",
+                "fs_opaque_quad",
+                &layouts.globals,
+                &layouts.instances,
+                None,
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                true,
+                &shader_module,
+            )
+        });
 
         let shadows = create_pipeline(
             "shadows",
@@ -1117,6 +1120,10 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
+            // Termior: CPU adapters pay for a full-size depth attachment
+            // and a second pass over every quad. Blend once in scene order
+            // instead. Hardware adapters keep the early depth rejection.
+            context.adapter.get_info().device_type != wgpu::DeviceType::Cpu,
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -1246,6 +1253,7 @@ impl WgpuRendererCore {
             alpha_mode,
             self.dual_source_blending,
             self.uses_texture_instance_data,
+            self.resources.pipelines.opaque_quads.is_some(),
         );
     }
 
@@ -1317,6 +1325,7 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
+        let opaque_prepass = self.resources.pipelines.opaque_quads.is_some();
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
@@ -1325,7 +1334,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            opaque_prepass: opaque_prepass as u32,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1333,12 +1342,9 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
-        let depth_view = &self
-            .depth_texture
-            .as_ref()
-            .context("depth texture missing")?
-            .view;
+        if opaque_prepass {
+            self.ensure_depth_texture(size);
+        }
         // Quads are written first, so their instance indices are their
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
@@ -1366,13 +1372,15 @@ impl WgpuRendererCore {
                     },
                     depth_slice: None,
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
+                depth_stencil_attachment: self.depth_texture.as_ref().map(|depth| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
                 }),
                 ..Default::default()
             });
@@ -1381,34 +1389,39 @@ impl WgpuRendererCore {
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
-            self.draw_instances(
-                &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
-                &mut pass,
-            );
+            if let Some(pipeline) = &self.resources().pipelines.opaque_quads {
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    pipeline,
+                    instance_range(0..scene.quads.len()),
+                    &mut pass,
+                );
+            }
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for batch in scene.batches() {
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    viewport_width,
-                    viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
+                if opaque_prepass {
+                    // Quad shaders assign each quad its own depth.
+                    // In every other batch type, the depth is fixed to the position of the quad cursor.
+                    let (minimum_depth, maximum_depth) =
+                        if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                            (0.0, 1.0)
+                        } else {
+                            let depth = quad_depth(quad_cursor, depth_scale);
+                            (depth, depth)
+                        };
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        viewport_width,
+                        viewport_height,
+                        minimum_depth,
+                        maximum_depth,
+                    );
+                }
 
                 match batch {
                     PrimitiveBatch::Quads(range) => {
@@ -2856,6 +2869,57 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    // Termior: compare both paths on the same physical adapter. Overlap,
+    // clipping, a covered translucent layer and a resize all matter here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn painter_order_matches_opaque_prepass() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 32., gpui::red()));
+        let mut overlay = solid_quad(
+            8.,
+            0.,
+            48.,
+            32.,
+            Hsla {
+                a: 0.5,
+                ..gpui::blue()
+            },
+        );
+        overlay.content_mask.bounds.size.width = 32.0.into();
+        scene.insert_primitive(overlay);
+        scene.insert_primitive(solid_quad(24., 0., 8., 32., gpui::blue()));
+        scene.finish();
+
+        let mut first = None;
+        for opaque_prepass in [false, true] {
+            let core = &mut renderer.core;
+            core.resources.pipelines = WgpuRendererCore::create_pipelines(
+                &core.resources.device,
+                &core.resources.bind_group_layouts,
+                core.target_format,
+                wgpu::CompositeAlphaMode::Opaque,
+                core.dual_source_blending,
+                core.uses_texture_instance_data,
+                opaque_prepass,
+            );
+            renderer.render_scene_to_image(&scene, device_size(32, 16))?;
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            assert_eq!(renderer.core.depth_texture.is_some(), opaque_prepass);
+            assert_pixel(&image, 2, 2, RED);
+            assert_pixel(&image, 25, 2, BLUE);
+            assert_pixel(&image, 42, 2, RED);
+            let mixed = image.get_pixel(12, 2);
+            assert!(mixed[0] > 100 && mixed[2] > 100);
+            if let Some(reference) = first {
+                assert_eq!(image, reference);
+            }
+            first = Some(image);
+        }
         Ok(())
     }
 
