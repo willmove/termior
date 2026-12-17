@@ -56,8 +56,8 @@ Source: "..\..\dist\termior-{#AppVersion}-windows-{#AppArch}\termior.exe"; DestD
 Source: "..\..\dist\termior-{#AppVersion}-windows-{#AppArch}\termior.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\termior.exe"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\termior.exe"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\termior.exe"; AppUserModelID: "Termior"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\termior.exe"; AppUserModelID: "Termior"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\termior.exe"; Description: "{cm:LaunchProgram,{#MyAppName}}"; \

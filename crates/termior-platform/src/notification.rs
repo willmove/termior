@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::process::Command;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,19 +58,39 @@ pub trait SystemNotifier: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeNotifier;
 
-impl SystemNotifier for NativeNotifier {
-    fn notify(&self, notification: &Notification) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null; Add-Type -AssemblyName System.Runtime.WindowsRuntime; $x=[Windows.Data.Xml.Dom.XmlDocument]::new(); $x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>'); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Termior').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
-                xml_escape(&notification.title),
-                xml_escape(&notification.body)
-            ))
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
+#[cfg(windows)]
+fn windows_toast(
+    notification: &Notification,
+) -> windows::core::Result<windows::UI::Notifications::ToastNotification> {
+    use windows::core::{h, HSTRING};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::ToastNotification;
 
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(h!(
+        r#"<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>"#
+    ))?;
+    let text = doc.GetElementsByTagName(h!("text"))?;
+    text.Item(0)?
+        .SetInnerText(&HSTRING::from(&notification.title))?;
+    text.Item(1)?
+        .SetInnerText(&HSTRING::from(&notification.body))?;
+    ToastNotification::CreateToastNotification(&doc)
+}
+
+impl SystemNotifier for NativeNotifier {
+    #[cfg(windows)]
+    fn notify(&self, notification: &Notification) -> Result<(), String> {
+        use windows::UI::Notifications::ToastNotificationManager;
+
+        // Matches the AppUserModelID on the installer shortcuts.
+        ToastNotificationManager::CreateToastNotifierWithId(windows::core::h!("Termior"))
+            .and_then(|notifier| notifier.Show(&windows_toast(notification)?))
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    fn notify(&self, notification: &Notification) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let status = Command::new("osascript")
             .args([
@@ -166,16 +184,6 @@ impl NotificationRouter {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +195,22 @@ mod tests {
             target,
             status: AgentStatus::Finished,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winrt_toast_preserves_agent_text_without_interpreting_markup() -> windows::core::Result<()> {
+        let notification = Notification {
+            title: "任务 <A> & B".into(),
+            body: "Don't parse </text><text> as markup. 🦀".into(),
+            ..notice(NotificationTarget::Composer)
+        };
+        let doc = windows_toast(&notification)?.Content()?;
+        let text = doc.GetElementsByTagName(windows::core::h!("text"))?;
+        assert_eq!(text.Length()?, 2);
+        assert_eq!(text.Item(0)?.InnerText()?.to_string(), notification.title);
+        assert_eq!(text.Item(1)?.InnerText()?.to_string(), notification.body);
+        Ok(())
     }
 
     fn context(
