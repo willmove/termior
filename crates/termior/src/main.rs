@@ -83,19 +83,12 @@ fn main() {
         termior_ui::ssh_askpass::run();
     }
     install_panic_log();
-    // Start both independent system queries before reading the profile or
-    // launching the shell. The UI and GPUI still choose the actual font/device.
+    // Overlap the font inventory with profile loading. GPUI's Metal
+    // context prepares the first window's pipelines during AppKit startup.
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::thread::Builder::new()
-            .name("termior-fonts".into())
-            .spawn(termior_ui::monospace_font::prewarm_family_names);
-        let _ = std::thread::Builder::new()
-            .name("termior-metal".into())
-            .spawn(|| {
-                let _ = objc2_metal::MTLCopyAllDevices();
-            });
-    }
+    let _ = std::thread::Builder::new()
+        .name("termior-fonts".into())
+        .spawn(termior_ui::monospace_font::prewarm_family_names);
     let _ = env_logger::try_init();
     // wgpu 会同时探测 Vulkan 和 GLES。无 DRM render node 的 Linux（虚拟机、
     // 未加入 video/render 组）需要在创建 GPUI 实例之前选择 Mesa 软件 OpenGL，

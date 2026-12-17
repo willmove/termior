@@ -5,6 +5,26 @@ The patched crates are crates.io sources with their published version,
 licenses, normalized Cargo manifest and original source. The workspace lockfile
 pins their dependencies. Termior changes are marked in the Rust files.
 
+## gpui_apple (gpui-pre-apple 0.3.16)
+
+The published crate has SHA-256
+`6e1d3d68f8d9ce1558d054012c8585c586a210e27d8b2049fccdcc821cf9db5a`.
+The nested `vendor/gpui/src` files are the upstream build script's inputs
+for generating the Metal shader header. Retain them when refreshing the
+crate. Shader indentation is normalized in seven lines. The build script
+uses cbindgen on the host for runtime shader generation, including when
+checking an Apple target from Windows or Linux. With the Rust target
+installed, run
+`cargo check --locked --target aarch64-apple-darwin -p gpui-pre-apple`.
+
+In `src/metal_renderer.rs`, the macOS platform's shared renderer context
+starts one worker to build the shader library and nine immutable pipelines
+during AppKit startup. Its first renderer consumes the result only when
+the selected device is identical. On a different device, thread error or
+Metal failure, the renderer builds synchronously. The worker never owns
+a layer, window or render queue. Check the macOS launch smoke and compare
+the `before_window`, `window_created` and first-frame timings on upgrades.
+
 ## gpui_d3d11 (gpui-pre-d3d11 0.3.16)
 
 The published crate has SHA-256
