@@ -14,6 +14,29 @@ use termior_terminal_core::shell_integration::windows_to_wsl_path;
 use termior_terminal_core::shell_integration::{ShellIntegrationSnippets, ShellKind};
 use thiserror::Error;
 
+// Graphics tuning chosen for the desktop must not change how programs
+// launched from its terminals render. Capture only defaults we supplied,
+// never settings that were already in the user's login environment.
+#[cfg(target_os = "linux")]
+static RENDERER_DEFAULTS: std::sync::OnceLock<&'static [(&'static str, &'static str)]> =
+    std::sync::OnceLock::new();
+
+/// Called once at startup, before starting any PTY.
+#[cfg(target_os = "linux")]
+pub fn exclude_renderer_defaults_from_ptys(defaults: &'static [(&'static str, &'static str)]) {
+    let _ = RENDERER_DEFAULTS.set(defaults);
+}
+
+#[cfg(target_os = "linux")]
+fn remove_renderer_defaults(mut cmd: CommandBuilder, defaults: &[(&str, &str)]) -> CommandBuilder {
+    for &(key, value) in defaults {
+        if cmd.get_env(key) == Some(std::ffi::OsStr::new(value)) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 /// PTY spawn 或 IO 失败。
 #[derive(Debug, Error)]
 pub enum SpawnError {
@@ -162,6 +185,9 @@ impl PtySession {
             wsl
         );
         let (cmd, integration_dir) = build_command(kind, &program, integration_enabled, config)?;
+        #[cfg(target_os = "linux")]
+        let cmd =
+            remove_renderer_defaults(cmd, RENDERER_DEFAULTS.get().copied().unwrap_or_default());
 
         // child spawn 在 slave 上（CommandBuilder 按值消费）。
         let child = pair
@@ -1084,6 +1110,26 @@ mod tests {
         assert_eq!(
             command.get_env("XDG_CONFIG_HOME"),
             Some(dir.path().as_os_str())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_injected_renderer_defaults_are_removed_from_ptys() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("GALLIVM_PERF", "nopt");
+        let cmd = remove_renderer_defaults(cmd, &[]);
+        assert_eq!(
+            cmd.get_env("GALLIVM_PERF"),
+            Some(std::ffi::OsStr::new("nopt"))
+        );
+        let mut cmd = remove_renderer_defaults(cmd, &[("GALLIVM_PERF", "nopt")]);
+        assert!(cmd.get_env("GALLIVM_PERF").is_none());
+        cmd.env("GALLIVM_PERF", "user-setting");
+        let cmd = remove_renderer_defaults(cmd, &[("GALLIVM_PERF", "nopt")]);
+        assert_eq!(
+            cmd.get_env("GALLIVM_PERF"),
+            Some(std::ffi::OsStr::new("user-setting"))
         );
     }
 

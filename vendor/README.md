@@ -36,8 +36,14 @@ surface primitives, which this backend already ignores.
 On CPU adapters, `src/wgpu_renderer.rs` and `src/shaders.wgsl` draw opaque
 rectangles in the normal ordered quad batches. This avoids a full-window
 depth buffer and a separate pass over the quads. Hardware adapters still use
-the upstream opaque pass. The `painter_order_matches_opaque_prepass` test
-compares the two paths on a single device, including clipping and resizing.
+the upstream opaque pass. On software adapters each pipeline is compiled
+when its first batch is drawn. A normal terminal uses quads, path tiles and
+monochrome sprites. Underlines, shadows and color sprites can wait until
+they are needed. Hardware adapters keep eager pipeline creation.
+
+The `painter_order_matches_opaque_prepass` test compares the two paths on
+one device, including clipping and resizing. Another test introduces an
+underline after a plain frame and checks creation and reuse across resizes.
 
 To exercise the renderer tests, use a scratch checkout. The published
 crate omits its upstream test fixtures. Restore Lilex Regular and Bold,

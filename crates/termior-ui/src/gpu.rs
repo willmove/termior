@@ -124,6 +124,15 @@ mod linux {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "gl");
         }
+        // llvmpipe's LLVM optimization passes cost more resident memory
+        // than the desktop's small shaders save in execution time. This
+        // changes JIT compilation only, preserving rasterization and blending.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("GALLIVM_PERF").is_none() {
+            const JIT: (&str, &str) = ("GALLIVM_PERF", "nopt");
+            std::env::set_var(JIT.0, JIT.1);
+            termior_terminal::pty::exclude_renderer_defaults_from_ptys(&[JIT]);
+        }
         if std::env::var_os("MESA_GL_VERSION_OVERRIDE").is_none() {
             std::env::set_var("MESA_GL_VERSION_OVERRIDE", "4.5");
         }

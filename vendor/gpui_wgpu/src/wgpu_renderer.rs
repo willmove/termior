@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // Termior: a typical terminal needs only tens of KiB. Larger scenes use
 // grow_instance_data, which keeps all earlier bindings alive through submit.
@@ -103,15 +103,24 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+// Termior: llvmpipe retains the compiled program for each pipeline. An
+// ordinary terminal needs only quads, path tiles and monochrome sprites.
+// Keep unused pipelines as recipes on CPU adapters until their first batch.
+#[cfg(not(target_family = "wasm"))]
+type PipelineBuilder = Box<dyn FnOnce() -> wgpu::RenderPipeline + Send + Sync>;
+#[cfg(target_family = "wasm")]
+type PipelineBuilder = Box<dyn FnOnce() -> wgpu::RenderPipeline>;
+type Pipeline = LazyLock<wgpu::RenderPipeline, PipelineBuilder>;
+
 struct WgpuPipelines {
-    quads: wgpu::RenderPipeline,
-    opaque_quads: Option<wgpu::RenderPipeline>,
-    shadows: wgpu::RenderPipeline,
-    path_tiles: wgpu::RenderPipeline,
-    underlines: wgpu::RenderPipeline,
-    mono_sprites: wgpu::RenderPipeline,
-    subpixel_sprites: Option<wgpu::RenderPipeline>,
-    poly_sprites: wgpu::RenderPipeline,
+    quads: Pipeline,
+    opaque_quads: Option<Pipeline>,
+    shadows: Pipeline,
+    path_tiles: Pipeline,
+    underlines: Pipeline,
+    mono_sprites: Pipeline,
+    subpixel_sprites: Option<Pipeline>,
+    poly_sprites: Pipeline,
     premultiplied_alpha: bool,
 }
 
@@ -719,14 +728,14 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
+        let create_pipeline = |name: &'static str,
+                               vs_entry: &'static str,
+                               fs_entry: &'static str,
                                globals_layout: &wgpu::BindGroupLayout,
                                data_layout: &wgpu::BindGroupLayout,
                                texture_layout: Option<&wgpu::BindGroupLayout>,
                                topology: wgpu::PrimitiveTopology,
-                               color_targets: &[Option<wgpu::ColorTargetState>],
+                               color_targets: [Option<wgpu::ColorTargetState>; 1],
                                depth_write_enabled: bool,
                                module: &wgpu::ShaderModule| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
@@ -737,41 +746,50 @@ impl WgpuRendererCore {
                 immediate_size: 0,
             });
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs_entry),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: opaque_prepass.then_some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            let module = module.clone();
+            let device = device.clone();
+            let pipeline: Pipeline = LazyLock::new(Box::new(move || {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vs_entry),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fs_entry),
+                        targets: &color_targets,
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: opaque_prepass.then_some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(depth_write_enabled),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            }));
+            // Preserve eager creation on hardware adapters.
+            if opaque_prepass {
+                LazyLock::force(&pipeline);
+            }
+            pipeline
         };
 
         let quads = create_pipeline(
@@ -782,7 +800,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            [Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -796,7 +814,7 @@ impl WgpuRendererCore {
                 &layouts.instances,
                 None,
                 wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
+                [Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
@@ -814,7 +832,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            [Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -827,7 +845,7 @@ impl WgpuRendererCore {
             &layouts.path_tiles,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            [Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -840,7 +858,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            [Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -853,7 +871,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            [Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -880,7 +898,7 @@ impl WgpuRendererCore {
                 &layouts.instances,
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
+                [Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
                     write_mask: wgpu::ColorWrites::COLOR,
@@ -900,7 +918,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            [Some(color_target)],
             false,
             &shader_module,
         );
@@ -2920,6 +2938,53 @@ mod tests {
             }
             first = Some(image);
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn software_pipelines_compile_on_first_use_and_survive_resize() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let core = &mut renderer.core;
+        core.resources.pipelines = WgpuRendererCore::create_pipelines(
+            &core.resources.device,
+            &core.resources.bind_group_layouts,
+            core.target_format,
+            wgpu::CompositeAlphaMode::Opaque,
+            core.dual_source_blending,
+            core.uses_texture_instance_data,
+            false,
+        );
+        let mut plain = Scene::default();
+        let background = solid_quad(0., 0., 32., 16., gpui::red());
+        plain.insert_primitive(background);
+        plain.finish();
+        renderer.render_scene_to_image(&plain, device_size(16, 16))?;
+        let pipelines = &renderer.core.resources.pipelines;
+        assert!(LazyLock::get(&pipelines.quads).is_some());
+        assert!(LazyLock::get(&pipelines.underlines).is_none());
+
+        let line = solid_quad(0., 4., 32., 2., gpui::blue());
+        let mut marked = Scene::default();
+        marked.insert_primitive(background);
+        marked.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: line.bounds,
+            content_mask: line.content_mask,
+            color: gpui::blue(),
+            thickness: 2.0.into(),
+            wavy: false.into(),
+        });
+        marked.finish();
+        for width in [16, 32] {
+            let image = renderer.render_scene_to_image(&marked, device_size(width, 16))?;
+            assert_pixel(&image, 8, 4, BLUE);
+            assert_pixel(&image, 8, 6, RED);
+        }
+        let pipelines = &renderer.core.resources.pipelines;
+        assert!(LazyLock::get(&pipelines.underlines).is_some());
+        assert!(LazyLock::get(&pipelines.shadows).is_none());
         Ok(())
     }
 

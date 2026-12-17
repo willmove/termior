@@ -31,6 +31,10 @@ def shell():
     # Executed as the terminal's child. Raw input exposes device status
     # replies without requiring an Enter key or echoing a response back.
     home = Path(__file__).resolve().parent
+    expected = json.loads(os.environ["TERMIOR_TEST_EXPECTED_GALLIVM_PERF"])
+    if os.environ.get("GALLIVM_PERF") != expected:
+        (home / "renderer-env-changed").touch()
+        return
     tty.setraw(0)
     query(b"3;5")
     # Start cat only after every restored PTY has answered its first query.
@@ -85,11 +89,16 @@ def check(binary, root, panes):
         seed_four_panes(root, workspace)
     env = {k: v for k, v in os.environ.items() if not k.startswith("TERMIOR_")}
     env.update(TERMIOR_DATA_DIR=str(root), TERMIOR_WORKSPACE=str(workspace))
+    # The application can tune Mesa, but a PTY should see the caller's
+    # original choice (including an explicitly empty value or no value).
+    env["TERMIOR_TEST_EXPECTED_GALLIVM_PERF"] = json.dumps(env.get("GALLIVM_PERF"))
     with subprocess.Popen([binary], cwd=workspace, env=env) as app:
         try:
             for phase in ("ready", "success"):
                 deadline = time.monotonic() + (30 if phase == "ready" else 60 * panes)
                 while len(list(root.glob(f"{phase}-*"))) < panes:
+                    if (root / "renderer-env-changed").exists():
+                        raise RuntimeError("Termior changed GALLIVM_PERF in its PTY")
                     if app.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError(f"{panes} PTY smoke failed or timed out at {phase}")
                     time.sleep(0.1)
