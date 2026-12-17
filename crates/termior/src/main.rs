@@ -98,7 +98,13 @@ fn main() {
         || split_pane_smoke_test
         || nfr_measure
         || idle_redraw_probe_secs.is_some();
-    let startup = WorkspaceStartup::load(loaded, |saved| resolve_workspace_root(headless, saved));
+    let file = workspace_from_args(std::env::args_os().skip(1)).and_then(file_target);
+    let startup = WorkspaceStartup::load(loaded, |saved| {
+        file.as_ref()
+            .and_then(|(p, _)| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| resolve_workspace_root(headless, saved))
+    });
     phase("workspace_root");
     // On Linux/FreeBSD, wait for display selection and any X11 retry before
     // launching a shell. Other desktops can overlap the full platform startup.
@@ -150,6 +156,9 @@ fn main() {
                 phase("workspace_view");
                 workspace.update(cx, |workspace, cx| {
                     workspace.restore_or_create_runtime(window, cx);
+                    if let Some((path, position)) = file.clone() {
+                        workspace.open_file_at(path, position, window, cx);
+                    }
                     workspace.start_background_services(cx);
                     #[cfg(feature = "visual-smoke")]
                     if let Some(dir) = std::env::var_os("TERMIOR_VISUAL_SMOKE") {
@@ -537,6 +546,41 @@ fn workspace_from_args(args: impl IntoIterator<Item = OsString>) -> Option<PathB
         }
     }
     None
+}
+
+/// An existing literal filename wins over a numeric suffix (legal on Unix).
+/// Parse from the right to preserve a Windows drive or a colon in the path.
+fn file_target(path: PathBuf) -> Option<(PathBuf, Option<(usize, usize)>)> {
+    let resolve = |p: &Path| {
+        p.is_file()
+            .then(|| normal_path(p.canonicalize().unwrap_or_else(|_| p.to_owned())))
+    };
+    if let Some(file) = resolve(&path) {
+        return Some((file, None));
+    }
+    let (prefix, n) = path.to_str()?.rsplit_once(':')?;
+    let n = n.parse::<usize>().ok()?.checked_sub(1)?;
+    if let Some(file) = resolve(Path::new(prefix)) {
+        return Some((file, Some((n, 0))));
+    }
+    let (name, line) = prefix.rsplit_once(':')?;
+    let line = line.parse::<usize>().ok()?.checked_sub(1)?;
+    Some((resolve(Path::new(name))?, Some((line, n))))
+}
+
+#[test]
+fn file_location_handles_drive_spaces_unicode_and_invalid_offsets() {
+    let file = std::env::current_exe().unwrap();
+    for (suffix, loc) in [("", None), (":12", Some((11, 0))), (":12:3", Some((11, 2)))] {
+        assert_eq!(
+            file_target(PathBuf::from(format!("{}{suffix}", file.display())))
+                .unwrap()
+                .1,
+            loc
+        );
+    }
+    assert!(file_target(PathBuf::from(format!("{}:0", file.display()))).is_none());
+    assert!(file_target(PathBuf::from("missing dir/中文.txt:1")).is_none());
 }
 
 fn valid_workspace(path: PathBuf) -> Option<PathBuf> {

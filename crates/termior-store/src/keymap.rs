@@ -45,6 +45,7 @@ pub enum KeyAction {
     ToggleSidebar,
     FocusExplorer,
     FileFinder,
+    CommandPalette,
     SourceControlPanel,
     ToggleComposer,
     AskAiAboutSelection,
@@ -306,6 +307,10 @@ pub fn default_keymap() -> Vec<KeymapEntry> {
         KeymapEntry {
             action: FocusExplorer,
             binding: KeyBinding::primary_shift("E"),
+        },
+        KeymapEntry {
+            action: CommandPalette,
+            binding: KeyBinding::primary_shift("P"),
         },
         KeymapEntry {
             action: FileFinder,

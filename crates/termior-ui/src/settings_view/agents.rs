@@ -358,6 +358,59 @@ impl SettingsView {
         )
     }
 
+    fn diagnose_agent(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit();
+        if let Some(agent) = self.agent() {
+            if agent.name.trim().is_empty() || agent.system_prompt.trim().is_empty() {
+                self.status = t!("agent.invalid").to_string();
+                cx.notify();
+                return;
+            }
+            let unknown = agent
+                .tools
+                .iter()
+                .filter(|name| {
+                    !termior_security::gating::ALL_TOOLS
+                        .iter()
+                        .any(|t| t.name() == name.as_str())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                self.status = format!("{} · {}", t!("agent.unknown"), unknown.join(", "));
+                cx.notify();
+                return;
+            }
+        }
+        let active = self.settings.models.active_chat().and_then(|p| {
+            self.settings
+                .models
+                .profiles
+                .iter()
+                .position(|v| v.id == p.id)
+        });
+        self.set_page(SettingsPage::Models, cx);
+        if let Some(index) = active {
+            self.select_profile(index, cx);
+        }
+        self.status = match self.profile() {
+            Some(profile) if active.is_some() && !profile.model.trim().is_empty() => {
+                if !profile.local && !self.credential_present {
+                    t!("agent.key_missing").to_string()
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        profile.provider,
+                        profile.model,
+                        t!("settings.models.test_connection")
+                    )
+                }
+            }
+            _ => t!("agent.missing_model").to_string(),
+        };
+        cx.notify();
+    }
+
     pub(super) fn agents_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let hook_status = termior_hooks::status()
             .map(|status| {
@@ -414,6 +467,15 @@ impl SettingsView {
                     EditField::AgentPrompt,
                     cx,
                 ))
+                .child(
+                    crate::ui::button(
+                        "diagnose-agent",
+                        t!("agent.diagnostics"),
+                        crate::ui::ButtonKind::Subtle,
+                        &self.palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.diagnose_agent(cx))),
+                )
                 .child(self.agent_tools(cx))
                 .child(
                     Self::button(

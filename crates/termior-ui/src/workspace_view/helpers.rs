@@ -13,7 +13,7 @@ pub(super) fn new_preview_view(
     url: String,
     cx: &mut Context<WorkspaceView>,
 ) -> Entity<PreviewView> {
-    cx.new(|_| PreviewView::new(url))
+    cx.new(|cx| PreviewView::new(url, cx))
 }
 
 pub(super) fn explorer_entry_width(entry: &FileEntry) -> f32 {

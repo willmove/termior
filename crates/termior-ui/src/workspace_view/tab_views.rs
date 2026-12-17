@@ -28,12 +28,59 @@ impl WorkspaceView {
         self.focus_active_pane(window, cx);
         cx.notify();
     }
+    pub fn open_file_at(
+        &mut self,
+        path: PathBuf,
+        position: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_start = false;
+        let parent = path.parent().map(PathBuf::from);
+        let existing = self
+            .documents(cx)
+            .iter()
+            .any(|(_, _, e)| e.read(cx).path() == Some(&path));
+        self.open_editor(path, window, cx);
+        if !existing {
+            if let Some(root) = parent {
+                self.model.set_active_project_dir(root);
+                self.follow_active_tab_project(cx);
+            }
+        }
+        if let (Some(editor), Some((line, col))) = (self.active_editor().cloned(), position) {
+            editor.update(cx, |v, cx| v.go_to(line, col, cx));
+        }
+    }
+
     pub(super) fn open_editor(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if crate::preview_view::is_image(&path) {
+            let resource = format!("image:{}", path.display());
+            if let Some(tab) = self
+                .model
+                .tabs
+                .iter()
+                .find(|t| t.kind == TabKind::Preview && t.resource.as_ref() == Some(&resource))
+            {
+                self.activate_runtime(tab.id, cx);
+            } else {
+                self.create_preview_url(resource, window, cx);
+                if let Some(tab) = self.model.active_tab_mut() {
+                    tab.title = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+            cx.notify();
+            return;
+        }
         let resource = path.to_string_lossy().into_owned();
         if let Some((id, pane)) = self.tabs.iter().find_map(|tab| {
             tab.panes.iter().find_map(|(&pane, content)| match content {
@@ -500,7 +547,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn handle_git_diff_action(
+    pub(super) fn handle_git_diff_action(
         &mut self,
         view: &Entity<GitDiffView>,
         action: GitDiffAction,

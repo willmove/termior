@@ -426,6 +426,7 @@ impl WorkspaceView {
             })
             .unwrap_or_default();
         self.model.set_active_project_dir(root.clone());
+        self.model.remember_project();
         for terminal in terminals {
             let command = terminal.read(cx).cd_command_to(&root);
             if let Err(error) = terminal.read(cx).write_input(command.as_bytes()) {

@@ -79,3 +79,12 @@ Save files, finish terminal tasks and quit the old version before replacing it. 
 | Linux | `$XDG_DATA_HOME/app.termior.Termior`, normally `~/.local/share/app.termior.Termior` |
 
 **Settings → About → Check for updates** looks for a newer stable release and downloads the Windows installer, macOS DMG or Linux DEB matching the running application's architecture. You confirm installation. On Linux without a graphical package installer such as GNOME Software, Termior reveals the verified DEB in the file manager; install it from a terminal with `sudo apt install <installer path>`. For RPM, AppImage and portable copies, download and verify the same format from Releases and repeat the installation steps. You can disable automatic downloads in About. Check your language, shortcuts, projects and terminal preferences before removing backups.
+
+
+## Commands and layouts
+
+- Open the command palette with **Ctrl+Shift+P** (**⌘⇧P** on macOS) or the title bar search icon. Search commands, open tabs, recent projects, and detected local URLs. Navigate with the arrow keys and Enter. Escape returns to your pane.
+- Run `termior "directory/example file.py:12:4"` to open an existing file at a one-based line and column. Literal filenames take precedence.
+- Search for “Split right” or “Split down” in a local terminal or editor tab to add a terminal, editor, or file. Open a Markdown preview or working tree diff beside a saved file. Save a tab layout under a unique name, then reopen it in a new tab. Layouts retain paths and pane geometry. Save your work separately. Private and remote sessions are excluded.
+- Use your system browser for web pages. Static previews support PNG, JPEG, WebP and GIF within 16 MiB, 8192 pixels per side and 16 million pixels total.
+- For optional Python symbols and diagnostics, point `TERMIOR_PYLSP` at a trusted absolute path to pylsp with Pyflakes before launching Termior. Run the Python command from the palette in a trusted project. This sends the current document including unsaved changes to the local process, up to 1 MiB.

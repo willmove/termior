@@ -59,6 +59,13 @@ impl GitDiffView {
         }
     }
 
+    pub(crate) fn set_patch(&mut self, patch: String, cx: &mut Context<Self>) {
+        self.hunks = parse_diff_hunks(&patch);
+        self.patch = patch;
+        self.presentation = None;
+        cx.notify();
+    }
+
     pub fn update_after_action(
         &mut self,
         result: Result<String, String>,
@@ -370,7 +377,8 @@ impl GitHistoryView {
                 .iter()
                 .enumerate()
                 .filter(|(_, commit)| {
-                    query.is_empty()
+                    self.repository.is_some()
+                        || query.is_empty()
                         || commit.summary.to_lowercase().contains(&query)
                         || commit.id.contains(&query)
                         || commit.author.to_lowercase().contains(&query)
@@ -418,6 +426,11 @@ impl GitHistoryView {
         }
         self.selected = keep.or_else(|| commits.first().map(|commit| commit.id.clone()));
         self.commits = commits;
+        if self.files.is_empty() {
+            if let Some(commit) = self.selected.clone() {
+                cx.emit(GitHistoryAction::SelectCommit(commit));
+            }
+        }
         self.refilter();
         cx.notify();
     }

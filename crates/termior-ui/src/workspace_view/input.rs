@@ -435,6 +435,7 @@ impl WorkspaceView {
                 self.model.sidebar_visible = true;
                 window.focus(&self.focus_handle, cx);
             }
+            KeyAction::CommandPalette => self.open_palette(false, window, cx),
             KeyAction::FileFinder => {
                 self.model.sidebar_panel = SidebarPanel::Explorer;
                 self.model.sidebar_visible = true;
@@ -468,8 +469,11 @@ impl WorkspaceView {
         }
         cx.notify();
     }
-    fn configured_action(&self, event: &KeyDownEvent) -> Option<KeyAction> {
+    pub(super) fn configured_action(&self, event: &KeyDownEvent) -> Option<KeyAction> {
         let modifiers = event.keystroke.modifiers;
+        if self.palette_state.is_some() {
+            return None;
+        }
         self.settings
             .keymap
             .bindings

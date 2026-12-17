@@ -365,18 +365,31 @@ impl GitRepository {
             }
         }
         let mut walk = self.repo.revwalk()?;
-        if walk.push_head().is_err() {
+        let query = query.unwrap_or_default().trim().to_lowercase();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let has_head = walk.push_head().is_ok();
+        if !query.is_empty() {
+            // A search also covers unmerged branches, remote tracking refs and tags.
+            for pattern in ["refs/heads/*", "refs/remotes/*", "refs/tags/*"] {
+                walk.push_glob(pattern)?;
+            }
+        } else if !has_head {
             return Ok(Vec::new());
         }
         walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
-        let query = query.unwrap_or_default().to_lowercase();
         let mut commits = Vec::new();
         for oid in walk {
             let oid = oid?;
             let commit = self.repo.find_commit(oid)?;
             let summary = commit.summary()?.unwrap_or_default().to_owned();
             if !query.is_empty()
-                && !summary.to_lowercase().contains(&query)
+                && !commit
+                    .message()
+                    .unwrap_or(&summary)
+                    .to_lowercase()
+                    .contains(&query)
                 && !commit
                     .author()
                     .name()
@@ -611,7 +624,20 @@ mod tests {
                 .unwrap();
             previous = Some(raw.find_commit(oid).unwrap());
         }
+        raw.commit(
+            Some("refs/heads/unmerged"),
+            &sig,
+            &sig,
+            "unmerged subject\n\n独立分支正文",
+            &tree,
+            &[],
+        )
+        .unwrap();
         let child = GitRepository::open(&nested, &auth).unwrap();
+        let other = child.history(10, Some("独立分支正文")).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].summary, "unmerged subject");
+        assert_eq!(child.history(200, Some("TEST")).unwrap().len(), 106);
         assert_eq!(
             child.branch_state().unwrap().name.as_deref(),
             Some("nested")

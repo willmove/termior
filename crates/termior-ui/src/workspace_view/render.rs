@@ -1134,6 +1134,12 @@ impl gpui::Render for WorkspaceView {
             .iter()
             .position(|tab| Some(tab.id) == active)
             .unwrap_or_default();
+        let target = (selected_index, active, window.viewport_size().width);
+        if self.tab_scroll_target != Some(target) {
+            self.tab_scroll_target = Some(target);
+            self.tab_scroll.scroll_to_item(selected_index);
+        }
+        let viewport = f32::from(window.viewport_size().width);
         let tab_buttons = self
             .model
             .tabs
@@ -1982,7 +1988,8 @@ impl gpui::Render for WorkspaceView {
                 this.open_workspace(window, cx);
             }))
             .capture_key_down(cx.listener(|ws, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && ws.handle_command_key(event, window, cx) {
+                if ws.palette_key(event,window,cx) ||
+                    (ws.palette_state.is_none() && event.keystroke.key == "escape" && ws.handle_command_key(event, window, cx)) {
                     cx.stop_propagation();
                 }
             }))
@@ -2044,14 +2051,19 @@ impl gpui::Render for WorkspaceView {
                             .h_full()
                             .overflow_hidden()
                             .when(!tab_buttons.is_empty(), |el| {
-                                el.child(
+                                // Reserve the native window controls and a draggable title area.
+                                let reserve = if preview_controls.is_some(){ 510. }else{428.};
+                                let room = (viewport-reserve).max(68.);
+                                let overflow = tab_buttons.len() as f32 * 114. > room;
+                                el.child(div().min_w_0().max_w(px(room)).h_full().overflow_hidden().child(
                                     TabBar::new("workspace-tabs")
+                                        .track_scroll(&self.tab_scroll)
                                         .folder()
-                                        .menu(tab_buttons.len() > 5)
-                                        .max_width(px(210.))
+                                        .menu(overflow)
+                                        .max_width(px(if overflow {118.}else{210.}))
                                         .selected_index(selected_index)
                                         .children(tab_buttons),
-                                )
+                                ))
                             })
                             .child(new_tab_button),
                     )
@@ -2067,6 +2079,10 @@ impl gpui::Render for WorkspaceView {
                             .gap_1()
                             .px_2()
                             .when_some(preview_controls, |area, controls| area.child(controls))
+                            .child(ui::icon_button("titlebar-palette",Icon::Search,
+                                self.settings.keymap.bindings.get(&KeyAction::CommandPalette)
+                                    .map_or_else(||t!("palette.title").to_string(),|b|format!("{}  ({})", t!("palette.title"),b.display(termior_store::Platform::current()))),&p)
+                                .on_click(cx.listener(|this,_,window,cx|this.open_palette(false,window,cx))))
                             .child(
                                 ui::icon_button(
                                     "titlebar-open-workspace",
@@ -2428,5 +2444,6 @@ impl gpui::Render for WorkspaceView {
             .children(shell_menu)
             .children(pane_context_menu)
             .children(self.command_history(window,cx))
+            .children(self.palette_overlay(window,cx))
     }
 }

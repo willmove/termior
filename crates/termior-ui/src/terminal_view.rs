@@ -3518,45 +3518,48 @@ mod protocol_tests {
         });
 
         // 绘制两帧让 resize(on_next_frame) 与 paint 都收敛，再校验锚点几何。
-        cx.update_window(window.into(), |terminal, window, cx| {
-            window.draw(cx).clear(cx);
-            window.simulate_next_frame(cx);
-            window.draw(cx).clear(cx);
-            window.simulate_next_frame(cx);
-            let terminal = terminal.downcast::<TerminalView>().expect("terminal root");
+        for scale in [1., 1.25, 1.5, 1.75, 2., 1.] {
+            cx.update_window(window.into(), |terminal, window, cx| {
+                window.set_scale_factor(scale);
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                let terminal = terminal.downcast::<TerminalView>().expect("terminal root");
 
-            // 与 GPUI Windows 平台 WM_IME_STARTCOMPOSITION 相同的调用路径。
-            let mut handler = TerminalInputHandler {
-                view: terminal.downgrade(),
-            };
-            let anchor = handler
-                .bounds_for_range(0..0, window, cx)
-                .expect("bounds_for_range must report caret bounds after paint");
+                // 与 GPUI Windows 平台 WM_IME_STARTCOMPOSITION 相同的调用路径。
+                let mut handler = TerminalInputHandler {
+                    view: terminal.downgrade(),
+                };
+                let anchor = handler
+                    .bounds_for_range(0..0, window, cx)
+                    .expect("bounds_for_range must report caret bounds after paint");
 
-            let (origin, cell_width, line_height) = {
-                let view = terminal.read(cx);
-                (view.viewport_origin, view.cell_width, view.line_height_px)
-            };
-            let cursor =
-                collect_snapshot(terminal.read(cx).term.lock().renderable_content()).cursor;
-            assert_eq!(
-                anchor.origin,
-                point(
-                    origin.x + px(cursor.col as f32 * cell_width),
-                    origin.y + px(line_height * cursor.row as f32),
-                ),
-                "IME anchor must sit on the painted cursor cell"
-            );
-            assert_eq!(anchor.size, gpui::size(px(cell_width), px(line_height)));
+                let (origin, cell_width, line_height) = {
+                    let view = terminal.read(cx);
+                    (view.viewport_origin, view.cell_width, view.line_height_px)
+                };
+                let cursor =
+                    collect_snapshot(terminal.read(cx).term.lock().renderable_content()).cursor;
+                assert_eq!(
+                    anchor.origin,
+                    point(
+                        origin.x + px(cursor.col as f32 * cell_width),
+                        origin.y + px(line_height * cursor.row as f32),
+                    ),
+                    "IME anchor must sit on the painted cursor cell"
+                );
+                assert_eq!(anchor.size, gpui::size(px(cell_width), px(line_height)));
 
-            // 预编辑串内的偏移按 UTF-16 起点右移（Zed 终端同款行为）。
-            let shifted = handler
-                .bounds_for_range(2..2, window, cx)
-                .expect("shifted bounds");
-            assert_eq!(shifted.origin.x, anchor.origin.x + px(cell_width * 2.0));
-            assert_eq!(shifted.origin.y, anchor.origin.y);
-        })
-        .unwrap();
+                // 预编辑串内的偏移按 UTF-16 起点右移（Zed 终端同款行为）。
+                let shifted = handler
+                    .bounds_for_range(2..2, window, cx)
+                    .expect("shifted bounds");
+                assert_eq!(shifted.origin.x, anchor.origin.x + px(cell_width * 2.0));
+                assert_eq!(shifted.origin.y, anchor.origin.y);
+            })
+            .unwrap();
+        }
     }
 
     #[test]

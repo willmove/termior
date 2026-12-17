@@ -37,6 +37,7 @@ termior-hooks = { workspace = true }
 alacritty_terminal = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
+url.workspace=true
 zeroize = { workspace = true }
 rfd.workspace = true
 # 背景图 GPU 渲染（FR-THEME-05）：解码 + 一次性高斯模糊缓存纹理。

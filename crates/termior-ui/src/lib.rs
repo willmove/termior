@@ -7,6 +7,7 @@
 // 其余模块的 `t!` / `tf!` / `tn!` 调用才能不限定路径直接使用。
 #[macro_use]
 mod l10n;
+mod lsp;
 
 // 视图层（spec §5.2：tabs/panes、sidebar、statusbar、header、settings 窗口、
 // composer 视图）。自 `termior` 入口 crate 迁入；`pub` 仅开放入口装配所需的模块。
@@ -83,6 +84,8 @@ pub struct TabState {
     /// editor, an absent key inherits the original tab kind.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub file_panes: std::collections::BTreeMap<u64, Option<PathBuf>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pane_views: std::collections::BTreeMap<u64, FileView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,8 +163,27 @@ pub enum SettingsPage {
     About,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileView {
+    Markdown,
+    Changes,
+}
+
+/// Only persist arrangement and paths. No process, credentials, task or editor text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedLayout {
+    pub project: PathBuf,
+    pub layout: PaneLayout,
+    pub files: std::collections::BTreeMap<u64, Option<PathBuf>>,
+    pub views: std::collections::BTreeMap<u64, FileView>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
+    #[serde(default)]
+    pub recent_projects: Vec<PathBuf>,
+    #[serde(default)]
+    pub layouts: std::collections::BTreeMap<String, NamedLayout>,
     pub root: PathBuf,
     pub tabs: Vec<TabState>,
     pub active: Option<TabId>,
@@ -198,6 +220,8 @@ impl WorkspaceState {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            recent_projects: Vec::new(),
+            layouts: Default::default(),
             tabs: Vec::new(),
             active: None,
             sidebar_visible: true,
@@ -211,6 +235,22 @@ impl WorkspaceState {
             ai_tools_running: 0,
             next_tab_id: 1,
         }
+    }
+
+    pub fn remember_project(&mut self) {
+        let Some(tab) = self
+            .active_tab()
+            .filter(|tab| !tab.private_terminal && tab.remote.is_none())
+        else {
+            return;
+        };
+        let dir = tab.project_dir.clone();
+        if dir.as_os_str().is_empty() || self.recent_projects.first() == Some(&dir) {
+            return;
+        }
+        self.recent_projects.retain(|p| p != &dir);
+        self.recent_projects.insert(0, dir);
+        self.recent_projects.truncate(16);
     }
 
     pub fn tab(&self, id: TabId) -> Option<&TabState> {
@@ -260,6 +300,7 @@ impl WorkspaceState {
             private_terminal: kind == TabKind::Terminal && private,
             terminal_hidden: false,
             file_panes: Default::default(),
+            pane_views: Default::default(),
             wsl: None,
             native_shell: None,
             layout: PaneLayout::new(),
@@ -310,6 +351,7 @@ impl WorkspaceState {
         if self.tabs[index].layout.panes().len() > 1 {
             let removed = self.tabs[index].layout.close_focused()?;
             self.tabs[index].file_panes.remove(&removed.0);
+            self.tabs[index].pane_views.remove(&removed.0);
             return Ok(Some(removed));
         }
         self.tabs.remove(index);
@@ -340,6 +382,7 @@ impl WorkspaceState {
         if self.tabs[index].layout.panes().len() > 1 {
             let removed = self.tabs[index].layout.close_pane(pane_id)?;
             self.tabs[index].file_panes.remove(&removed.0);
+            self.tabs[index].pane_views.remove(&removed.0);
             return Ok(Some(removed));
         }
         self.tabs.remove(index);
@@ -367,6 +410,7 @@ impl WorkspaceState {
         let removed = tab.layout.close_other_panes();
         for pane in &removed {
             tab.file_panes.remove(&pane.0);
+            tab.pane_views.remove(&pane.0);
         }
         Ok(removed)
     }

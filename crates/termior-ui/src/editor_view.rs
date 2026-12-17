@@ -223,6 +223,8 @@ impl InputHighlighter for Highlighter {
 mod files;
 pub struct EditorView {
     loading: bool,
+    pending_position: Option<(usize, usize)>,
+    wrap_on_load: Option<bool>,
     load_error: Option<String>,
     saving: bool,
     external_change: bool,
@@ -276,6 +278,8 @@ impl EditorView {
         termior_ui_kit::init(cx);
         Self {
             loading: false,
+            pending_position: None,
+            wrap_on_load: None,
             load_error: None,
             saving: false,
             external_change: false,
@@ -602,6 +606,9 @@ impl EditorView {
                 state
             })
             .clone();
+        if let Some(wrap) = self.wrap_on_load.take() {
+            state.update(cx, |input, cx| input.set_soft_wrap(wrap, window, cx));
+        }
         if self.sync_selection
             || self.mirrored_revision != self.buffer.revision()
             || self.find_on_open

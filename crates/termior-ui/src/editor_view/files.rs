@@ -20,6 +20,16 @@ impl EditorView {
         view
     }
 
+    pub(crate) fn go_to(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
+        if self.loading {
+            self.pending_position = Some((line, column));
+            return;
+        }
+        let index = self.buffer.char_for_line_col(line, column);
+        let _ = self.buffer.set_cursor(index);
+        self.sync_model(cx);
+    }
+
     pub(crate) fn set_directory(&mut self, dir: PathBuf) {
         self.save_directory = Some(dir);
     }
@@ -37,13 +47,33 @@ impl EditorView {
         let previous = self.modified;
         cx.spawn(async move |editor, cx| {
             let worker_path = path.clone();
-            let (modified, result) = cx
+            let (modified, result, wrap) = cx
                 .background_executor()
                 .spawn(async move {
                     let m = stamp(&worker_path);
                     let read = (initial || m != previous || m.is_none())
                         .then(|| EditorBuffer::open(worker_path));
-                    (m, read)
+                    // Unwrapped rows are shaped in full on every edit. Keep pathological
+                    // lines bounded by the viewport, without inserting document newlines.
+                    let wrap = read
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .is_some_and(|b| {
+                            let mut bytes = 0;
+                            for chunk in b.rope().chunks() {
+                                for part in chunk.split_inclusive('\n') {
+                                    bytes += part.len();
+                                    if bytes > 8192 {
+                                        return true;
+                                    }
+                                    if part.ends_with('\n') {
+                                        bytes = 0
+                                    }
+                                }
+                            }
+                            false
+                        });
+                    (m, read, wrap)
                 })
                 .await;
             let Some(result) = result else { return };
@@ -61,7 +91,12 @@ impl EditorView {
                         Ok(buffer) => {
                             view.load_error = None;
                             if view.buffer.reload_if_clean(buffer) {
-                                view.sync_model(cx);
+                                view.wrap_on_load = Some(wrap);
+                                if let Some((line, col)) = view.pending_position.take() {
+                                    view.go_to(line, col, cx);
+                                } else {
+                                    view.sync_model(cx);
+                                }
                             }
                         }
                         Err(error) => {

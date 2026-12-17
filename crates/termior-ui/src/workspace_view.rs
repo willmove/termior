@@ -117,6 +117,7 @@ mod file_operations;
 mod helpers;
 mod input;
 mod notifications;
+mod palette;
 mod panels;
 mod panes;
 mod remote_explorer;
@@ -274,6 +275,9 @@ pub struct WorkspaceView {
     /// Whether the explorer footer listing skipped unreadable entries is expanded.
     explorer_skips_expanded: bool,
     _background_task: Option<Task<()>>,
+    tab_scroll: ScrollHandle,
+    tab_scroll_target: Option<(usize, Option<TabId>, Pixels)>,
+    palette_state: Option<palette::Palette>,
     command_mode: CommandMode,
     command_input: String,
     command_field: Option<Entity<gpui::component::input::InputState>>,
@@ -356,12 +360,22 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let WorkspaceStartup {
-            loaded: (settings, data_dir, migration_error),
+            loaded: (mut settings, data_dir, migration_error),
             quick_start,
             mut model,
             workspace_auth,
             first_terminal,
         } = startup;
+        if !settings
+            .keymap
+            .bindings
+            .contains_key(&KeyAction::CommandPalette)
+        {
+            let binding = termior_store::KeyBinding::primary_shift("P");
+            let _ = settings
+                .keymap
+                .rebind(KeyAction::CommandPalette, (&binding).into());
+        }
         // Terminal-only launches need neither a completion provider nor its keychain lookup.
         let completion_completer = model
             .tabs
@@ -454,7 +468,11 @@ impl WorkspaceView {
                                             completion_enabled,
                                         )
                                     });
-                                    PaneContent::Editor(editor)
+                                    if tab.pane_views.contains_key(&pane_id.0) {
+                                        PaneContent::Placeholder(String::new())
+                                    } else {
+                                        PaneContent::Editor(editor)
+                                    }
                                 }
                                 TabKind::Markdown => tab
                                     .resource
@@ -675,6 +693,9 @@ impl WorkspaceView {
             explorer_index_incomplete: false,
             explorer_skips_expanded: false,
             _background_task: None,
+            tab_scroll: ScrollHandle::new(),
+            tab_scroll_target: None,
+            palette_state: None,
             command_mode: CommandMode::Browse,
             command_input: String::new(),
             command_field: None,
@@ -724,6 +745,8 @@ impl WorkspaceView {
 
     pub fn restore_or_create_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.main_window = Some(window.window_handle());
+        self.model.remember_project();
+        self.restore_file_views(cx);
         self.reload_ssh_profiles();
         let mut first = self.first_terminal.take();
         let terminal_panes: Vec<(TabId, PaneId, Option<PathBuf>, bool)> = self

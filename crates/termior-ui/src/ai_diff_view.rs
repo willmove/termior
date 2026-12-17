@@ -19,6 +19,7 @@ pub enum AiDiffAction {
 
 pub struct AiDiffView {
     current: usize,
+    full: bool,
     presentation: Option<crate::patch_view::PatchView>,
     summary: EditProposalSummary,
     decisions: HashMap<usize, bool>,
@@ -29,6 +30,7 @@ impl AiDiffView {
     pub fn new(summary: EditProposalSummary) -> Self {
         Self {
             current: 0,
+            full: false,
             presentation: None,
             summary,
             decisions: HashMap::new(),
@@ -46,6 +48,7 @@ impl AiDiffView {
         if n < 2 {
             return;
         }
+        self.full = false;
         self.current = (self.current + if back { n - 1 } else { 1 }) % n;
         self.presentation = None;
         cx.notify();
@@ -101,6 +104,9 @@ impl gpui::Render for AiDiffView {
             .presentation
             .get_or_insert_with(|| {
                 let patch = &self.summary.patch;
+                if self.full {
+                    return crate::patch_view::PatchView::new(patch, cx);
+                }
                 let selected = self
                     .summary
                     .hunk_ranges
@@ -119,6 +125,7 @@ impl gpui::Render for AiDiffView {
             .summary
             .hunk_ids
             .get(self.current)
+            .filter(|_| !self.full)
             .into_iter()
             .map(|id| {
                 let accept_id = *id;
@@ -274,8 +281,77 @@ impl gpui::Render for AiDiffView {
                         .disabled(count < 2)
                         .on_click(cx.listener(|v, _, _, cx| v.step(false, cx))),
                     )
+                    .child(
+                        ui::button(
+                            "diff-toggle-patch",
+                            if self.full {
+                                t!("diff.single")
+                            } else {
+                                t!("diff.full")
+                            },
+                            ButtonKind::Subtle,
+                            &p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.full = !this.full;
+                            this.presentation = None;
+                            cx.notify();
+                        })),
+                    )
                     .children(controls),
             )
+            .when(count > 1, |root| {
+                root.child(
+                    div().flex().flex_wrap().px_3().gap_1().pb_2().children(
+                        self.summary
+                            .hunk_ids
+                            .iter()
+                            .enumerate()
+                            .skip(self.current / 6 * 6)
+                            .take(6)
+                            .map(|(i, id)| {
+                                let file = self
+                                    .summary
+                                    .hunk_ranges
+                                    .get(i)
+                                    .and_then(|(r, _)| self.summary.patch.get(r.clone()))
+                                    .and_then(|header| {
+                                        header.lines().find_map(|l| l.strip_prefix("+++ "))
+                                    })
+                                    .and_then(|path| path.rsplit('/').next())
+                                    .unwrap_or("");
+                                let mark = match self.decisions.get(id) {
+                                    Some(true) => "✓",
+                                    Some(false) => "×",
+                                    None => "·",
+                                };
+                                let selected = i == self.current && !self.full;
+                                ui::button(
+                                    SharedString::from(format!("select-hunk-{i}")),
+                                    SharedString::from(format!(
+                                        "{mark} {}  {}",
+                                        i + 1,
+                                        file.chars().take(20).collect::<String>()
+                                    )),
+                                    if selected {
+                                        ButtonKind::Success
+                                    } else {
+                                        ButtonKind::Subtle
+                                    },
+                                    &p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.full = false;
+                                        this.current = i;
+                                        this.presentation = None;
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    ),
+                )
+            })
             .children(result)
             .child(patch)
     }

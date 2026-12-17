@@ -88,7 +88,7 @@ impl WorkspaceView {
             None => t!("ws.split_too_small").to_string(),
         }
     }
-    fn show_split_unavailable(
+    pub(super) fn show_split_unavailable(
         &mut self,
         direction: Option<SplitDirection>,
         cx: &mut Context<Self>,
@@ -352,6 +352,7 @@ impl WorkspaceView {
     /// 切 Tab 重扫复用可取消/世代作废扫描，过期结果不会覆盖新根。
     /// 无活动 Tab 时 `active_project_dir()` 回落兑底根，与状态栏 pill 保持一致。
     pub(super) fn follow_active_tab_project(&mut self, cx: &mut Context<Self>) {
+        self.model.remember_project();
         // Some callers switch the model before activate_runtime. Track the view
         // owner separately so unfinished names never cross local/remote tabs.
         if self.explorer_view_tab != self.model.active {
@@ -467,6 +468,9 @@ impl WorkspaceView {
                 format!("{path} · {}:{}", line + 1, column + 1)
             }
             Some(PaneContent::Markdown(_)) => t!("ws.context_markdown_preview").to_string(),
+            Some(PaneContent::Preview(view)) if matches!(view.read(cx), PreviewView::Image(_)) => {
+                t!("preview.image").to_string()
+            }
             Some(PaneContent::Preview(_)) => t!("ws.web_preview").to_string(),
             Some(PaneContent::AiDiff(_)) => t!("ws.context_ai_diff").to_string(),
             Some(PaneContent::GitDiff(_)) => t!("ws.context_git_diff").to_string(),
