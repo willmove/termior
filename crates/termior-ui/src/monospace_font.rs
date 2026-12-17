@@ -91,23 +91,36 @@ pub fn resolve(text_system: &TextSystem, configured: &str) -> SharedString {
     resolved
 }
 
-fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString {
-    // One inventory for the default and the configured terminal family.
-    // Termior uses system fonts only and caches its choices for this process.
-    static FAMILIES: OnceLock<HashSet<String>> = OnceLock::new();
-    let available = FAMILIES.get_or_init(|| {
-        // GPUI on macOS builds a descriptor for every face and reads its attributes.
-        // CoreText can provide the family names directly. Keep GPUI's glyph width
-        // checks below, and its inventory as a fallback for an empty list.
-        #[cfg(target_os = "macos")]
-        {
+// CoreText can list families without asking GPUI for every face's
+// attributes. The worker and the first resolver share one query, including
+// its empty result, so a slow system lookup never runs twice at startup.
+#[cfg(target_os = "macos")]
+fn core_text_families() -> Option<&'static HashSet<String>> {
+    static NAMES: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
             let names = core_text::font_manager::copy_available_font_family_names();
-            if !names.is_empty() {
-                return names.iter().map(|name| name.to_string()).collect();
-            }
-        }
-        text_system.all_font_names().into_iter().collect()
-    });
+            (!names.is_empty()).then(|| names.iter().map(|name| name.to_string()).collect())
+        })
+        .as_ref()
+}
+
+#[cfg(target_os = "macos")]
+pub fn prewarm_family_names() {
+    let _ = core_text_families();
+}
+
+fn available_families(text_system: &TextSystem) -> &'static HashSet<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(names) = core_text_families() {
+        return names;
+    }
+    static FAMILIES: OnceLock<HashSet<String>> = OnceLock::new();
+    FAMILIES.get_or_init(|| text_system.all_font_names().into_iter().collect())
+}
+
+fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString {
+    let available = available_families(text_system);
     let picked = pick_family(configured, available, |name| {
         is_monospace(text_system, name)
     });

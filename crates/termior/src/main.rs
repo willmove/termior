@@ -21,7 +21,7 @@ use termior_ui::workspace_view::{self, OpenWorkspace, WorkspaceStartup, Workspac
 /// invalidations coalesce in the window's update region. GPUI still owns
 /// drawing, presentation, frame throttling, and device-loss recovery.
 #[cfg(windows)]
-fn request_interactive_paint(window: &Window) {
+fn request_interactive_paint(window: &Window, _: &mut App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
@@ -34,10 +34,10 @@ fn request_interactive_paint(window: &Window) {
     }
 }
 
-/// Retain the backing layer only for the first presentation. Calling into
+/// Borrow the view only while the GPUI window is alive. Calling into
 /// AppKit while GPUI still holds an App borrow would re-enter its frame handler.
 #[cfg(target_os = "macos")]
-fn first_frame_layer(window: &Window) -> Option<objc2::rc::Retained<objc2_quartz_core::CALayer>> {
+fn backing_layer(window: &Window) -> Option<objc2::rc::Retained<objc2_quartz_core::CALayer>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
@@ -49,6 +49,32 @@ fn first_frame_layer(window: &Window) -> Option<objc2::rc::Retained<objc2_quartz
     view.layer()
 }
 
+#[cfg(target_os = "macos")]
+fn present_pending_layer(layer: &objc2_quartz_core::CALayer) {
+    layer.setNeedsDisplay();
+    layer.displayIfNeeded();
+}
+
+#[cfg(target_os = "macos")]
+fn request_interactive_paint(window: &Window, cx: &mut App) {
+    // Run on the foreground executor after GPUI has flushed the PTY update.
+    // Resolve the weak window handle again in case it closed while queued.
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let layer = handle.update(cx, |_, window, _| {
+            if window.is_window_active() {
+                backing_layer(window)
+            } else {
+                None
+            }
+        });
+        if let Ok(Some(layer)) = layer {
+            present_pending_layer(&layer);
+        }
+    })
+    .detach();
+}
+
 fn main() {
     let process_start = std::time::Instant::now();
     if std::env::var_os("TERMIOR_SSH_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
@@ -57,6 +83,19 @@ fn main() {
         termior_ui::ssh_askpass::run();
     }
     install_panic_log();
+    // Start both independent system queries before reading the profile or
+    // launching the shell. The UI and GPUI still choose the actual font/device.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::thread::Builder::new()
+            .name("termior-fonts".into())
+            .spawn(termior_ui::monospace_font::prewarm_family_names);
+        let _ = std::thread::Builder::new()
+            .name("termior-metal".into())
+            .spawn(|| {
+                let _ = objc2_metal::MTLCopyAllDevices();
+            });
+    }
     let _ = env_logger::try_init();
     // wgpu 会同时探测 Vulkan 和 GLES。无 DRM render node 的 Linux（虚拟机、
     // 未加入 video/render 组）需要在创建 GPUI 实例之前选择 Mesa 软件 OpenGL，
@@ -110,20 +149,12 @@ fn main() {
     // launching a shell. Other desktops can overlap the full platform startup.
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (startup, hand_off_terminal) = startup.begin();
-    // Metal device discovery can overlap AppKit initialization. GPUI still
-    // chooses the actual device, including on Macs with multiple GPUs.
-    #[cfg(target_os = "macos")]
-    let _ = std::thread::Builder::new()
-        .name("termior-metal".into())
-        .spawn(|| {
-            let _ = objc2_metal::MTLCopyAllDevices();
-        });
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
         phase("event_loop");
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let (startup, hand_off_terminal) = startup.begin();
         hand_off_terminal();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         cx.set_global(termior_ui::gpu::InteractivePaint(request_interactive_paint));
 
         // 必须在建窗前解析：GPUI 找不到 family 时会静默回退到比例字体，
@@ -236,15 +267,14 @@ fn main() {
                     window.on_next_frame(move |_, _| phase("first_draw_callback"));
                 }
                 #[cfg(target_os = "macos")]
-                first_frame_layer(window)
+                backing_layer(window)
             });
             // The initial scene is ready. Let Core Animation drive GPUI's own
             // draw/present callback now, without waiting for the display link
             // to start. The ordinary refresh above remains the fallback.
             #[cfg(target_os = "macos")]
             if let Ok(Some(layer)) = _layer {
-                layer.setNeedsDisplay();
-                layer.displayIfNeeded();
+                present_pending_layer(&layer);
             }
         })
         .detach();

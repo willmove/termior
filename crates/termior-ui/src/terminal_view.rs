@@ -174,7 +174,7 @@ pub struct TerminalView {
     mouse_down_position: Option<Point<Pixels>>,
     /// NFR-02 键入回显探针状态（仅 nfr-run 驱动的测量模式使用）。
     nfr_echo: NfrEchoProbe,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     key_pending: Option<std::time::Instant>,
     text_style: TerminalTextStyle,
     cell_width: f32,
@@ -456,7 +456,7 @@ impl TerminalView {
                     if let Some(probe) = &mut view.bulk_probe {
                         probe.consumed(bytes.len(), cx);
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     view.request_echo_paint(bytes.len(), cx);
                     let output_cursor = OutputCursor {
                         sequence: view.output_sequence,
@@ -556,7 +556,7 @@ impl TerminalView {
             hovered_link: None,
             mouse_down_position: None,
             nfr_echo: NfrEchoProbe::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             key_pending: None,
             cell_width: text_style.font_size * 0.6 + text_style.letter_spacing,
             line_height_px,
@@ -751,7 +751,7 @@ impl TerminalView {
     // mouse tracking, bulk paste and autonomous PTY output stay frame-paced.
     fn write_key(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write_input(bytes)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.key_pending = (1..=64)
                 .contains(&bytes.len())
@@ -760,7 +760,7 @@ impl TerminalView {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn request_echo_paint(&mut self, len: usize, cx: &mut Context<Self>) {
         let Some(sent) = self.key_pending.take() else {
             return;
@@ -776,9 +776,9 @@ impl TerminalView {
         };
         let focus = self.focus_handle.clone();
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| {
+            let _ = window.update(cx, |_, window, cx| {
                 if window.is_window_active() && focus.is_focused(window) {
-                    paint(window);
+                    paint(window, cx);
                 }
             });
         });
@@ -2013,7 +2013,7 @@ impl CellSnapshot {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn interactive_echo(elapsed: std::time::Duration, batch_len: usize) -> bool {
     // One-shot, bounded to a local echo or a short remote response. Large
     // command output still goes through the batched, vsync-paced path.

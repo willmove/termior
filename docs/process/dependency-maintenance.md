@@ -4,7 +4,7 @@
 
 每个 minor 发布窗口检查直接依赖、Rust 工具链和 GPUI revision。安全修复可提前处理。每次升级独立审查 Cargo.lock、许可与行为变化，运行相关 tests、clippy 和三平台桌面/NFR 门禁后再发布。
 
-Rust 固定在 `rust-toolchain.toml` 的 1.100.1。升级时同步 `clippy.toml`、CI 和 Linux 镜像。按 [ADR 0008](../adr/0008-gpui-kit.md) 对齐 GPUI Kit、运行时与 [Linux 平台补丁](../../vendor/README.md)。本页带日期的旧记录仅说明当时的依赖图。
+Rust 固定在 `rust-toolchain.toml` 的 1.100.1。升级时同步 `clippy.toml`、CI 和 Linux 镜像。按 [ADR 0008](../adr/0008-gpui-kit.md) 对齐 GPUI Kit、运行时与 [图形后端补丁](../../vendor/README.md)。本页带日期的旧记录仅说明当时的依赖图。
 
 ## 2026 年 12 月 13 日桌面依赖升级
 

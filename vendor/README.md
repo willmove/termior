@@ -1,9 +1,20 @@
 # GPUI Kit platform patches
 
 The workspace uses GPUI Kit 0.13.0 and its matching GPUI Pre 0.3.16 runtime.
-Both patched crates are crates.io sources with their published version,
+The patched crates are crates.io sources with their published version,
 licenses, normalized Cargo manifest and original source. The workspace lockfile
 pins their dependencies. Termior changes are marked in the Rust files.
+
+## gpui_d3d11 (gpui-pre-d3d11 0.3.16)
+
+The published crate has SHA-256
+`12b6dcd2d72f51b62968b5824ffd44bc14ad6de8ee5c4dcf24e35f2d8c72942c`.
+The only local source change is in `src/directx_atlas.rs`. The first packed
+glyph or icon page for each unused format starts at 512 × 512, the largest
+non-dedicated tile size. Subsequent pages and image pages retain their
+original size. Dedicated textures, the swap chain and text quality are
+unchanged. On Windows run
+`cargo test --locked -p gpui-pre-d3d11 --lib directx_atlas` after upgrades.
 
 ## gpui_wgpu (gpui-pre-wgpu 0.3.16)
 
@@ -11,6 +22,19 @@ In src/wgpu_context.rs the instance reads WGPU_BACKEND. This allows
 termior-ui::gpu::prepare to select OpenGL on systems without an accessible
 DRM render node. The default remains Vulkan and GL. The new renderer no
 longer selects the old multisample path, so the CPU-specific override is gone.
+
+The same atlas policy applies in `src/wgpu_atlas.rs`. In `src/wgpu_renderer.rs`
+the instance buffer or fallback texture starts at 128 KiB and grows through
+the existing allocation path. The renderer skips creating a pipeline for
+surface primitives, which this backend already ignores.
+
+To exercise the renderer tests, use a scratch checkout. The published
+crate omits its upstream test fixtures. Restore Lilex Regular and Bold,
+IBM Plex Sans Regular under `assets/fonts` and `GpuiTestColor.ttf` under
+`vendor/gpui/test_fonts` from the GPUI revision in the manifest. Add
+`naga = { version = "30", features = ["wgsl-in"] }` to the scratch crate's
+dependencies for shader validation. Run
+`cargo test -p gpui-pre-wgpu --lib` with a working Linux GPU or Mesa.
 
 ## wgpu-hal 30.0.2
 

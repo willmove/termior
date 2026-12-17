@@ -422,6 +422,14 @@ impl WgpuAtlasTextures {
 
         let size = if dedicated {
             min_size.min(&max_atlas_size)
+        } else if !is_image && self.storage[kind].textures.is_empty() {
+            // Termior: start each glyph/icon format with a smaller page. All
+            // non-dedicated tiles fit, and overflow pages retain the normal size.
+            Size {
+                width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+                height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+            }
+            .min(&max_atlas_size)
         } else {
             DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
         };
@@ -830,6 +838,35 @@ mod tests {
             swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm).as_ref(),
             &[0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
+    }
+
+    #[test]
+    fn first_glyph_page_is_compact_and_overflow_keeps_live_tiles() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(512),
+            height: DevicePixels(512),
+        };
+        let insert = |path: &'static str| {
+            atlas
+                .get_or_insert_with(
+                    AtlasKey::Svg(gpui::RenderSvgParams {
+                        path: path.into(),
+                        size,
+                    }),
+                    &mut || Ok(Some((size, Cow::Owned(vec![255; 512 * 512])))),
+                )
+                .expect("insert glyph")
+                .expect("allocated glyph")
+        };
+        let first = insert("first.svg");
+        let second = insert("second.svg");
+        assert_ne!(first.texture_id, second.texture_id);
+        assert_eq!(atlas.texture_bytes(first.texture_id), 512 * 512);
+        assert_eq!(atlas.texture_bytes(second.texture_id), 1024 * 1024);
+        assert_eq!(insert("first.svg").texture_id, first.texture_id);
+        Ok(())
     }
 
     #[test]

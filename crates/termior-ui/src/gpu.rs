@@ -6,11 +6,11 @@
 
 use std::path::Path;
 
-/// A platform hook installed by the Windows desktop entry point. Test
+/// A platform hook installed by the Windows and macOS entry points. Test
 /// windows and other renderers keep the regular GPUI invalidation path.
-#[cfg(windows)]
-pub struct InteractivePaint(pub fn(&gpui::Window));
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+pub struct InteractivePaint(pub fn(&gpui::Window, &mut gpui::App));
+#[cfg(any(windows, target_os = "macos"))]
 impl gpui::Global for InteractivePaint {}
 
 /// Start the platform and mount the first window only after the display
