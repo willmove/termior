@@ -709,7 +709,7 @@ impl EditorView {
                 ));
             let result = match futures::future::select(request, timeout).await {
                 futures::future::Either::Left((outcome, _)) => outcome,
-                // 超时：请求仍可能继续在后台线程跑，但其结果会被 revision 不匹配静默拒绝。
+                // Dropping the pending stream aborts the provider transport.
                 futures::future::Either::Right(_) => InlineCompletionResult::Empty,
             };
             let _ = editor.update(cx, |editor, cx| {
@@ -988,6 +988,17 @@ impl gpui::Render for EditorView {
                         })
                         .when(!self.buffer.is_large(), |bar| {
                             bar.child(
+                                crate::ui::button(
+                                    "compare-disk",
+                                    t!("editor.compare"),
+                                    crate::ui::ButtonKind::Subtle,
+                                    &p,
+                                )
+                                .on_click(
+                                    cx.listener(|v, _, window, cx| v.compare_disk(window, cx)),
+                                ),
+                            )
+                            .child(
                                 crate::ui::button(
                                     "save-copy",
                                     t!("editor.save_as"),

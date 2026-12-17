@@ -3190,6 +3190,7 @@ mod protocol_tests {
     }
 
     /// Waits until the shell has written `expected` to `path`.
+    #[cfg(unix)]
     fn wait_for_file(path: &std::path::Path, expected: &[u8], what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::fs::read(path).ok().as_deref() != Some(expected) {
@@ -3229,7 +3230,7 @@ mod protocol_tests {
                 quoted(format!("out-{}", case.name))
             )
         };
-        let mut cases = vec![
+        let cases = [
             Case {
                 name: "tab",
                 keystroke: "tab",
@@ -3242,14 +3243,14 @@ mod protocol_tests {
                 bytes: 3,
                 expected: b"\x1b[Z",
             },
+            #[cfg(not(target_os = "macos"))]
+            Case {
+                name: "interrupt",
+                keystroke: "ctrl-c",
+                bytes: 1,
+                expected: b"\x03",
+            },
         ];
-        #[cfg(not(target_os = "macos"))]
-        cases.push(Case {
-            name: "interrupt",
-            keystroke: "ctrl-c",
-            bytes: 1,
-            expected: b"\x03",
-        });
 
         let mut cx = TestAppContext::single();
         let bridge = TerminalBridge::spawn(&PtySessionConfig {

@@ -44,6 +44,14 @@ pub fn write_document(
     expected: Option<&[u8]>,
     contents: &[u8],
 ) -> std::io::Result<()> {
+    publish_document(path, expected, |tmp| tmp.write_all(contents))
+}
+
+fn publish_document(
+    path: &Path,
+    expected: Option<&[u8]>,
+    stage: impl FnOnce(&mut tempfile::NamedTempFile) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::{
         fs,
         io::{Error, ErrorKind},
@@ -55,7 +63,7 @@ pub fn write_document(
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(contents)?;
+    stage(&mut tmp)?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,5 +143,46 @@ mod tests {
         let big = "A".repeat(100_000);
         atomic_write(&path, &big).unwrap();
         assert_eq!(read_text(&path).unwrap().len(), 100_000);
+    }
+}
+
+#[cfg(test)]
+mod document_faults {
+    use super::*;
+    #[test]
+    fn interrupted_document_never_publishes_a_partial_write() {
+        if let Some(path) = std::env::var_os("TERMIOR_STAGE_CRASH_FIXTURE") {
+            let _ = publish_document(Path::new(&path), Some(b"old"), |tmp| {
+                tmp.write_all(b"partial")?;
+                tmp.as_file().sync_all()?;
+                std::process::exit(74);
+            });
+            panic!("failed to reach fault");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("中文.rs");
+        std::fs::write(&path, b"old").unwrap();
+        for kind in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            let err = publish_document(&path, Some(b"old"), |tmp| {
+                tmp.write_all(b"partial")?;
+                Err(kind.into())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("interrupted_document_never_publishes")
+            .env("TERMIOR_STAGE_CRASH_FIXTURE", &path)
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(74));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        write_document(&path, Some(b"old"), b"complete").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
     }
 }

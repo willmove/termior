@@ -621,7 +621,11 @@ impl ToolExecutor {
             .lock()
             .map_err(|_| ToolError::Io("agent shell lock poisoned".into()))?;
         if guard.is_none() {
-            let kind = termior_terminal::pty::default_shell();
+            let kind = if self.environment_id.starts_with("wsl-") {
+                ShellKind::Bash
+            } else {
+                termior_terminal::pty::default_shell()
+            };
             let session_id = self
                 .terminal
                 .create(CommandCreate {
@@ -685,7 +689,9 @@ impl ToolExecutor {
                 project_dir: self.root.display().to_string(),
                 environment_id: self.environment_id.clone(),
                 cwd: cwd.display().to_string(),
-                shell: if cfg!(windows) {
+                shell: if self.environment_id.starts_with("wsl-") {
+                    "bash".into()
+                } else if cfg!(windows) {
                     shell_program(termior_terminal::pty::default_shell()).into()
                 } else {
                     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
@@ -1318,8 +1324,68 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "keyring-backend")]
+    #[test]
+    #[ignore = "uses the explicitly selected real model with synthetic data only"]
+    fn live_review_two_files_three_hunks() {
+        use crate::{
+            ChatEvent, HttpProvider, KeyringSecretStore, Message, Provider, ProviderConfig,
+            ProviderRequest, SecretStore,
+        };
+        use futures::StreamExt;
+        let path =
+            std::env::var_os("TERMIOR_REVIEW_SETTINGS").expect("explicit settings path required");
+        let settings: termior_store::Settings =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let profile = settings.models.active_chat().expect("active chat provider");
+        let key = KeyringSecretStore::new()
+            .get(&format!("provider:{}", profile.id))
+            .unwrap();
+        assert!(profile.local || key.is_some(), "no configured credential");
+        let provider =
+            HttpProvider::new(ProviderConfig::from_settings(profile, key).unwrap()).unwrap();
+        review_fixture(|old, failure| {
+            // No project data, machine paths or arbitrary model commands enter the fixture.
+            let req=ProviderRequest{ model:profile.model.clone(), tools:ToolRegistry::default().subset(Vec::<&str>::new()).unwrap(),system_prompt_extra:None,
+                messages:vec![Message::user(format!(
+                    "command: review_fixture_check (exit 101). {failure}. a.rs: {old} b.rs: bad\nFix the failing assertions: first line of a.rs should be 'ok', b.rs should contain the single word 'fixed'. Also change 'line 28' to uppercase 'LINE 28' for a separately reviewable cosmetic edit. This third change must differ from the original. Return ONLY JSON with three strings first, optional, second, each containing just the new line content, without line endings."))]};
+            let mut stream = provider.stream_chat(&req);
+            let mut content = String::new();
+            while let Some(event) = futures::executor::block_on(stream.next()) {
+                match event {
+                    ChatEvent::TextDelta(s) => content.push_str(&s),
+                    ChatEvent::Error(e) => panic!("provider failed: {e}"),
+                    _ => {}
+                }
+            }
+            let json = &content
+                [content.find('{').expect("JSON start")..=content.rfind('}').expect("JSON end")];
+            let value: Value = serde_json::from_str(json).unwrap();
+            let line = |k: &str| format!("{}\n", value[k].as_str().unwrap().trim());
+            println!(
+                "provider={} model={} synthetic response received",
+                profile.provider, profile.model
+            );
+            (
+                old.replace("line 0\n", &line("first"))
+                    .replace("line 28\n", &line("optional")),
+                line("second"),
+            )
+        });
+    }
+
     #[test]
     fn review_two_files_three_hunks_applies_only_approved_content() {
+        review_fixture(|old, _| {
+            (
+                old.replace("line 0\n", "ok\n")
+                    .replace("line 28\n", "rejected\n"),
+                "fixed\n".to_owned(),
+            )
+        });
+    }
+
+    fn review_fixture(propose: impl FnOnce(&str, &str) -> (String, String)) {
         let dir = tempfile::tempdir().unwrap();
         let old = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
         std::fs::write(dir.path().join("a.rs"), &old).unwrap();
@@ -1335,10 +1401,23 @@ mod tests {
         let failed = rerun();
         assert!(!failed.status.success());
         assert!(String::from_utf8_lossy(&failed.stdout).contains("unexpected first file"));
-        let summary:EditProposalSummary=serde_json::from_str(&executor.propose_write_batch(&[
-            serde_json::json!({"path":"a.rs","content":old.replace("line 0\n","ok\n").replace("line 28\n","rejected\n")}),
-            serde_json::json!({"path":"b.rs","content":"fixed\n"})
-        ]).unwrap()).unwrap();
+        let output = String::from_utf8_lossy(&failed.stdout);
+        let (first, second) = propose(
+            &old,
+            output
+                .lines()
+                .find(|l| l.trim() == "unexpected first file")
+                .unwrap(),
+        );
+        let summary: EditProposalSummary = serde_json::from_str(
+            &executor
+                .propose_write_batch(&[
+                    serde_json::json!({"path":"a.rs","content":first}),
+                    serde_json::json!({"path":"b.rs","content":second}),
+                ])
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(summary.hunk_ids, vec![0, 1, 2]);
         assert_eq!(summary.hunk_ranges.len(), 3);
         let (header, patch) = &summary.hunk_ranges[2];

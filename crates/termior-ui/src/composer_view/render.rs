@@ -43,6 +43,12 @@ impl gpui::Render for ComposerView {
                 }
             });
         let target = self.displayed_environment();
+        let next_root = self.workspace_root.clone();
+        let wsl_choice =
+            termior_terminal_core::shell_integration::wsl_project(&next_root).filter(|_| {
+                cfg!(windows) && !external_backend && self.orchestrator.bound_worktree.is_none()
+            });
+        let in_wsl = self.orchestrator.wsl_next.as_ref() == Some(&next_root);
         let environment_tooltip = SharedString::from(format!(
             "{}\n{}",
             environment_id,
@@ -523,7 +529,32 @@ impl gpui::Render for ComposerView {
                             ),
                     )
                     .when(self.show_environment, |bar| {
-                        bar.child(self.capability_row("composer-environment-capabilities", &p))
+                        bar.when_some(wsl_choice, |bar, (name, _)| {
+                            bar.child(
+                                crate::ui::button(
+                                    "next-task-wsl",
+                                    format!(
+                                        "{} · {}",
+                                        t!("composer.next_shell"),
+                                        if in_wsl {
+                                            format!("WSL · {name}")
+                                        } else {
+                                            "Windows".to_owned()
+                                        }
+                                    ),
+                                    crate::ui::ButtonKind::Subtle,
+                                    &p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.orchestrator.wsl_next =
+                                            (!in_wsl).then(|| next_root.clone());
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .child(self.capability_row("composer-environment-capabilities", &p))
                     }),
             )
             .when(!compact, |root| {

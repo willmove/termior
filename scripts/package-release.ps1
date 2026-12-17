@@ -23,6 +23,23 @@ $stage = Join-Path $distRoot $artifactName
 $binaryName = if ($Platform -eq "windows") { "termior.exe" } else { "termior" }
 $binary = Join-Path $repoRoot "target/release/$binaryName"
 
+function Set-TermiorReleaseSignature([string]$Path) {
+    # Use a pre-provisioned Windows certificate, including hardware-backed keys.
+    $thumbprint = $env:TERMIOR_WINDOWS_SIGNING_THUMBPRINT
+    if (!$thumbprint) {
+        Write-Warning "No Windows signing certificate configured. Unsigned artifact: $Path"
+        return
+    }
+    if ($thumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'Invalid signing thumbprint' }
+    $signTool = (Get-Command signtool.exe -ErrorAction Stop).Source
+    & $signTool sign /sha1 $thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $Path
+    if ($LASTEXITCODE -ne 0) { throw "Signing failed: $Path" }
+    & $signTool verify /pa /all /tw $Path
+    if ($LASTEXITCODE -ne 0 -or (Get-AuthenticodeSignature -LiteralPath $Path).SignerCertificate.Thumbprint -ne $thumbprint) {
+        throw "Signature verification failed: $Path"
+    }
+}
+
 function Find-Iscc {
     $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -77,6 +94,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stage
 switch ($Platform) {
     "windows" {
         Copy-Item -LiteralPath $binary -Destination (Join-Path $stage "termior.exe")
+        Set-TermiorReleaseSignature (Join-Path $stage "termior.exe")
         Copy-Item -LiteralPath (Join-Path $repoRoot "assets/icons/termior.ico") -Destination $stage
         $archive = Join-Path $distRoot "$artifactName.zip"
         if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
@@ -98,6 +116,7 @@ switch ($Platform) {
         if (-not ($installerBuild -match 'Compiler engine version: Inno Setup 6\.7\.1(?:\s|$)')) {
             throw "The Inno Setup compiler does not match the audited release compiler (6.7.1)"
         }
+        Set-TermiorReleaseSignature (Join-Path $distRoot "$artifactName-setup.exe")
         Assert-SizeAndChecksum -Path (Join-Path $distRoot "$artifactName-setup.exe") -MaxMiB $MaxArchiveMiB
     }
     "macos" {

@@ -200,6 +200,28 @@ impl Transfer {
 mod tests {
     use super::*;
     #[test]
+    fn second_source_disappearing_rolls_back_the_first_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dest = root.join("dest");
+        let src = root.join("tree");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file"), "original").unwrap();
+        fs::write(dest.join("existing"), "protected").unwrap();
+        for cut in [true, false] {
+            let paths = [src.clone(), root.join("gone")];
+            assert!(Transfer::run(root, &paths, &dest, cut, false).is_err());
+            assert!(!dest.join("tree").exists());
+            assert_eq!(fs::read_to_string(src.join("file")).unwrap(), "original");
+            assert_eq!(
+                fs::read_to_string(dest.join("existing")).unwrap(),
+                "protected"
+            );
+        }
+    }
+
+    #[test]
     fn duplicate_names_folders_moves_and_non_destructive_undo() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

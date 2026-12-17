@@ -4,6 +4,7 @@ Usage: python scripts/verify-upgrade.py CURRENT_DIRECTORY [--previous OLD_DIRECT
 Never modifies the source installations. Each run owns a fresh profile.
 """
 import argparse
+import filecmp
 import hashlib
 import json
 import os
@@ -22,7 +23,11 @@ def executable():
     return Path("bin/termior")
 
 
-def smoke(source, scratch, label):
+class InjectedFailure(Exception):
+    """A failed startup after profile migration."""
+
+
+def smoke(source, scratch, label, inject=False):
     install = scratch / "installed"
     source = source.resolve(strict=True)
     binary = source / executable()
@@ -32,10 +37,31 @@ def smoke(source, scratch, label):
     # distributions do. Keep rollback possible until first paint succeeds.
     staged = scratch / "next"
     shutil.copytree(source, staged, symlinks=True)
+    old = scratch / "old"
+    profile = scratch / "profile"
+    backup = scratch / "saved-profile"
     if install.exists():
-        install.rename(scratch / "old")
-    staged.rename(install)
-    app = install / executable()
+        shutil.copytree(profile, backup, symlinks=True)
+        install.rename(old)
+    try:
+        staged.rename(install)
+        check_startup(scratch, label, binary)
+        if inject:
+            (profile / "Termior-settings.json").write_bytes(b"bad migration")
+            raise InjectedFailure()
+    except BaseException:
+        if old.exists():
+            if install.exists():
+                install.rename(scratch / "rejected")
+            old.rename(install)
+            profile.rename(scratch / "rejected-profile")
+            backup.rename(profile)
+            check_startup(scratch, "rollback", install / executable())
+        raise
+
+
+def check_startup(scratch, label, binary):
+    app = scratch / "installed" / executable()
     with app.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     print(f"{label} {digest}  {binary}", flush=True)
@@ -61,6 +87,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--prove-rollback", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="termior upgrade ") as tmp:
         scratch = Path(tmp)
@@ -73,6 +100,16 @@ def main():
             json.dumps({"language": "zh-CN", "vim_mode": True}), encoding="utf8"
         )
         smoke(args.previous or args.current, scratch, "install")
+        if args.prove_rollback:
+            try:
+                smoke(args.current, scratch, "trial", inject=True)
+            except InjectedFailure:
+                if not filecmp.cmp(
+                    scratch / "installed" / executable(),
+                    (args.previous or args.current) / executable(), shallow=False,
+                ):
+                    raise RuntimeError("rollback binary differs from previous version")
+                print("TERMIOR_ROLLBACK_SMOKE_OK")
         smoke(args.current, scratch, "upgrade" if args.previous else "reinstall")
         print("TERMIOR_UPGRADE_SMOKE_OK")
 

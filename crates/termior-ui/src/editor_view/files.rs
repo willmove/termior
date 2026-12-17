@@ -79,6 +79,75 @@ impl EditorView {
         .detach();
     }
 
+    pub(super) fn compare_disk(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path().map(Path::to_owned) else {
+            return;
+        };
+        let rev = self.revision();
+        let snapshot = self.buffer.rope().clone();
+        let base = self.buffer.baseline_snapshot();
+        cx.spawn_in(window, async move |editor, cx| {
+            let source = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let disk = EditorBuffer::open(source).ok()?;
+                    if disk.is_large() {
+                        return None;
+                    }
+                    let disk = disk.text();
+                    let (preview, merged) = termior_editor::buffer::compare_document(
+                        &base?.to_string(),
+                        &snapshot.to_string(),
+                        &disk,
+                    );
+                    Some((preview, merged, disk))
+                })
+                .await;
+            let Some((preview, merged, disk)) = result else {
+                let _ = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &t!("editor.open_error"),
+                        None,
+                        &[PromptButton::cancel(t!("ws.dialog_cancel"))],
+                        cx,
+                    )
+                });
+                return;
+            };
+            let prompt = cx.update(|window, cx| {
+                let mut choices = vec![];
+                if merged.is_some() {
+                    choices.push(PromptButton::ok(t!("editor.merge")));
+                }
+                choices.push(PromptButton::cancel(t!("ws.dialog_cancel")));
+                let heading = if merged.is_some() {
+                    t!("editor.compare_clean")
+                } else {
+                    t!("editor.compare_overlap")
+                };
+                window.prompt(PromptLevel::Info, &heading, Some(&preview), &choices, cx)
+            });
+            if let (Ok(answer), Some(merged)) = (prompt, merged) {
+                if matches!(answer.await, Ok(0)) {
+                    let _ = editor.update(cx, |v, cx| {
+                        if v.revision() == rev
+                            && v.path() == Some(path.as_path())
+                            && v.external_change
+                            && !v.saving
+                            && v.buffer.merge_disk(disk, &merged).is_ok()
+                        {
+                            v.external_change = false;
+                            v.sync_model(cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn request_save(
         &mut self,
         mut save_as: bool,

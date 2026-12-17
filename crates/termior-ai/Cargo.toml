@@ -17,6 +17,7 @@ termior-editor = { workspace = true }
 termior-terminal = { workspace = true }
 termior-hooks = { workspace = true }
 reqwest = { workspace = true }
+tokio = { version = "1", features = ["rt", "time", "net"] }
 url = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }

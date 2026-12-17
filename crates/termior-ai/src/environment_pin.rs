@@ -88,6 +88,7 @@ impl EnvironmentGrant {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum EnvironmentProfile {
     Direct,
+    Wsl { distribution: String },
     Worktree,
     Sandboxed { allow_network: bool },
     External { backend: String },
@@ -103,6 +104,7 @@ impl EnvironmentProfile {
     pub fn slug(&self) -> &'static str {
         match self {
             Self::Direct => "direct",
+            Self::Wsl { .. } => "wsl",
             Self::Worktree => "worktree",
             Self::Sandboxed { .. } => "sandboxed",
             Self::External { .. } => "external",
@@ -111,7 +113,9 @@ impl EnvironmentProfile {
 
     fn grant(&self) -> EnvironmentGrant {
         match self {
-            Self::Direct | Self::Worktree | Self::External { .. } => EnvironmentGrant::host(),
+            Self::Direct | Self::Wsl { .. } | Self::Worktree | Self::External { .. } => {
+                EnvironmentGrant::host()
+            }
             Self::Sandboxed { allow_network } => EnvironmentGrant::sandbox(*allow_network),
         }
     }
@@ -120,6 +124,7 @@ impl EnvironmentProfile {
     /// Sandbox trust starts as `unprobed` until the host probe replaces only that word.
     fn cells(&self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
+            Self::Wsl { .. } => ("UNC/reported", "WSL/unknown", "WSL/unknown", "WSL/unknown"),
             Self::Direct => (
                 "workspace-confined/reported",
                 "provider-tool-policy/unknown",
@@ -190,8 +195,11 @@ impl PinnedEnvironment {
         Self {
             id,
             grant: profile.grant(),
+            host: match &profile {
+                EnvironmentProfile::Wsl { distribution } => format!("WSL · {distribution}"),
+                _ => std::env::consts::OS.to_owned(),
+            },
             profile,
-            host: std::env::consts::OS.to_owned(),
             root,
             file: file.to_owned(),
             network: network.to_owned(),

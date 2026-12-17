@@ -47,6 +47,30 @@ fn verify(root: &Path, name: &str) {
     assert_eq!(repo.status().unwrap()[0].path, "中文.txt");
     let pin = PinnedEnvironment::pin(EnvironmentProfile::Direct, root);
     assert_eq!(pin.root, root);
+    if let Some((distribution, linux)) = &distro {
+        let native = PinnedEnvironment::pin(
+            EnvironmentProfile::Wsl {
+                distribution: distribution.clone(),
+            },
+            root,
+        );
+        let executor = termior_ai::ToolExecutor::new_in_environment(
+            root,
+            termior_ai::ToolRegistry::new(auth.clone()),
+            native.id,
+        )
+        .unwrap();
+        let output = executor
+            .execute_approved(
+                "run_command",
+                r#"{"command":"printf '%s@%s' \"$WSL_DISTRO_NAME\" \"$PWD\"; exit 7"}"#,
+            )
+            .unwrap();
+        assert!(
+            output.contains("exit=7 ") && output.ends_with(&format!("{distribution}@{linux}")),
+            "{output}"
+        );
+    }
     let config = PtySessionConfig {
         shell: Some(if distro.is_some() {
             ShellKind::Bash

@@ -8,7 +8,8 @@ use futures::stream::BoxStream;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+#[cfg(test)]
+use std::io::BufRead;
 use std::net::ToSocketAddrs;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -103,7 +104,7 @@ pub enum ProviderTransportError {
     InvalidUrl(String),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
-    /// 非 2xx 响应：带上 provider 错误体的摘要（见 [`check_status`]）。
+    /// 非 2xx 响应：带上 provider 错误体的摘要。
     #[error("HTTP error: {status}: {body}")]
     HttpStatus {
         status: reqwest::StatusCode,
@@ -160,7 +161,6 @@ impl HttpProvider {
             Vec::new()
         };
         let ctx = NetReaderCtx {
-            client: self.client.clone(),
             kind: self.config.kind,
             base_url: self.config.base_url.clone(),
             api_key: self.config.api_key.clone(),
@@ -174,8 +174,6 @@ impl HttpProvider {
 impl Provider for HttpProvider {
     fn stream_chat<'a>(&'a self, req: &'a ProviderRequest) -> BoxStream<'a, ChatEvent> {
         let (tx, rx) = mpsc::unbounded::<ChatEvent>();
-        // 拷贝请求所需数据到线程闭包：reqwest::blocking::Client 内部 Arc 可廉价 clone；
-        // SsrfGuard 与 headers/check_endpoint 的 config 均按值复制，避免跨线程借用 self。
         let local = self.config.local;
         let allowed = if local {
             vec![self.config.base_url.clone()]
@@ -183,7 +181,6 @@ impl Provider for HttpProvider {
             Vec::new()
         };
         let ctx = NetReaderCtx {
-            client: self.client.clone(),
             kind: self.config.kind,
             base_url: self.config.base_url.clone(),
             api_key: self.config.api_key.clone(),
@@ -203,18 +200,57 @@ impl Provider for HttpProvider {
             system_prompt_extra: req.system_prompt_extra.clone(),
         };
 
+        // Dropping the consumer cancels even a request stalled before headers.
+        let (task, registration) = futures::future::AbortHandle::new_pair();
         let job_tx = tx.clone();
         if let Err(error) = dispatch_net_job(Box::new(move || {
-            run_net_reader(tx, ctx, owned_req);
+            if tx.is_closed() {
+                return;
+            }
+            // A request owns its connection driver, including Hyper's detached
+            // read task. Stop both when the consumer disappears before headers.
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let _ = runtime.block_on(futures::future::Abortable::new(
+                        run_net_reader(tx, ctx, owned_req),
+                        registration,
+                    ));
+                    runtime.shutdown_background();
+                }
+                Err(e) => send_error_event(&tx, e),
+            }
         })) {
             send_error_event(&job_tx, error);
         }
-
-        Box::pin(rx)
+        Box::pin(ResponseStream { rx, task })
     }
 }
 
-/// 有界网络 worker 池：`stream_chat` 把 blocking HTTP/SSE 丢进队列，而不是每次
+struct ResponseStream {
+    rx: mpsc::UnboundedReceiver<ChatEvent>,
+    task: futures::future::AbortHandle,
+}
+
+impl futures::Stream for ResponseStream {
+    type Item = ChatEvent;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<ChatEvent>> {
+        std::pin::Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
+
+impl Drop for ResponseStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// 有界网络 worker 池：`stream_chat` 把 HTTP/SSE 丢进队列，而不是每次
 /// `thread::spawn`。池大小固定，避免并发聊天把线程数打到无上限。
 const NET_POOL_SIZE: usize = 4;
 
@@ -262,12 +298,12 @@ fn dispatch_net_job(job: NetJob) -> Result<(), String> {
 
 /// 网络 reader 线程主循环：构造请求、解析 SSE/NDJSON，把 [`ChatEvent`] 经 `tx` 推送。
 /// 任何错误路径都推送一个 [`ChatEvent::Error`] 后返回，由 channel 关闭通知消费方流结束。
-fn run_net_reader(tx: UnboundedSender<ChatEvent>, ctx: NetReaderCtx, req: ProviderRequest) {
+async fn run_net_reader(tx: UnboundedSender<ChatEvent>, ctx: NetReaderCtx, req: ProviderRequest) {
     let result = match ctx.kind {
-        ProviderKind::Anthropic => send_anthropic(&ctx, &req, &tx),
-        ProviderKind::Google => send_google(&ctx, &req, &tx),
-        ProviderKind::Ollama => send_ollama(&ctx, &req, &tx),
-        _ => send_openai(&ctx, &req, &tx),
+        ProviderKind::Anthropic => send_anthropic(&ctx, &req, &tx).await,
+        ProviderKind::Google => send_google(&ctx, &req, &tx).await,
+        ProviderKind::Ollama => send_ollama(&ctx, &req, &tx).await,
+        _ => send_openai(&ctx, &req, &tx).await,
     };
     if let Err(error) = result {
         send_error_event(&tx, error);
@@ -277,7 +313,6 @@ fn run_net_reader(tx: UnboundedSender<ChatEvent>, ctx: NetReaderCtx, req: Provid
 
 /// reader 线程内的请求上下文（由 HttpProvider 字段按值复制而来，可跨线程移动）。
 struct NetReaderCtx {
-    client: Client,
     kind: ProviderKind,
     base_url: String,
     api_key: Option<String>,
@@ -330,56 +365,132 @@ impl NetReaderCtx {
     }
 }
 
-fn send_openai(
+async fn run_request<A: StreamAccumulator>(
     ctx: &NetReaderCtx,
-    req: &ProviderRequest,
+    endpoint: Url,
+    body: Value,
     tx: &UnboundedSender<ChatEvent>,
 ) -> Result<(), ProviderTransportError> {
-    let endpoint = join_endpoint(&ctx.base_url, "chat/completions")?;
-    ctx.check_endpoint(endpoint.as_str())?;
-    let response = check_status(
-        ctx.client
-            .post(endpoint)
-            .headers(ctx.headers(false)?)
-            .json(&openai_body(req))
-            .send()?,
-    )?;
-    parse_sse_streaming(BufReader::new(response), OpenAiAccumulator::default(), tx);
+    ctx.guard
+        .check(endpoint.as_str())
+        .map_err(|e| ProviderTransportError::Denied(e.to_string()))?;
+    if !ctx.local {
+        let host = endpoint
+            .host_str()
+            .ok_or_else(|| ProviderTransportError::InvalidUrl(endpoint.to_string()))?;
+        for addr in
+            tokio::net::lookup_host((host, endpoint.port_or_known_default().unwrap_or(443))).await?
+        {
+            check_ip(&addr.ip(), host)
+                .map_err(|e| ProviderTransportError::Denied(e.to_string()))?;
+        }
+    }
+    let builder = reqwest::Client::builder();
+    let client = (if ctx.local
+        && matches!(
+            endpoint.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        ) {
+        builder.no_proxy()
+    } else {
+        builder
+    })
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(300))
+    .user_agent(concat!("Termior/", env!("CARGO_PKG_VERSION")))
+    .build()?;
+    let mut response = client
+        .post(endpoint)
+        .headers(ctx.headers(ctx.kind == ProviderKind::Anthropic)?)
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProviderTransportError::HttpStatus {
+            status,
+            body: summarize_error_body(&response.text().await.unwrap_or_default()),
+        });
+    }
+    let mut acc = A::default();
+    let mut pending = Vec::new();
+    let ndjson = ctx.kind == ProviderKind::Ollama;
+    while let Some(chunk) = response.chunk().await? {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            if pending.len() + part.len() > 16 * 1024 * 1024 {
+                return Err(ProviderTransportError::Response(
+                    "model event too large".into(),
+                ));
+            }
+            pending.extend_from_slice(part);
+            if pending.last() == Some(&b'\n') {
+                if consume_line(&pending, ndjson, &mut acc, tx) {
+                    acc.finish(tx);
+                    return Ok(());
+                }
+                pending.clear();
+            }
+        }
+    }
+    if !pending.is_empty() {
+        consume_line(&pending, ndjson, &mut acc, tx);
+    }
+    acc.finish(tx);
     Ok(())
 }
 
-fn send_anthropic(
+fn consume_line<A: StreamAccumulator>(
+    line: &[u8],
+    ndjson: bool,
+    acc: &mut A,
+    tx: &UnboundedSender<ChatEvent>,
+) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let data = if ndjson {
+        line
+    } else if let Some(raw) = line.strip_prefix("data:") {
+        raw
+    } else {
+        return false;
+    };
+    if data.trim() == "[DONE]" {
+        return true;
+    }
+    if let Ok(value) = serde_json::from_str(data) {
+        acc.push_json(value, tx);
+    }
+    false
+}
+
+async fn send_openai(
     ctx: &NetReaderCtx,
     req: &ProviderRequest,
     tx: &UnboundedSender<ChatEvent>,
 ) -> Result<(), ProviderTransportError> {
-    let endpoint = join_endpoint(&ctx.base_url, "messages")?;
-    ctx.check_endpoint(endpoint.as_str())?;
-    let (system, messages) = anthropic_messages(&req.messages, req.system_prompt_extra.as_deref());
-    let body = json!({
-        "model": req.model,
-        "max_tokens": 8192,
-        "stream": true,
-        "system": system,
-        "messages": messages,
-        "tools": anthropic_tools(req),
-    });
-    let response = check_status(
-        ctx.client
-            .post(endpoint)
-            .headers(ctx.headers(true)?)
-            .json(&body)
-            .send()?,
-    )?;
-    parse_sse_streaming(
-        BufReader::new(response),
-        AnthropicAccumulator::default(),
+    run_request::<OpenAiAccumulator>(
+        ctx,
+        join_endpoint(&ctx.base_url, "chat/completions")?,
+        openai_body(req),
         tx,
-    );
-    Ok(())
+    )
+    .await
 }
 
-fn send_google(
+async fn send_anthropic(
+    ctx: &NetReaderCtx,
+    req: &ProviderRequest,
+    tx: &UnboundedSender<ChatEvent>,
+) -> Result<(), ProviderTransportError> {
+    let (system, messages) = anthropic_messages(&req.messages, req.system_prompt_extra.as_deref());
+    run_request::<AnthropicAccumulator>(ctx,join_endpoint(&ctx.base_url,"messages")?,json!({
+        "model": req.model,"max_tokens":8192,"stream":true,"system":system,"messages":messages,"tools":anthropic_tools(req),
+    }),tx).await
+}
+
+async fn send_google(
     ctx: &NetReaderCtx,
     req: &ProviderRequest,
     tx: &UnboundedSender<ChatEvent>,
@@ -388,41 +499,17 @@ fn send_google(
         &ctx.base_url,
         &format!("models/{}:streamGenerateContent?alt=sse", req.model),
     )?;
-    ctx.check_endpoint(endpoint.as_str())?;
-    let body = google_body(req);
-    let response = check_status(
-        ctx.client
-            .post(endpoint)
-            .headers(ctx.headers(false)?)
-            .json(&body)
-            .send()?,
-    )?;
-    parse_sse_streaming(BufReader::new(response), GoogleAccumulator::default(), tx);
-    Ok(())
+    run_request::<GoogleAccumulator>(ctx, endpoint, google_body(req), tx).await
 }
 
-fn send_ollama(
+async fn send_ollama(
     ctx: &NetReaderCtx,
     req: &ProviderRequest,
     tx: &UnboundedSender<ChatEvent>,
 ) -> Result<(), ProviderTransportError> {
-    let endpoint = join_endpoint(&ctx.base_url, "api/chat")?;
-    ctx.check_endpoint(endpoint.as_str())?;
-    let body = json!({
-        "model": req.model,
-        "stream": true,
-        "messages": openai_messages(&req.messages, req.system_prompt_extra.as_deref()),
-        "tools": openai_tools(req),
-    });
-    let response = check_status(
-        ctx.client
-            .post(endpoint)
-            .headers(ctx.headers(false)?)
-            .json(&body)
-            .send()?,
-    )?;
-    parse_ndjson_streaming(BufReader::new(response), OllamaAccumulator::default(), tx);
-    Ok(())
+    run_request::<OllamaAccumulator>(ctx,join_endpoint(&ctx.base_url,"api/chat")?,json!({
+        "model":req.model,"stream":true,"messages":openai_messages(&req.messages,req.system_prompt_extra.as_deref()),"tools":openai_tools(req),
+    }),tx).await
 }
 
 fn join_endpoint(base: &str, suffix: &str) -> Result<Url, ProviderTransportError> {
@@ -430,23 +517,6 @@ fn join_endpoint(base: &str, suffix: &str) -> Result<Url, ProviderTransportError
     Url::parse(&base)
         .and_then(|url| url.join(suffix))
         .map_err(|_| ProviderTransportError::InvalidUrl(base))
-}
-
-/// reqwest 的 `error_for_status` 只保留状态码、丢弃响应体，而 provider 的非 2xx
-/// 响应体里带有具体原因（如 DeepSeek 的 "Invalid Format: ..."）。这里读出响应体
-/// 拼进错误，Agent 面板才能显示真实原因。
-fn check_status(
-    response: reqwest::blocking::Response,
-) -> Result<reqwest::blocking::Response, ProviderTransportError> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response.text().unwrap_or_default();
-    Err(ProviderTransportError::HttpStatus {
-        status,
-        body: summarize_error_body(&body),
-    })
 }
 
 /// 提取 OpenAI 风格错误体 `{"error":{"message":...}}` 中的 message；
@@ -603,64 +673,18 @@ trait StreamAccumulator: Default {
     fn finish(self, tx: &UnboundedSender<ChatEvent>);
 }
 
-/// 同步收集辅助：用临时 channel + 后台 reader 线程把 reader 的事件收成 Vec，
-/// 供单测验证 accumulator 逻辑（生产路径走 [`parse_sse_streaming`] /
-/// [`parse_ndjson_streaming`]，事件由调用方逐条 await）。
 #[cfg(test)]
-fn accumulate_all<R: BufRead + Send + 'static, A: StreamAccumulator + Send + 'static>(
-    reader: R,
-    accumulator: A,
-) -> Vec<ChatEvent> {
+fn accumulate_all<R: BufRead, A: StreamAccumulator>(reader: R, mut acc: A) -> Vec<ChatEvent> {
     use futures::StreamExt;
-    let (tx, mut rx) = mpsc::unbounded::<ChatEvent>();
-    let handle = thread::Builder::new()
-        .name("termior-test-reader".into())
-        .spawn(move || {
-            parse_sse_streaming(reader, accumulator, &tx);
-            // reader 线程结束时 drop tx，使消费方的 rx.next() 收到 None。
-        })
-        .expect("spawn termior-test-reader");
-    let mut events = Vec::new();
-    while let Some(event) = futures::executor::block_on(rx.next()) {
-        events.push(event);
-    }
-    handle.join().expect("test reader thread panicked");
-    events
-}
-
-fn parse_sse_streaming<R: BufRead, A: StreamAccumulator>(
-    reader: R,
-    mut accumulator: A,
-    tx: &UnboundedSender<ChatEvent>,
-) {
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data == "[DONE]" {
+    let (tx, rx) = mpsc::unbounded();
+    for line in reader.lines().map_while(Result::ok) {
+        if consume_line(line.as_bytes(), false, &mut acc, &tx) {
             break;
         }
-        if let Ok(value) = serde_json::from_str::<Value>(data) {
-            accumulator.push_json(value, tx);
-        }
     }
-    accumulator.finish(tx);
-}
-
-fn parse_ndjson_streaming<R: BufRead, A: StreamAccumulator>(
-    reader: R,
-    mut accumulator: A,
-    tx: &UnboundedSender<ChatEvent>,
-) {
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        if let Ok(value) = serde_json::from_str::<Value>(&line) {
-            accumulator.push_json(value, tx);
-        }
-    }
-    accumulator.finish(tx);
+    acc.finish(&tx);
+    drop(tx);
+    futures::executor::block_on(rx.collect())
 }
 
 fn send_error_event(tx: &UnboundedSender<ChatEvent>, error: impl std::fmt::Display) {
@@ -968,15 +992,52 @@ mod tests {
     }
 
     #[test]
-    fn net_pool_runs_dispatched_jobs() {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        dispatch_net_job(Box::new(move || {
-            let _ = done_tx.send(());
-        }))
-        .expect("dispatch onto the net pool");
-        done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("worker ran the job");
+    fn cancelling_stream_disconnects_silent_and_streaming_servers() {
+        use std::io::{Read, Write};
+        for started in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let provider = HttpProvider::new(
+                ProviderConfig::for_kind(ProviderKind::LmStudio, "local").with_base_url(base),
+            )
+            .unwrap();
+            let request = ProviderRequest {
+                model: "local".into(),
+                messages: vec![],
+                tools: ToolRegistry::default(),
+                system_prompt_extra: None,
+            };
+            let mut stream = provider.stream_chat(&request);
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0; 4096];
+            assert!(sock.read(&mut buf).unwrap() > 0);
+            if started {
+                use futures::StreamExt;
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").unwrap();
+                assert!(matches!(
+                    futures::executor::block_on(stream.next()),
+                    Some(ChatEvent::TextDelta(_))
+                ));
+            }
+            drop(stream);
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(e) => panic!("connection remained open (started={started}): {e}"),
+                }
+            }
+        }
     }
 
     #[test]

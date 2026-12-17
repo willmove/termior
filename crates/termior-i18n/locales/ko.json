@@ -1,4 +1,10 @@
 {
+  "composer.next_shell": "다음 작업 셸",
+  "git.no_search_hits": "일치하는 커밋 없음",
+  "editor.compare": "비교",
+  "editor.merge": "편집기에 병합",
+  "editor.compare_clean": "Preview (− editor, + disk). Merge without saving?",
+  "editor.compare_overlap": "Overlapping edits (− editor, + disk). Keep a copy with Save As.",
   "action.open_in_browser": "브라우저에서 열기",
   "action.save": "저장",
   "action.send": "보내기",

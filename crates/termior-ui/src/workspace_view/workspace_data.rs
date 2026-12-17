@@ -306,7 +306,7 @@ impl WorkspaceView {
             for pane in tab.panes.values() {
                 if let PaneContent::GitHistory(history) = pane {
                     history.update(cx, |history, cx| {
-                        history.has_more = self.vcs_has_more;
+                        history.set_page_more(self.vcs_has_more);
                         history.set_commits(commits.clone(), cx)
                     });
                 }

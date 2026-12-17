@@ -364,6 +364,24 @@ impl EditorBuffer {
         self.saved_id = saved.state_id;
     }
 
+    /// Compare snapshots off the UI thread. A change touching the same
+    /// original lines on both sides needs a manual decision.
+    pub fn baseline_snapshot(&self) -> Option<Rope> {
+        self.baseline.clone()
+    }
+
+    pub fn merge_disk(&mut self, disk: String, merged: &str) -> Result<(), EditError> {
+        self.replace(0..self.len_chars(), merged)?;
+        self.baseline = Some(Rope::from_str(&disk));
+        // An undo from the merge must never appear saved against the old base.
+        self.saved_id = if disk == merged {
+            self.state_id
+        } else {
+            u64::MAX
+        };
+        Ok(())
+    }
+
     pub fn is_large(&self) -> bool {
         self.baseline
             .as_ref()
@@ -477,6 +495,57 @@ impl EditorBuffer {
         }
         Ok(())
     }
+}
+
+/// Unified comparison plus an optional clean three-way line merge.
+pub fn compare_document(base: &str, local: &str, disk: &str) -> (String, Option<String>) {
+    use similar::{ChangeTag, TextDiff};
+    let diff = |a, b| {
+        TextDiff::configure()
+            .timeout(std::time::Duration::from_millis(300))
+            .diff_lines(a, b)
+    };
+    let mut preview = String::new();
+    for change in diff(local, disk)
+        .iter_all_changes()
+        .filter(|c| c.tag() != ChangeTag::Equal)
+        .take(80)
+    {
+        preview.push(if change.tag() == ChangeTag::Delete {
+            '-'
+        } else {
+            '+'
+        });
+        preview.extend(change.value().trim_end().chars().take(140));
+        preview.push('\n');
+    }
+    let lines = |s: &str| {
+        s.split_inclusive('\n')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut original = lines(base);
+    let mut edits = vec![];
+    for text in [local, disk] {
+        let modified = lines(text);
+        for op in diff(base, text).ops() {
+            if op.tag() != similar::DiffTag::Equal {
+                edits.push((op.old_range(), modified[op.new_range()].to_vec()));
+            }
+        }
+    }
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    edits.dedup();
+    for pair in edits.windows(2) {
+        let (a, b) = (&pair[0].0, &pair[1].0);
+        if a.end > b.start || a.start == b.start {
+            return (preview, None);
+        }
+    }
+    for (range, replacement) in edits.into_iter().rev() {
+        original.splice(range, replacement);
+    }
+    (preview, Some(original.concat()))
 }
 
 #[cfg(test)]
@@ -639,4 +708,26 @@ mod tests {
         assert_eq!(edits[0].new_end_position, TextPoint { row: 2, column: 0 });
         assert_eq!(edits[1].start_position, TextPoint { row: 2, column: 0 });
     }
+}
+
+#[test]
+fn merge_respects_unicode_overlap_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge.txt");
+    let base = "一\n二\n三\n";
+    let disk = "一\n二\n外部\n";
+    std::fs::write(&path, base).unwrap();
+    let mut e = EditorBuffer::open(&path).unwrap();
+    e.replace(0..1, "我的").unwrap();
+    assert!(compare_document(base, &e.text(), "他们\n二\n三\n")
+        .1
+        .is_none());
+    let (_, result) = compare_document(base, &e.text(), disk);
+    std::fs::write(&path, disk).unwrap();
+    e.merge_disk(disk.into(), &result.unwrap()).unwrap();
+    assert_eq!(e.text(), "我的\n二\n外部\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), disk);
+    e.save().unwrap();
+    assert!(e.undo());
+    assert!(e.is_dirty());
 }

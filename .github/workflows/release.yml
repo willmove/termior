@@ -207,10 +207,11 @@ jobs:
           sudo apt-get update
           # Install the DEB to resolve the same runtime dependencies a user
           # gets, including libxkbcommon-x11 on minimal ARM64 runner images.
-          sudo apt-get install -y "./dist/$package.deb" xvfb xauth mesa-vulkan-drivers \
+          sudo apt-get install -y "./dist/$package.deb" xvfb xauth openbox mesa-vulkan-drivers \
             libegl1 libgl1-mesa-dri libx11-xcb1 fonts-dejavu-core rpm rpm2cpio cpio
           cmp /usr/bin/termior "$tarball/bin/termior"
-          xvfb-run -a -s "-screen 0 1920x1080x24" python scripts/verify-upgrade.py "$tarball"
+          env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1920x1080x24" \
+            bash -ec 'openbox & exec python scripts/verify-upgrade.py --prove-rollback "$1"' _ "$tarball"
           python packaging/verify-release-assets.py "$tarball" "$tarball" "$tarball/bin/termior"
           deb="$review_dir/deb"
           python packaging/verify-release-assets.py "$deb" "$deb/usr/share/doc/termior" "$deb/usr/bin/termior"
@@ -244,7 +245,7 @@ jobs:
           trap 'hdiutil detach "$review_dir/mount" >/dev/null 2>&1 || true; rm -rf "$review_dir"' EXIT
           tar -xzf "dist/$package.tar.gz" -C "$review_dir"
           bundle="$review_dir/$package/Termior.app"
-          python scripts/verify-upgrade.py "$review_dir/$package"
+          python scripts/verify-upgrade.py --prove-rollback "$review_dir/$package"
           python packaging/verify-release-assets.py "$bundle" "$bundle/Contents/Resources" "$bundle/Contents/MacOS/termior"
           if ! hdiutil attach -nobrowse -readonly -mountpoint "$review_dir/mount" "dist/$package.dmg"; then
             diskutil image attach --readOnly --nobrowse --mountPoint "$review_dir/mount" "dist/$package.dmg"
@@ -273,7 +274,7 @@ jobs:
             if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog }
             throw "Installer exited with code $($setup.ExitCode)"
           }
-          python scripts/verify-upgrade.py $installDir --previous (Join-Path $archiveDir $package)
+          python scripts/verify-upgrade.py --prove-rollback $installDir --previous (Join-Path $archiveDir $package)
           if ($LASTEXITCODE -ne 0) { throw "Portable to installed package check failed" }
           foreach ($packageDir in @((Join-Path $archiveDir $package), $installDir)) {
             python packaging/verify-release-assets.py $packageDir $packageDir (Join-Path $packageDir "termior.exe")

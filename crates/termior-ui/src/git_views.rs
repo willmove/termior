@@ -246,6 +246,15 @@ pub struct GitHistoryView {
     selected: Option<String>,
     files: Vec<String>,
     query: String,
+    repository: Option<(
+        std::path::PathBuf,
+        termior_security::workspace::WorkspaceAuthRegistry,
+    )>,
+    generation: u64,
+    search_limit: usize,
+    page: Option<(Vec<CommitInfo>, bool)>,
+    searching: bool,
+    search_error: Option<String>,
     filter: Option<Entity<InputState>>,
     matching: Rc<Vec<usize>>,
     sizes: Rc<Vec<gpui::Size<gpui::Pixels>>>,
@@ -261,6 +270,12 @@ impl GitHistoryView {
             commits,
             files,
             query: String::new(),
+            repository: None,
+            generation: 0,
+            search_limit: 100,
+            page: None,
+            searching: false,
+            search_error: None,
             has_more: false,
             filter: None,
             matching: Rc::default(),
@@ -270,6 +285,82 @@ impl GitHistoryView {
         };
         view.refilter();
         view
+    }
+
+    pub(crate) fn bind_repository(
+        &mut self,
+        root: std::path::PathBuf,
+        auth: termior_security::workspace::WorkspaceAuthRegistry,
+    ) {
+        self.repository = Some((root, auth));
+    }
+
+    fn search_all(&mut self, more: bool, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.search_error = None;
+        self.searching = false;
+        let Some((root, auth)) = self.repository.clone() else {
+            self.refilter();
+            return;
+        };
+        if self.query.is_empty() {
+            if let Some((commits, has_more)) = self.page.take() {
+                self.has_more = has_more;
+                self.set_commits(commits, cx);
+            }
+            return;
+        }
+        if self.page.is_none() {
+            self.page = Some((std::mem::take(&mut self.commits), self.has_more));
+        }
+        self.search_limit = if more {
+            self.search_limit.saturating_add(100)
+        } else {
+            100
+        };
+        let limit = self.search_limit;
+        let query = self.query.clone();
+        self.searching = true;
+        self.has_more = false;
+        if !more {
+            self.replace_rows(vec![], cx);
+        }
+        cx.notify();
+        cx.spawn(async move |history, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            if history
+                .read_with(cx, |v, _| v.generation != generation)
+                .unwrap_or(true)
+            {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    termior_vcs::GitRepository::open(&root, &auth)
+                        .and_then(|repo| repo.history(limit + 1, Some(&query)))
+                })
+                .await;
+            let _ = history.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.searching = false;
+                match result {
+                    Ok(mut commits) => {
+                        view.has_more = commits.len() > limit;
+                        commits.truncate(limit);
+                        view.replace_rows(commits, cx);
+                    }
+                    Err(err) => view.search_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refilter(&mut self) {
@@ -291,6 +382,9 @@ impl GitHistoryView {
     }
 
     pub fn set_commit_files(&mut self, commit: String, files: Vec<String>, cx: &mut Context<Self>) {
+        if self.selected.as_deref() != Some(&commit) {
+            return;
+        }
         self.selected = Some(commit);
         self.files = files;
         cx.notify();
@@ -299,6 +393,21 @@ impl GitHistoryView {
     /// Replace the commit list after a background VCS refresh. Keep the current
     /// selection when it still exists; otherwise select the newest commit.
     pub fn set_commits(&mut self, commits: Vec<CommitInfo>, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.page {
+            page.0 = commits;
+            return;
+        }
+        self.replace_rows(commits, cx);
+    }
+
+    pub(crate) fn set_page_more(&mut self, more: bool) {
+        if let Some(page) = &mut self.page {
+            page.1 = more;
+        } else {
+            self.has_more = more;
+        }
+    }
+    fn replace_rows(&mut self, commits: Vec<CommitInfo>, cx: &mut Context<Self>) {
         let keep = self
             .selected
             .as_ref()
@@ -330,7 +439,7 @@ impl GitHistoryView {
         cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = filter.read(cx).value().to_string();
-                this.refilter();
+                this.search_all(false, cx);
                 this.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                 cx.notify();
             }
@@ -474,12 +583,27 @@ impl gpui::Render for GitHistoryView {
                                 .aria_label(tf!("git.search_history_prompt", "query" => "")),
                         ),
                     )
+                    .when(self.searching, |el| el.child("…"))
+                    .when_some(self.search_error.clone(), |el, e| {
+                        el.child(div().max_w(px(220.)).truncate().child(e))
+                    })
+                    .when(
+                        !self.searching
+                            && self.search_error.is_none()
+                            && !self.query.is_empty()
+                            && self.matching.is_empty(),
+                        |el| el.child(t!("git.no_search_hits")),
+                    )
                     .when(self.has_more, |el| {
                         el.child(
                             ui::button("history-more", t!("git.load_more"), ButtonKind::Subtle, &p)
-                                .on_click(
-                                    cx.listener(|_, _, _, cx| cx.emit(GitHistoryAction::LoadMore)),
-                                ),
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    if v.query.is_empty() {
+                                        cx.emit(GitHistoryAction::LoadMore)
+                                    } else {
+                                        v.search_all(true, cx)
+                                    }
+                                })),
                         )
                     }),
             )

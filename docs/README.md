@@ -27,6 +27,8 @@
 
 ## 过程记录 `process/`
 
+- [桌面可靠性、双 WSL 与升级复验](process/acceptance-2026-12-17.md)
+
 仍在使用的 runbook、路线和阶段验收：
 
 - [桌面启动复测](process/desktop-startup-2026-12-16.md)记录首帧、Shell 与终端响应，以及慢配置和外部会话恢复的影响。

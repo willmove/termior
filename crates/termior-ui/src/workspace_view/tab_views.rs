@@ -603,6 +603,10 @@ impl WorkspaceView {
         let first_commit = commits.first().map(|commit| commit.id.clone());
         let entity = cx.new(|cx| {
             let mut view = GitHistoryView::new(commits, Vec::new(), cx);
+            view.bind_repository(
+                self.model.active_project_dir().to_owned(),
+                self.workspace_auth.clone(),
+            );
             view.has_more = self.vcs_has_more;
             view
         });

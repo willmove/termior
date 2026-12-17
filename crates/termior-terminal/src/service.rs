@@ -175,7 +175,7 @@ impl TerminalService for LocalTerminalService {
         if request.interactive {
             return self.create_pty(request);
         }
-        let mut command = shell_command(&request);
+        let mut command = shell_command(&request)?;
         command
             .current_dir(&request.cwd)
             .stdout(Stdio::piped())
@@ -385,6 +385,7 @@ impl LocalTerminalService {
         let mut auth = WorkspaceAuthRegistry::new();
         auth.authorize(&request.project_dir);
         let mut bridge = TerminalBridge::spawn(&PtySessionConfig {
+            wsl_distribution: wsl_target(&request)?.map(|(d, _)| d),
             shell_program: Some(request.shell.clone()),
             shell_integration: true,
             rows: request.rows,
@@ -482,7 +483,37 @@ fn validate_scope(request: &CommandCreate) -> Result<(), TerminalServiceError> {
     Ok(())
 }
 
-fn shell_command(request: &CommandCreate) -> Command {
+fn wsl_target(request: &CommandCreate) -> Result<Option<(String, String)>, TerminalServiceError> {
+    if !request.environment_id.starts_with("wsl-") {
+        return Ok(None);
+    }
+    use termior_terminal_core::shell_integration::wsl_project;
+    let error =
+        || TerminalServiceError::Io("WSL task requires the pinned distribution and project".into());
+    let (distribution, _) =
+        wsl_project(std::path::Path::new(&request.project_dir)).ok_or_else(error)?;
+    let target = wsl_project(std::path::Path::new(&request.cwd)).ok_or_else(error)?;
+    if !cfg!(windows) || !target.0.eq_ignore_ascii_case(&distribution) || request.shell != "bash" {
+        return Err(error());
+    }
+    Ok(Some(target))
+}
+
+fn shell_command(request: &CommandCreate) -> Result<Command, TerminalServiceError> {
+    if let Some((name, path)) = wsl_target(request)? {
+        let mut command = Command::new("wsl.exe");
+        command.args([
+            "-d",
+            &name,
+            "--cd",
+            &path,
+            "--exec",
+            "bash",
+            "-c",
+            &request.command,
+        ]);
+        return Ok(command);
+    }
     let mut command = Command::new(&request.shell);
     #[cfg(windows)]
     {
@@ -496,7 +527,7 @@ fn shell_command(request: &CommandCreate) -> Command {
     #[cfg(not(windows))]
     command.arg("-lc");
     command.arg(&request.command);
-    command
+    Ok(command)
 }
 
 fn spawn_reader(

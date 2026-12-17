@@ -1,7 +1,7 @@
 # Launch an isolated GPUI desktop, exercise the main window and child
 # settings window, and export the platform-rendered scenes as PNG files.
 # Run with PowerShell 7 from a Visual Studio Developer shell.
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$LongLine)
 $ErrorActionPreference = "Stop"
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Push-Location -LiteralPath $root
@@ -18,6 +18,7 @@ try {
     @{language='zh-CN'; appearance='dark'; automatic_updates=$false} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $profileDir 'Termior-settings.json') -Encoding utf8NoBOM
     $line = "pub fn value() -> usize { 123456789 } // payload" + [Environment]::NewLine
+    if ($LongLine) { $line = "x" * 65536 + [Environment]::NewLine }
     [IO.File]::WriteAllText((Join-Path $project 'demo.rs'), $line * [math]::Ceiling(5MB / $line.Length))
     Set-Content -LiteralPath (Join-Path $project 'README.md') -Value '# 示例项目' -Encoding utf8NoBOM
     git -C $project init -q -b main

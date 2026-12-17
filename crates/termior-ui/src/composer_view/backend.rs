@@ -134,6 +134,12 @@ impl ComposerView {
         let execution = self.orchestrator.take_execution_root(&self.workspace_root);
         let profile = if execution.worktree.is_some() {
             EnvironmentProfile::Worktree
+        } else if let Some((distribution, _)) =
+            termior_terminal_core::shell_integration::wsl_project(&execution.root).filter(|_| {
+                cfg!(windows) && self.orchestrator.wsl_next.as_ref() == Some(&execution.root)
+            })
+        {
+            EnvironmentProfile::Wsl { distribution }
         } else {
             EnvironmentProfile::Direct
         };
@@ -427,6 +433,9 @@ impl ComposerView {
         .with_history(history_before)
         .with_system_prompt(prompt)
         .with_model(runtime.config.model.clone());
+        if matches!(environment_pin.profile, EnvironmentProfile::Wsl { .. }) {
+            self.orchestrator.wsl_next = None;
+        }
         let task = match task.with_pinned_environment(environment_pin) {
             Ok(task) => task,
             Err(error) => {

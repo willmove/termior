@@ -1,4 +1,10 @@
 {
+  "composer.next_shell": "下一個任務的命令環境",
+  "git.no_search_hits": "沒有相符的提交",
+  "editor.compare": "比較變更",
+  "editor.merge": "合併至編輯器",
+  "editor.compare_clean": "差異預覽（− 編輯器，+ 磁碟）。合併後需另行儲存。",
+  "editor.compare_overlap": "同一位置有衝突，請另存副本。",
   "action.open_in_browser": "在瀏覽器中開啟",
   "action.save": "儲存",
   "action.send": "傳送",

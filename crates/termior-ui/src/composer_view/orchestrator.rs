@@ -335,6 +335,7 @@ pub(super) struct ComposerOrchestrator {
     pub(super) external_session: Option<Arc<Mutex<ManagedAgentSession>>>,
     pub(super) active_runtime: Option<AgentRuntime>,
     pub(super) task_project_override: Option<PathBuf>,
+    pub(super) wsl_next: Option<PathBuf>,
     pub(super) bound_worktree: Option<WorktreeEnvironment>,
     /// Environment pinned for the active or most recent task. Backend switches do not edit it.
     pub(super) pinned_environment: Option<PinnedEnvironment>,
@@ -363,6 +364,7 @@ impl ComposerOrchestrator {
             external_session: None,
             active_runtime: None,
             task_project_override: None,
+            wsl_next: None,
             bound_worktree: None,
             pinned_environment: None,
             pending_git_review: None,

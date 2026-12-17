@@ -369,14 +369,20 @@ impl GitRepository {
             return Ok(Vec::new());
         }
         walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
-        let query = query.unwrap_or_default().to_ascii_lowercase();
+        let query = query.unwrap_or_default().to_lowercase();
         let mut commits = Vec::new();
         for oid in walk {
             let oid = oid?;
             let commit = self.repo.find_commit(oid)?;
             let summary = commit.summary()?.unwrap_or_default().to_owned();
             if !query.is_empty()
-                && !summary.to_ascii_lowercase().contains(&query)
+                && !summary.to_lowercase().contains(&query)
+                && !commit
+                    .author()
+                    .name()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&query)
                 && !oid.to_string().contains(&query)
             {
                 continue;

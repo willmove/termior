@@ -1,4 +1,10 @@
 {
+  "composer.next_shell": "次のタスクのシェル",
+  "git.no_search_hits": "一致するコミットなし",
+  "editor.compare": "比較",
+  "editor.merge": "エディターに統合",
+  "editor.compare_clean": "Preview (− editor, + disk). Merge without saving?",
+  "editor.compare_overlap": "Overlapping edits (− editor, + disk). Keep a copy with Save As.",
   "action.open_in_browser": "ブラウザーで開く",
   "action.save": "保存",
   "action.send": "送信",

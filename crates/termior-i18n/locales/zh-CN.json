@@ -1,4 +1,10 @@
 {
+  "composer.next_shell": "下个任务的命令环境",
+  "git.no_search_hits": "未找到匹配的提交",
+  "editor.compare": "对比修改",
+  "editor.merge": "合并到编辑器",
+  "editor.compare_clean": "差异预览（− 编辑器，+ 磁盘）。合并后可撤销，需另行保存。",
+  "editor.compare_overlap": "同一位置有冲突（− 编辑器，+ 磁盘）。请另存为保留副本。",
   "action.open_in_browser": "在浏览器中打开",
   "action.save": "保存",
   "action.send": "发送",

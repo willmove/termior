@@ -1,4 +1,10 @@
 {
+  "composer.next_shell": "Shell für nächste Aufgabe",
+  "git.no_search_hits": "Keine Treffer",
+  "editor.compare": "Vergleichen",
+  "editor.merge": "Im Editor zusammenführen",
+  "editor.compare_clean": "Preview (− editor, + disk). Merge without saving?",
+  "editor.compare_overlap": "Overlapping edits (− editor, + disk). Keep a copy with Save As.",
   "action.open_in_browser": "Im Browser öffnen",
   "action.save": "Speichern",
   "action.send": "Senden",
