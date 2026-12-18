@@ -40,9 +40,9 @@ In `src/directx_renderer.rs` ordinary windows use a D16 depth attachment.
 GPUI assigns discrete depths to quads. The renderer promotes to D32 before
 drawing more than 32,767 quads and falls back to D32 if D16 is unavailable.
 Consecutive sprite batches at the same depth reuse the viewport.
-The renderer skips clearing the color target only when the opaque pass
-covers it completely with an unclipped, square-cornered solid quad.
-Depth is always cleared. On Windows
+An opaque solid quad covering every pixel with square corners and no
+borders can supply both clear values. The opaque pass then skips that
+background and all earlier quads, preserving the original depth indices. On Windows
 run `cargo test --locked -p gpui-pre-d3d11 --lib` after upgrades.
 
 ## gpui_wgpu (gpui-pre-wgpu 0.3.16)

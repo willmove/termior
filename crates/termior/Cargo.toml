@@ -22,10 +22,9 @@ env_logger = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Same AppKit and Metal bindings as GPUI, for the first window only.
-objc2 = "0.6"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSView", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CATransaction"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]

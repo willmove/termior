@@ -1,9 +1,20 @@
 # Manual diagnostic. The regular Desktop job and its gates remain independent.
-name: Compare macOS startup
+name: Compare desktop startup
 
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Hosted desktop
+        type: choice
+        options:
+          - macos-latest
+          - windows-latest
+        default: macos-latest
+      candidate_first:
+        description: Launch the candidate first on this clean runner
+        type: boolean
+        default: false
       baseline:
         description: Full SHA of a baseline ancestor with NFR phase reporting
         required: true
@@ -16,7 +27,7 @@ permissions:
 
 jobs:
   compare:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.platform }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -38,31 +49,47 @@ jobs:
       - name: Build releases and alternate launch order
         shell: bash
         env:
+          CANDIDATE_FIRST: ${{ inputs.candidate_first }}
           BASELINE: ${{ inputs.baseline }}
           INTERMEDIATE: ${{ inputs.intermediate }}
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$PWD/target"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          temp="$RUNNER_TEMP"
+          python_cmd=python3
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temp="$(cygpath -u "$temp")"
+            suffix=.exe
+            python_cmd=python
+          fi
           cargo build --locked --release -p termior-bench --features run-harness --bin nfr-run
           builds=()
-          for sha in "$BASELINE" "$INTERMEDIATE" "$GITHUB_SHA"; do
+          revisions=("$BASELINE" "$INTERMEDIATE" "$GITHUB_SHA")
+          if [[ "$CANDIDATE_FIRST" == true ]]; then
+            revisions=("$GITHUB_SHA" "$INTERMEDIATE" "$BASELINE")
+          fi
+          for sha in "${revisions[@]}"; do
             if [[ -z "$sha" ]]; then continue; fi
             [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
             git merge-base --is-ancestor "$sha" HEAD
-            src="$RUNNER_TEMP/source-$sha"
+            src="$temp/source-$sha"
             mkdir "$src"
             git archive "$sha" | tar -x -C "$src"
             # Archives carry commit timestamps. Refresh path dependencies to
             # avoid reusing a local crate built for an older source tree.
             find "$src/crates" "$src/vendor" -name '*.rs' -exec touch {} +
             (cd "$src" && cargo build --locked --release -p termior)
-            cp target/release/termior "$src/termior"
-            echo "$sha linked frameworks and libraries"
-            otool -L "$src/termior"
-            builds+=("$src/termior")
+            cp "target/release/termior$suffix" "$src/termior$suffix"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              echo "$sha linked frameworks and libraries"
+              otool -L "$src/termior"
+            fi
+            builds+=("$src/termior$suffix")
           done
-          python3 scripts/compare-desktop-startup.py target/release/nfr-run "${builds[@]}"
+          "$python_cmd" scripts/compare-desktop-startup.py "target/release/nfr-run$suffix" "${builds[@]}"
       - name: Verify Metal pipelines on the same Mac
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail

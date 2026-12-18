@@ -248,7 +248,7 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, quads: &[Quad], clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(&self, quads: &[Quad], clear_color: &[f32; 4], depth_scale: f32) -> Result<usize> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -274,27 +274,33 @@ impl D3D11Renderer {
                 _pad: [0; 2],
             }],
         )?;
+        // Termior: clear to the frontmost full background's actual color
+        // and depth. This also occludes earlier non-quad primitives without
+        // rebasing the shader indices or changing the sprite depth cursor.
+        let viewport = &resources.viewport;
+        let (skip, color, depth) = match opaque_cover(quads, viewport.Width, viewport.Height) {
+            Some((index, color)) => (
+                index + 1,
+                [color.r, color.g, color.b, color.a],
+                quad_depth(index as u32, depth_scale),
+            ),
+            None => (0, *clear_color, 0.0),
+        };
         unsafe {
-            // Termior: the opaque pass overwrites every pixel if an
-            // unclipped background covers the target. Avoid a redundant
-            // full-window color write, particularly on software D3D.
-            let viewport = &resources.viewport;
-            if !opaque_cover(quads, viewport.Width, viewport.Height) {
-                device_context.ClearRenderTargetView(
-                    resources
-                        .render_target_view
-                        .as_ref()
-                        .context("missing render target view")?,
-                    clear_color,
-                );
-            }
+            device_context.ClearRenderTargetView(
+                resources
+                    .render_target_view
+                    .as_ref()
+                    .context("missing render target view")?,
+                &color,
+            );
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
                     .as_ref()
                     .context("missing depth stencil view")?,
                 D3D11_CLEAR_DEPTH.0,
-                0.0,
+                depth,
                 0,
             );
             device_context.OMSetRenderTargets(
@@ -309,7 +315,7 @@ impl D3D11Renderer {
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
-        Ok(())
+        Ok(skip)
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -449,7 +455,7 @@ impl D3D11Renderer {
             }
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(
+        let skip = self.pre_draw(
             &scene.quads,
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -465,14 +471,14 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if skip < scene.quads.len() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(skip..scene.quads.len())?;
         }
 
         // pre_draw has already set the full depth range. Consecutive sprite
@@ -640,7 +646,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: std::ops::Range<usize>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -649,7 +655,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads.start as u32..quads.end as u32,
         )
     }
 
@@ -1379,22 +1385,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
-    /// rectangles.
+    /// Draw the visible suffix back from its last index. The vertex shader
+    /// drops all but opaque rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: std::ops::Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quads.end - quads.start;
+        quad_pipeline.ensure_range(quads.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, quads.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1880,17 +1887,26 @@ pub(crate) mod shader_resources {
 
 // Keep this conservative and in sync with is_opaque_rectangle in shaders.hlsl.
 // Root backgrounds occur early. Missing one only costs a normal clear.
-fn opaque_cover(quads: &[Quad], width: f32, height: f32) -> bool {
+fn opaque_cover(quads: &[Quad], width: f32, height: f32) -> Option<(usize, gpui::Rgba)> {
     let covers = |b: &gpui::Bounds<gpui::ScaledPixels>| {
         b.origin.x.0 <= 0.0 && b.origin.y.0 <= 0.0 && b.right().0 >= width && b.bottom().0 >= height
     };
-    quads.iter().take(16).any(|q| {
-        covers(&q.bounds)
-            && covers(&q.content_mask.bounds)
-            && q.corner_radii == Default::default()
-            && q.border_widths == Default::default()
-            && q.background.as_solid().is_some_and(|color| color.a == 1.0)
-    })
+    quads
+        .iter()
+        .take(16)
+        .enumerate()
+        .rev()
+        .find_map(|(index, q)| {
+            let color = q.background.as_solid()?;
+            (color.a == 1.0
+                && color.h >= 0.0
+                && color.h <= 1.0
+                && covers(&q.bounds)
+                && covers(&q.content_mask.bounds)
+                && q.corner_radii == Default::default()
+                && q.border_widths == Default::default())
+            .then(|| (index, color.into()))
+        })
 }
 
 #[cfg(test)]
@@ -1904,9 +1920,14 @@ mod depth_tests {
         quad.bounds.size = size(ScaledPixels(128.), ScaledPixels(64.));
         quad.content_mask.bounds = quad.bounds;
         quad.background = gpui::red().into();
-        let covers = |q| opaque_cover(&[q], 128., 64.);
-        assert!(!opaque_cover(&[], 128., 64.));
+        let covers = |q| opaque_cover(&[q], 128., 64.).is_some();
+        assert!(opaque_cover(&[], 128., 64.).is_none());
         assert!(covers(quad));
+        let mut front = quad;
+        front.background = gpui::blue().into();
+        let (index, color) = opaque_cover(&[quad, front, Quad::default()], 128., 64.).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(color, gpui::Rgba::from(gpui::blue()));
         let mut changed = quad;
         changed.content_mask.bounds.size.height = ScaledPixels(63.);
         assert!(!covers(changed));
