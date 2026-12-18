@@ -94,23 +94,16 @@ jobs:
           $binary = if ($IsWindows) { 'termior.exe' } else { 'termior' }
           $candidate = Join-Path $env:RUNNER_TEMP "source-$env:GITHUB_SHA" $binary
           ./scripts/idle-redraw-smoke.ps1 -Binary $candidate -Seconds 60
-      - name: Verify Metal pipelines on the same Mac
+      - name: Verify focused workspace and split panes on the same Mac
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          # The published GPUI crate references two test fonts from Zed.
-          # Use the exact upstream revision, outside the source checkout.
-          src="$RUNNER_TEMP/source-$GITHUB_SHA"
-          cd "$src"
-          base=https://raw.githubusercontent.com/zed-industries/zed/344bcda06a42124147911e689684d48a8853ef6b
-          regular=assets/fonts/lilex/Lilex-Regular.ttf
-          color=vendor/gpui/test_fonts/GpuiTestColor.ttf
-          curl -fsSL --retry 3 --create-dirs "$base/$regular" -o "$regular"
-          curl -fsSL --retry 3 --create-dirs "$base/crates/gpui/test_fonts/GpuiTestColor.ttf" -o "$color"
-          echo "8a467ad5a1941dc7c9cebaee34e3ed9364a73b48393034e363e4b528bd711d04  $regular" | shasum -a 256 -c -
-          echo "c5586fbea55574ae4accb0edfd7ccc5a59d08fb3919ff80486b36d92bb0c70b9  $color" | shasum -a 256 -c -
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --locked --release -p gpui-pre-apple --lib metal_renderer::tests
+          app="$RUNNER_TEMP/source-$GITHUB_SHA/termior"
+          export TERMIOR_DATA_DIR="$(mktemp -d)"
+          export TERMIOR_WORKSPACE="$(mktemp -d)"
+          ./scripts/ci-smoke.sh TERMIOR_SMOKE_TEST TERMIOR_SMOKE_OK macos-launch -- "$app"
+          ./scripts/ci-smoke.sh TERMIOR_SPLIT_PANE_SMOKE TERMIOR_SPLIT_PANE_SMOKE_OK macos-split -- "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-comparison

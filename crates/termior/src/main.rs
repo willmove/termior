@@ -37,7 +37,7 @@ fn request_interactive_paint(window: &Window, _: &mut App) {
 /// Borrow the view only while the GPUI window is alive. Calling into
 /// AppKit while GPUI still holds an App borrow would re-enter its frame handler.
 #[cfg(target_os = "macos")]
-fn native_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
+fn backing_layer(window: &Window) -> Option<objc2::rc::Retained<objc2_quartz_core::CALayer>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
@@ -45,7 +45,8 @@ fn native_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
     };
     // SAFETY: AppKitWindowHandle points to the live window's NSView. GPUI
     // runs this callback on the main thread. The borrowed view never escapes.
-    Some(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.layer()
 }
 
 #[cfg(target_os = "macos")]
@@ -62,7 +63,7 @@ fn request_interactive_paint(window: &Window, cx: &mut App) {
     cx.spawn(async move |cx| {
         let layer = handle.update(cx, |_, window, _| {
             if window.is_window_active() {
-                native_view(window)?.layer()
+                backing_layer(window)
             } else {
                 None
             }
@@ -197,89 +198,92 @@ fn main() {
         phase("app_init");
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         phase("before_window");
-        let options = termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds));
-        phase("open_requested");
-        let open_result = gpui::open_window(options, cx, move |window, cx| {
-            let system_is_dark = matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            );
-            phase("window_created");
-            let workspace: Entity<WorkspaceView> =
-                cx.new(|cx| WorkspaceView::from_prepared(startup, system_is_dark, cx));
-            phase("workspace_view");
-            workspace.update(cx, |workspace, cx| {
-                #[cfg(target_os = "macos")]
-                if !window.is_window_active() {
-                    // GPUI invalidates the scene when AppKit delivers the first key
-                    // window event, but only expedites subsequent activations.
-                    // Paint that pending focus change after GPUI has applied
-                    // its bounds/active updates, just like a typed PTY echo.
-                    let mut awaiting_focus = true;
-                    cx.observe_window_activation(window, move |_, window, cx| {
-                        if awaiting_focus && window.is_window_active() {
-                            awaiting_focus = false;
-                            phase("initial_focus");
-                            request_interactive_paint(window, cx);
-                        }
-                    })
-                    .detach();
+        let open_result = gpui::open_window(
+            termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds)),
+            cx,
+            move |window, cx| {
+                let system_is_dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                phase("window_created");
+                let workspace: Entity<WorkspaceView> =
+                    cx.new(|cx| WorkspaceView::from_prepared(startup, system_is_dark, cx));
+                phase("workspace_view");
+                workspace.update(cx, |workspace, cx| {
+                    #[cfg(target_os = "macos")]
+                    if !window.is_window_active() {
+                        // GPUI invalidates the scene when AppKit delivers the first key
+                        // window event, but only expedites subsequent activations.
+                        // Paint that pending focus change after GPUI has applied
+                        // its bounds/active updates, just like a typed PTY echo.
+                        let mut awaiting_focus = true;
+                        cx.observe_window_activation(window, move |_, window, cx| {
+                            if awaiting_focus && window.is_window_active() {
+                                awaiting_focus = false;
+                                phase("initial_focus");
+                                request_interactive_paint(window, cx);
+                            }
+                        })
+                        .detach();
+                    }
+                    workspace.restore_or_create_runtime(window, cx);
+                    if let Some((path, position)) = file.clone() {
+                        workspace.open_file_at(path, position, window, cx);
+                    }
+                    workspace.start_background_services(cx);
+                    #[cfg(feature = "visual-smoke")]
+                    if let Some(dir) = std::env::var_os("TERMIOR_VISUAL_SMOKE") {
+                        workspace.visual_smoke(PathBuf::from(dir), window, cx);
+                    }
+                    if markdown_preview_smoke_test {
+                        workspace.start_markdown_preview_smoke(window, cx);
+                    }
+                });
+                let weak = workspace.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |workspace, cx| workspace.close_workspace(window, cx))
+                        .is_err()
+                });
+                phase("runtime_restored");
+                if settings_close_smoke_test {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_settings_close_smoke(cx);
+                    });
+                } else if split_pane_smoke_test {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_split_pane_smoke(window, cx);
+                    });
+                } else if open_settings {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_settings_for_ui_shot(cx);
+                    });
                 }
-                workspace.restore_or_create_runtime(window, cx);
-                if let Some((path, position)) = file.clone() {
-                    workspace.open_file_at(path, position, window, cx);
+                if shell_picker_smoke {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_shell_picker_probe(window, cx);
+                    });
                 }
-                workspace.start_background_services(cx);
-                #[cfg(feature = "visual-smoke")]
-                if let Some(dir) = std::env::var_os("TERMIOR_VISUAL_SMOKE") {
-                    workspace.visual_smoke(PathBuf::from(dir), window, cx);
+                if let Some(secs) = idle_redraw_probe_secs {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_idle_redraw_probe(secs, cx);
+                    });
                 }
-                if markdown_preview_smoke_test {
-                    workspace.start_markdown_preview_smoke(window, cx);
+                if std::env::var_os("TERMIOR_OPEN_SSH_MANAGER").is_some() {
+                    let workspace = workspace.clone();
+                    window.on_next_frame(move |window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| workspace.open_ssh_manager(window, cx));
+                    });
                 }
-            });
-            let weak = workspace.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |workspace, cx| workspace.close_workspace(window, cx))
-                    .is_err()
-            });
-            phase("runtime_restored");
-            if settings_close_smoke_test {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.start_settings_close_smoke(cx);
-                });
-            } else if split_pane_smoke_test {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.start_split_pane_smoke(window, cx);
-                });
-            } else if open_settings {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.open_settings_for_ui_shot(cx);
-                });
-            }
-            if shell_picker_smoke {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.start_shell_picker_probe(window, cx);
-                });
-            }
-            if let Some(secs) = idle_redraw_probe_secs {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.start_idle_redraw_probe(secs, cx);
-                });
-            }
-            if std::env::var_os("TERMIOR_OPEN_SSH_MANAGER").is_some() {
-                let workspace = workspace.clone();
-                window.on_next_frame(move |window, cx| {
-                    workspace.update(cx, |workspace, cx| workspace.open_ssh_manager(window, cx));
-                });
-            }
-            if std::env::var_os("TERMIOR_UI_SHOT_FIND").is_some() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.start_find_bar_shot(window, cx);
-                });
-            }
-            workspace
-        });
+                if std::env::var_os("TERMIOR_UI_SHOT_FIND").is_some() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.start_find_bar_shot(window, cx);
+                    });
+                }
+                workspace
+            },
+        );
         cx.spawn(async move |cx| {
             let (handle, workspace) = open_result.await.unwrap_or_else(|error| {
                 eprintln!("failed to open Termior window: {error}");
@@ -308,7 +312,7 @@ fn main() {
                     window.on_next_frame(move |_, _| phase("first_draw_callback"));
                 }
                 #[cfg(target_os = "macos")]
-                native_view(window)?.layer()
+                backing_layer(window)
             });
             // The initial scene is ready. Let Core Animation drive GPUI's own
             // draw/present callback now, without waiting for the display link
@@ -317,10 +321,6 @@ fn main() {
             if let Ok(Some(layer)) = _layer {
                 present_pending_layer(&layer);
                 phase("layer_displayed");
-                // Submit the initial transaction before the next foreground
-                // task can service an activation or PTY invalidation.
-                objc2_quartz_core::CATransaction::flush();
-                phase("transaction_flushed");
             }
         })
         .detach();

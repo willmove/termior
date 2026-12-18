@@ -442,6 +442,16 @@ impl TerminalView {
                 let _ = this.update(cx, |view, cx| {
                     if !first_byte_seen {
                         first_byte_seen = true;
+                        // A late first prompt missed the synchronous startup
+                        // scene. Present it promptly in the focused pane only.
+                        // Already parsed output is in the initial grid.
+                        #[cfg(target_os = "macos")]
+                        if parsed == 0
+                            && (1..INLINE_PTY_BYTES).contains(&bytes.len())
+                            && view.key_pending.is_none()
+                        {
+                            view.request_focused_paint(cx);
+                        }
                         log::info!(
                             "first PTY bytes received ({} bytes), feeding Term grid",
                             bytes.len()
@@ -748,7 +758,7 @@ impl TerminalView {
     }
 
     // Only typed input can expedite the next small echo. Focus reports,
-    // mouse tracking, bulk paste and autonomous PTY output stay frame-paced.
+    // mouse tracking, bulk paste and streaming output stay frame-paced.
     fn write_key(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write_input(bytes)?;
         #[cfg(any(windows, target_os = "macos"))]
@@ -768,6 +778,11 @@ impl TerminalView {
         if !interactive_echo(sent.elapsed(), len) {
             return;
         }
+        self.request_focused_paint(cx);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn request_focused_paint(&self, cx: &mut Context<Self>) {
         let Some(paint) = cx.try_global::<crate::gpu::InteractivePaint>().map(|h| h.0) else {
             return;
         };

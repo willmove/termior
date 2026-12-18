@@ -6,10 +6,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/termior.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
 
-    // Drop unused transitive frameworks from the executable's load commands.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg-bin=termior=-Wl,-dead_strip_dylibs");
-    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
