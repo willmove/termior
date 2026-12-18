@@ -248,7 +248,7 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(&self, quads: &[Quad], clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -275,13 +275,19 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+            // Termior: the opaque pass overwrites every pixel if an
+            // unclipped background covers the target. Avoid a redundant
+            // full-window color write, particularly on software D3D.
+            let viewport = &resources.viewport;
+            if !opaque_cover(quads, viewport.Width, viewport.Height) {
+                device_context.ClearRenderTargetView(
+                    resources
+                        .render_target_view
+                        .as_ref()
+                        .context("missing render target view")?,
+                    clear_color,
+                );
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -444,6 +450,7 @@ impl D3D11Renderer {
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(
+            &scene.quads,
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
                 _ => [0.0f32; 4],
@@ -1871,9 +1878,55 @@ pub(crate) mod shader_resources {
     }
 }
 
+// Keep this conservative and in sync with is_opaque_rectangle in shaders.hlsl.
+// Root backgrounds occur early. Missing one only costs a normal clear.
+fn opaque_cover(quads: &[Quad], width: f32, height: f32) -> bool {
+    let covers = |b: &gpui::Bounds<gpui::ScaledPixels>| {
+        b.origin.x.0 <= 0.0 && b.origin.y.0 <= 0.0 && b.right().0 >= width && b.bottom().0 >= height
+    };
+    quads.iter().take(16).any(|q| {
+        covers(&q.bounds)
+            && covers(&q.content_mask.bounds)
+            && q.corner_radii == Default::default()
+            && q.border_widths == Default::default()
+            && q.background.as_solid().is_some_and(|color| color.a == 1.0)
+    })
+}
+
 #[cfg(test)]
 mod depth_tests {
     use super::*;
+
+    #[test]
+    fn clear_needed_for_clipped_shaped_or_translucent_backgrounds() {
+        use gpui::{ScaledPixels, size};
+        let mut quad = Quad::default();
+        quad.bounds.size = size(ScaledPixels(128.), ScaledPixels(64.));
+        quad.content_mask.bounds = quad.bounds;
+        quad.background = gpui::red().into();
+        let covers = |q| opaque_cover(&[q], 128., 64.);
+        assert!(!opaque_cover(&[], 128., 64.));
+        assert!(covers(quad));
+        let mut changed = quad;
+        changed.content_mask.bounds.size.height = ScaledPixels(63.);
+        assert!(!covers(changed));
+        changed = quad;
+        changed.bounds.origin.x = ScaledPixels(0.25);
+        assert!(!covers(changed));
+        changed = quad;
+        changed.corner_radii.top_left = ScaledPixels(1.);
+        assert!(!covers(changed));
+        changed = quad;
+        changed.border_widths.right = ScaledPixels(1.);
+        assert!(!covers(changed));
+        changed = quad;
+        changed.background = gpui::Hsla {
+            a: 0.99,
+            ..gpui::red()
+        }
+        .into();
+        assert!(!covers(changed));
+    }
 
     #[test]
     fn compact_depth_preserves_order_including_clear_and_trailing_sprites() {

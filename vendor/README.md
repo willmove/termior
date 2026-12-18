@@ -5,6 +5,27 @@ The patched crates are crates.io sources with their published version,
 licenses, normalized Cargo manifest and original source. The workspace lockfile
 pins their dependencies. Termior changes are marked in the Rust files.
 
+## gpui_apple (gpui-pre-apple 0.3.16)
+
+The published crate has SHA-256
+`6e1d3d68f8d9ce1558d054012c8585c586a210e27d8b2049fccdcc821cf9db5a`.
+The nested GPUI sources are upstream inputs for cbindgen. They must match
+the Metal shader bindings. Whitespace is normalized in `shaders.metal`.
+
+The manifest and build script allow runtime shader generation on cross-check
+hosts. Native macOS release builds also try the Xcode Metal compiler and
+linker. If the toolchain is absent or the device rejects the compiled library,
+the original source path remains available. In `src/metal_renderer.rs`,
+shadows, underlines, color sprites, surfaces, native views and the CoreVideo
+texture cache are prepared on first use before creating the command encoder.
+Each renderer retains its own library and states, including after resizing.
+
+The manual macOS comparison workflow checks Metal rendering and deferred
+creation on the test Mac. The upstream test module requires the pinned
+Lilex and GPUI test fonts listed in that workflow. Run
+`cargo test --locked --release -p gpui-pre-apple --lib metal_renderer::tests`
+with those fixtures present.
+
 ## gpui_d3d11 (gpui-pre-d3d11 0.3.16)
 
 The published crate has SHA-256
@@ -18,7 +39,10 @@ unchanged.
 In `src/directx_renderer.rs` ordinary windows use a D16 depth attachment.
 GPUI assigns discrete depths to quads. The renderer promotes to D32 before
 drawing more than 32,767 quads and falls back to D32 if D16 is unavailable.
-Consecutive sprite batches at the same depth reuse the viewport. On Windows
+Consecutive sprite batches at the same depth reuse the viewport.
+The renderer skips clearing the color target only when the opaque pass
+covers it completely with an unclipped, square-cornered solid quad.
+Depth is always cleared. On Windows
 run `cargo test --locked -p gpui-pre-d3d11 --lib` after upgrades.
 
 ## gpui_wgpu (gpui-pre-wgpu 0.3.16)
@@ -59,6 +83,10 @@ In src/gles/egl.rs, prefer an OpenGL 4.5 context for storage-buffer shaders,
 then fall back to upstream OpenGL 3.3 and GLES. If an XCB display is used
 and EGL exposes only the X11 platform, use the default X11 display for
 that window before considering a surfaceless display.
+
+In `src/gles/device.rs` and `src/gles/adapter.rs` detach the shader stages
+after linking so their deletion can take effect while the linked programs
+remain cached. Check a fresh Mesa shader cache and a populated cache.
 
 At each upgrade check both the Mesa llvmpipe X11 and hardware Vulkan paths.
 Keep the platform patches only while the upstream behavior needs them.

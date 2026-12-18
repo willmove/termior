@@ -526,15 +526,20 @@ impl super::Device {
         }
         unsafe { gl.link_program(program) };
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
-
         log::debug!("\tLinked program {program:?}");
 
         let linked_ok = unsafe { gl.get_program_link_status(program) };
         let msg = unsafe { gl.get_program_info_log(program) };
+        // Termior: deleting an attached shader merely flags it for deletion.
+        // The linked executable no longer needs the compiler's stage objects.
+        for shader in shaders_to_delete {
+            unsafe {
+                gl.detach_shader(program, shader);
+                gl.delete_shader(shader);
+            }
+        }
         if !linked_ok {
+            unsafe { gl.delete_program(program) };
             return Err(crate::PipelineError::Linkage(has_stages, msg));
         }
         if !msg.is_empty() {

@@ -1057,14 +1057,21 @@ impl super::Adapter {
         if !msg.is_empty() {
             log::error!("Shader link error: {msg}");
         }
+        // Termior: release linked stages even when the clear program lives
+        // for the entire lifetime of the adapter.
+        for shader in [vertex, fragment] {
+            unsafe {
+                gl.detach_shader(program, shader);
+                gl.delete_shader(shader);
+            }
+        }
         if !linked_ok {
+            unsafe { gl.delete_program(program) };
             return None;
         }
 
         let color_uniform_location = unsafe { gl.get_uniform_location(program, "color") }
             .expect("Could not find color uniform in shader clear shader");
-        unsafe { gl.delete_shader(vertex) };
-        unsafe { gl.delete_shader(fragment) };
 
         Some(ShaderClearProgram {
             program,

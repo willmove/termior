@@ -174,6 +174,7 @@ fn main() {
         let (file, startup) = load_workspace();
         move || (file, startup.begin())
     };
+    phase("platform_start");
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
         let (file, (startup, hand_off_terminal)) = prepared();
         phase("event_loop");
@@ -197,6 +198,11 @@ fn main() {
         phase("app_init");
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         phase("before_window");
+        // AppKit has finished launching. Request activation while Metal
+        // and the first NSWindow are prepared, before makeKeyAndOrderFront.
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
+        phase("open_requested");
         let open_result = gpui::open_window(
             termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds)),
             cx,
@@ -273,6 +279,7 @@ fn main() {
                 std::process::exit(1);
             });
             phase("window_ready");
+            #[cfg(not(target_os = "macos"))]
             cx.update(|cx| cx.activate(true));
             // GPUI Kit mounts the Root asynchronously. Register frame probes
             // after the platform window is ready to request presentations.
@@ -284,7 +291,7 @@ fn main() {
                 {
                     schedule_smoke_exit(window);
                 } else if nfr_measure {
-                    schedule_nfr_measurement(window, workspace, nfr_echo_samples);
+                    schedule_nfr_measurement(window, workspace, nfr_echo_samples, process_start);
                 }
                 // App::open_window_sync has already drawn the initial scene.
                 // On macOS displayIfNeeded presents it, and GPUI redraws if
@@ -343,6 +350,7 @@ fn schedule_nfr_measurement(
     window: &mut Window,
     workspace: Entity<WorkspaceView>,
     echo_samples: Option<usize>,
+    process_start: std::time::Instant,
 ) {
     if termior_ui::nfr::bulk_enabled() {
         fn refresh(window: &mut Window, _: &mut App) {
@@ -357,7 +365,7 @@ fn schedule_nfr_measurement(
         });
         return;
     }
-    let state = std::rc::Rc::new(std::cell::RefCell::new(NfrFrameState::start()));
+    let state = std::rc::Rc::new(std::cell::RefCell::new(NfrFrameState::start(process_start)));
     nfr_next_frame(window, state, workspace, echo_samples);
 }
 
@@ -424,6 +432,7 @@ enum NfrPhase {
 }
 
 struct NfrFrameState {
+    process_start: std::time::Instant,
     phase: NfrPhase,
     intervals_ms: Vec<f64>,
     window_fps: Vec<f64>,
@@ -437,8 +446,9 @@ enum NfrAction {
 }
 
 impl NfrFrameState {
-    fn start() -> Self {
+    fn start(process_start: std::time::Instant) -> Self {
         Self {
+            process_start,
             phase: NfrPhase::AwaitFirstDraw,
             intervals_ms: Vec::new(),
             window_fps: Vec::new(),
@@ -459,6 +469,14 @@ impl NfrFrameState {
             }
             NfrPhase::AwaitFirstPresent => {
                 termior_ui::nfr::emit("TERMIOR_NFR_FIRST_FRAME");
+                // Paired with the external spawn-to-marker measurement. Keep
+                // diagnostic output after the original presentation marker.
+                termior_ui::nfr::emit(&format!(
+                    "TERMIOR_NFR_PHASE present_confirmed={:.1}",
+                    now.saturating_duration_since(self.process_start)
+                        .as_secs_f64()
+                        * 1000.0
+                ));
                 self.phase = NfrPhase::Warmup {
                     start: now,
                     shell_ready_at: shell_ready.then_some(now),
@@ -699,7 +717,7 @@ mod tests {
     #[test]
     fn nfr_first_frame_waits_for_present_and_sampling_forces_redraw() {
         use std::time::{Duration, Instant};
-        let mut state = NfrFrameState::start();
+        let mut state = NfrFrameState::start(std::time::Instant::now());
         let t0 = Instant::now();
         // 第一次回调：首帧还没 draw，不打点也不强制重绘。
         assert_eq!(
@@ -744,7 +762,7 @@ mod tests {
     #[test]
     fn nfr_warmup_waits_for_shell_output_to_settle() {
         let t0 = std::time::Instant::now();
-        let mut state = NfrFrameState::start();
+        let mut state = NfrFrameState::start(std::time::Instant::now());
         let sampling_at = drive_until_sampling(&mut state, t0);
         let warmup = sampling_at.duration_since(t0).as_secs_f64();
         assert!(
@@ -761,7 +779,7 @@ mod tests {
     fn nfr_warmup_is_capped_without_shell_output() {
         use std::time::Duration;
         let t0 = std::time::Instant::now();
-        let mut state = NfrFrameState::start();
+        let mut state = NfrFrameState::start(std::time::Instant::now());
         state.on_frame(t0, true, false);
         state.on_frame(t0, true, false);
         let mut now = t0;
@@ -780,7 +798,7 @@ mod tests {
     fn nfr_fps_is_median_of_windows_so_one_stall_does_not_fail_the_gate() {
         use std::time::Duration;
         let t0 = std::time::Instant::now();
-        let mut state = NfrFrameState::start();
+        let mut state = NfrFrameState::start(std::time::Instant::now());
         let mut now = drive_until_sampling(&mut state, t0);
         let mut frame = 0;
         let mut action = NfrAction::Continue { redraw: true };
@@ -812,7 +830,7 @@ mod tests {
     fn nfr_uniform_slowdown_still_lowers_median_fps() {
         use std::time::Duration;
         let t0 = std::time::Instant::now();
-        let mut state = NfrFrameState::start();
+        let mut state = NfrFrameState::start(std::time::Instant::now());
         let mut now = drive_until_sampling(&mut state, t0);
         let mut action = NfrAction::Continue { redraw: true };
         while action != NfrAction::Done {
