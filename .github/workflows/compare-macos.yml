@@ -88,6 +88,12 @@ jobs:
             builds+=("$src/termior$suffix")
           done
           "$python_cmd" scripts/compare-desktop-startup.py "target/release/nfr-run$suffix" "${builds[@]}"
+      - name: Verify the visible window settles without idle redraws
+        shell: pwsh
+        run: |
+          $binary = if ($IsWindows) { 'termior.exe' } else { 'termior' }
+          $candidate = Join-Path $env:RUNNER_TEMP "source-$env:GITHUB_SHA" $binary
+          ./scripts/idle-redraw-smoke.ps1 -Binary $candidate -Seconds 60
       - name: Verify Metal pipelines on the same Mac
         if: runner.os == 'macOS'
         shell: bash

@@ -48,18 +48,6 @@ fn native_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
     Some(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
 }
 
-/// Show the initial window with its first scene ready. Order it outside GPUI's
-/// App borrow because AppKit can synchronously call back into the frame handler.
-#[cfg(target_os = "macos")]
-fn show_initial_window(window: &objc2_app_kit::NSWindow) {
-    use objc2_app_kit::NSWindowAnimationBehavior;
-
-    let behavior = window.animationBehavior();
-    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
-    window.makeKeyAndOrderFront(None);
-    window.setAnimationBehavior(behavior);
-}
-
 #[cfg(target_os = "macos")]
 fn present_pending_layer(layer: &objc2_quartz_core::CALayer) {
     layer.setNeedsDisplay();
@@ -210,13 +198,6 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         phase("before_window");
         let options = termior_ui::app_identity::main_window_options(WindowBounds::Windowed(bounds));
-        // GPUI still builds and draws the root synchronously while hidden.
-        // Avoid ordering an empty NSWindow in front during that work.
-        #[cfg(target_os = "macos")]
-        let options = gpui::WindowOptions {
-            show: false,
-            ..options
-        };
         phase("open_requested");
         let open_result = gpui::open_window(options, cx, move |window, cx| {
             let system_is_dark = matches!(
@@ -228,6 +209,22 @@ fn main() {
                 cx.new(|cx| WorkspaceView::from_prepared(startup, system_is_dark, cx));
             phase("workspace_view");
             workspace.update(cx, |workspace, cx| {
+                #[cfg(target_os = "macos")]
+                if !window.is_window_active() {
+                    // GPUI invalidates the scene when AppKit delivers the first key
+                    // window event, but only expedites subsequent activations.
+                    // Paint that pending focus change after GPUI has applied
+                    // its bounds/active updates, just like a typed PTY echo.
+                    let mut awaiting_focus = true;
+                    cx.observe_window_activation(window, move |_, window, cx| {
+                        if awaiting_focus && window.is_window_active() {
+                            awaiting_focus = false;
+                            phase("initial_focus");
+                            request_interactive_paint(window, cx);
+                        }
+                    })
+                    .detach();
+                }
                 workspace.restore_or_create_runtime(window, cx);
                 if let Some((path, position)) = file.clone() {
                     workspace.open_file_at(path, position, window, cx);
@@ -292,7 +289,7 @@ fn main() {
             cx.update(|cx| cx.activate(true));
             // GPUI Kit mounts the Root asynchronously. Register frame probes
             // after the platform window is ready to request presentations.
-            let _native = handle.update(cx, |_, window, _| {
+            let _layer = handle.update(cx, |_, window, _| {
                 if smoke_test
                     && !markdown_preview_smoke_test
                     && !settings_close_smoke_test
@@ -311,32 +308,19 @@ fn main() {
                     window.on_next_frame(move |_, _| phase("first_draw_callback"));
                 }
                 #[cfg(target_os = "macos")]
-                {
-                    let view = native_view(window);
-                    let native = view.and_then(|v| v.window());
-                    if native.is_none() {
-                        window.activate_window();
-                    }
-                    (native, view.and_then(|v| v.layer()))
-                }
+                native_view(window)?.layer()
             });
             // The initial scene is ready. Let Core Animation drive GPUI's own
             // draw/present callback now, without waiting for the display link
             // to start. GPUI also schedules a frame for pending presentation.
             #[cfg(target_os = "macos")]
-            if let Ok((native, layer)) = _native {
-                if let Some(native) = native {
-                    show_initial_window(&native);
-                    phase("window_ordered");
-                }
-                if let Some(layer) = layer {
-                    present_pending_layer(&layer);
-                    phase("layer_displayed");
-                    // Submit the initial implicit transaction now. Do not wait
-                    // for unrelated launch work to yield to the run loop.
-                    objc2_quartz_core::CATransaction::flush();
-                    phase("transaction_flushed");
-                }
+            if let Ok(Some(layer)) = _layer {
+                present_pending_layer(&layer);
+                phase("layer_displayed");
+                // Submit the initial transaction before the next foreground
+                // task can service an activation or PTY invalidation.
+                objc2_quartz_core::CATransaction::flush();
+                phase("transaction_flushed");
             }
         })
         .detach();
