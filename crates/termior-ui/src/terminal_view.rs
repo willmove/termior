@@ -461,16 +461,10 @@ impl TerminalView {
                 let _ = this.update(cx, |view, cx| {
                     if !first_byte_seen {
                         first_byte_seen = true;
-                        // A late first prompt missed the synchronous startup
-                        // scene. Present it promptly in the focused pane only.
-                        // Already parsed output is in the initial grid.
-                        #[cfg(target_os = "macos")]
-                        if parsed == 0
-                            && (1..INLINE_PTY_BYTES).contains(&bytes.len())
-                            && view.key_pending.is_none()
-                        {
-                            view.request_focused_paint(cx);
-                        }
+                        // A shell prompt often arrives in several packets. Let the
+                        // normal invalidation below coalesce them. Forcing a layer
+                        // display here can queue two transaction presents before
+                        // the previous drawable is returned.
                         log::info!(
                             "first PTY bytes received ({} bytes), feeding Term grid",
                             bytes.len()

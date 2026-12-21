@@ -57,6 +57,11 @@ fn present_pending_layer(layer: &objc2_quartz_core::CALayer) {
 
 #[cfg(target_os = "macos")]
 fn request_interactive_paint(window: &Window, cx: &mut App) {
+    // On the demand-driven CoreVideo backend, deliver the PTY invalidation
+    // on the existing main-queue frame source. Avoid a second layer transaction.
+    if gpui_macos::request_interactive_frame(window) {
+        return;
+    }
     // Run on the foreground executor after GPUI has flushed the PTY update.
     // Resolve the weak window handle again in case it closed while queued.
     let handle = window.window_handle();
@@ -212,17 +217,14 @@ fn main() {
                 phase("workspace_view");
                 workspace.update(cx, |workspace, cx| {
                     #[cfg(target_os = "macos")]
-                    if !window.is_window_active() {
-                        // GPUI invalidates the scene when AppKit delivers the first key
-                        // window event, but only expedites subsequent activations.
-                        // Paint that pending focus change after GPUI has applied
-                        // its bounds/active updates, just like a typed PTY echo.
+                    if nfr_measure && !window.is_window_active() {
+                        // Observe activation without forcing a second synchronous
+                        // layer display. GPUI already invalidates the window here.
                         let mut awaiting_focus = true;
-                        cx.observe_window_activation(window, move |_, window, cx| {
+                        cx.observe_window_activation(window, move |_, window, _| {
                             if awaiting_focus && window.is_window_active() {
                                 awaiting_focus = false;
                                 phase("initial_focus");
-                                request_interactive_paint(window, cx);
                             }
                         })
                         .detach();

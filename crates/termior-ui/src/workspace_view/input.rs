@@ -382,6 +382,14 @@ impl WorkspaceView {
         cx.stop_propagation();
     }
 
+    fn goto_tab(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.model.tabs.get(number - 1) else {
+            return;
+        };
+        self.activate_runtime(tab.id, cx);
+        self.focus_active_pane(window, cx);
+    }
+
     /// 执行一个应用级动作；快捷键与 Composer `/` 命令面板（FR-AGENT-05）共用。
     pub(super) fn perform_key_action(
         &mut self,
@@ -395,13 +403,15 @@ impl WorkspaceView {
             KeyAction::NewEditorTab => self.create_editor(window, cx),
             KeyAction::NewPreviewTab => self.request_preview(window, cx),
             KeyAction::ClosePaneOrTab => self.close_active(window, cx),
-            KeyAction::GotoTab1 => {
-                let _ = self.model.switch_index(1);
-                if let Some(active) = self.model.active {
-                    self.activate_runtime(active, cx);
-                    self.focus_active_pane(window, cx);
-                }
-            }
+            KeyAction::GotoTab1 => self.goto_tab(1, window, cx),
+            KeyAction::GotoTab2 => self.goto_tab(2, window, cx),
+            KeyAction::GotoTab3 => self.goto_tab(3, window, cx),
+            KeyAction::GotoTab4 => self.goto_tab(4, window, cx),
+            KeyAction::GotoTab5 => self.goto_tab(5, window, cx),
+            KeyAction::GotoTab6 => self.goto_tab(6, window, cx),
+            KeyAction::GotoTab7 => self.goto_tab(7, window, cx),
+            KeyAction::GotoTab8 => self.goto_tab(8, window, cx),
+            KeyAction::GotoTab9 => self.goto_tab(9, window, cx),
             KeyAction::CycleTabs | KeyAction::CycleTabsReverse => {
                 self.model.cycle_tab(action == KeyAction::CycleTabsReverse);
                 if let Some(active) = self.model.active {

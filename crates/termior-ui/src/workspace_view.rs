@@ -1490,25 +1490,22 @@ mod tab_focus_tests {
             window.draw(cx).clear(cx);
         });
 
-        let handle_a = cx.update(|_window, cx| editor_focus_handle(workspace.read(cx), tab_a, cx));
-        cx.update(|window, cx| {
-            window.focus(&handle_a, cx);
-        });
-
-        // 与 global_key 的 GotoTab1 分支同一调用序列。
-        cx.update(|window, cx| {
-            workspace.update(cx, |ws, cx| {
-                let _ = ws.model.switch_to(tab_a);
-                ws.activate_runtime(tab_a, cx);
-                ws.focus_active_pane(window, cx);
-            })
-        });
-
-        let handle_a_again =
-            cx.update(|_window, cx| editor_focus_handle(workspace.read(cx), tab_a, cx));
-        let focused = cx.update(|window, cx| window.focused(cx));
-        assert_eq!(focused, Some(handle_a_again));
-        let _ = (tab_b, handle_a);
+        let primary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        for (digit, expected) in [(1, tab_a), (2, tab_b), (9, tab_b), (1, tab_a)] {
+            cx.simulate_keystrokes(&format!("{primary}-{digit}"));
+            cx.update(|window, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.model.active, Some(expected));
+                assert_eq!(
+                    window.focused(cx),
+                    Some(editor_focus_handle(ws, expected, cx))
+                );
+            });
+        }
     }
 
     #[gpui::test]

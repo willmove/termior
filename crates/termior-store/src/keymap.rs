@@ -35,6 +35,14 @@ pub enum KeyAction {
     NewPreviewTab,
     ClosePaneOrTab,
     GotoTab1,
+    GotoTab2,
+    GotoTab3,
+    GotoTab4,
+    GotoTab5,
+    GotoTab6,
+    GotoTab7,
+    GotoTab8,
+    GotoTab9,
     CycleTabs,
     CycleTabsReverse,
     SplitRight,
@@ -198,7 +206,38 @@ impl From<&KeyBinding> for UserKeyBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserKeymap {
+    #[serde(deserialize_with = "load_bindings")]
     pub bindings: HashMap<KeyAction, UserKeyBinding>,
+}
+
+// Keep unit variants as the stable JSON keys used by saved shortcut maps.
+const NUMBERED_TABS: [(KeyAction, &str); 9] = [
+    (KeyAction::GotoTab1, "1"),
+    (KeyAction::GotoTab2, "2"),
+    (KeyAction::GotoTab3, "3"),
+    (KeyAction::GotoTab4, "4"),
+    (KeyAction::GotoTab5, "5"),
+    (KeyAction::GotoTab6, "6"),
+    (KeyAction::GotoTab7, "7"),
+    (KeyAction::GotoTab8, "8"),
+    (KeyAction::GotoTab9, "9"),
+];
+
+fn load_bindings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<KeyAction, UserKeyBinding>, D::Error> {
+    let mut bindings = HashMap::<KeyAction, UserKeyBinding>::deserialize(deserializer)?;
+    // Older profiles persisted the whole map with only GotoTab1. Respect
+    // existing remaps, including other actions already using a digit.
+    for &(action, key) in &NUMBERED_TABS[1..] {
+        if !bindings.contains_key(&action) {
+            let chord = UserKeyBinding::from(&KeyBinding::primary(key));
+            if !bindings.values().any(|other| other.same_chord(&chord)) {
+                bindings.insert(action, chord);
+            }
+        }
+    }
+    Ok(bindings)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -247,7 +286,7 @@ impl UserKeymap {
 /// 默认键位表（附录A）。
 pub fn default_keymap() -> Vec<KeymapEntry> {
     use KeyAction::*;
-    vec![
+    let mut entries = vec![
         KeymapEntry {
             action: NewTerminalTab,
             binding: KeyBinding::primary("T"),
@@ -267,10 +306,6 @@ pub fn default_keymap() -> Vec<KeymapEntry> {
         KeymapEntry {
             action: ClosePaneOrTab,
             binding: KeyBinding::primary("W"),
-        },
-        KeymapEntry {
-            action: GotoTab1,
-            binding: KeyBinding::primary("1"),
         },
         KeymapEntry {
             action: CycleTabs,
@@ -349,12 +384,50 @@ pub fn default_keymap() -> Vec<KeymapEntry> {
             action: Redo,
             binding: KeyBinding::primary("Y"),
         },
-    ]
+    ];
+    entries.extend(NUMBERED_TABS.map(|(action, key)| KeymapEntry {
+        action,
+        binding: KeyBinding::primary(key),
+    }));
+    entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_keymaps_gain_numbered_tabs_without_overwriting_shortcuts() {
+        let mut old = UserKeymap::default();
+        for &(action, key) in &NUMBERED_TABS[1..] {
+            let chord = UserKeyBinding::from(&KeyBinding::primary(key));
+            assert_eq!(old.action_for(&chord), Some(action));
+            old.bindings.remove(&action);
+        }
+        let two = UserKeyBinding::from(&KeyBinding::primary("2"));
+        let custom = UserKeyBinding::from(&KeyBinding::primary_shift("9"));
+        old.rebind(KeyAction::GotoTab1, custom.clone()).unwrap();
+        let saved = serde_json::to_value(&old).unwrap();
+        let mut upgraded: UserKeymap = serde_json::from_value(saved).unwrap();
+        assert_eq!(upgraded.action_for(&two), Some(KeyAction::GotoTab2));
+        assert_eq!(upgraded.action_for(&custom), Some(KeyAction::GotoTab1));
+        upgraded
+            .rebind(
+                KeyAction::GotoTab2,
+                UserKeyBinding::from(&KeyBinding::primary_shift("2")),
+            )
+            .unwrap();
+        let round_trip: UserKeymap =
+            serde_json::from_value(serde_json::to_value(&upgraded).unwrap()).unwrap();
+        assert_eq!(round_trip, upgraded);
+
+        old.rebind(KeyAction::ToggleSidebar, two.clone()).unwrap();
+        let conflicted: UserKeymap =
+            serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert_eq!(conflicted.action_for(&two), Some(KeyAction::ToggleSidebar));
+        assert!(!conflicted.bindings.contains_key(&KeyAction::GotoTab2));
+        assert!(conflicted.bindings.contains_key(&KeyAction::GotoTab9));
+    }
 
     #[test]
     fn keymap_covers_core_actions() {

@@ -26,7 +26,7 @@ members = [
     "crates/termior-bench",
     "crates/termior",
 ]
-exclude = ["vendor/gpui_wgpu", "vendor/wgpu-hal", "vendor/gpui_d3d11"]
+exclude = ["vendor/gpui_wgpu", "vendor/wgpu-hal", "vendor/gpui_d3d11", "vendor/gpui_macos"]
 
 [workspace.package]
 version = "0.4.0"
@@ -136,6 +136,7 @@ opt-level = 3
 
 # GPUI renderer patches. See vendor/README.md.
 [patch.crates-io]
+gpui-pre-macos = { path = "vendor/gpui_macos" }
 gpui-pre-d3d11 = { path = "vendor/gpui_d3d11" }
 gpui-pre-wgpu = { path = "vendor/gpui_wgpu" }
 wgpu-hal = { path = "vendor/wgpu-hal" }

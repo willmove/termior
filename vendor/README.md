@@ -5,6 +5,37 @@ The patched crates are crates.io sources with their published version,
 licenses, normalized Cargo manifest and original source. The workspace lockfile
 pins their dependencies. Termior changes are marked in the Rust files.
 
+## gpui_macos (gpui-pre-macos 0.3.16)
+
+The published crate has SHA-256
+`c4dc5323d8d8a3285a457b6122c035341df2130a720f91dfaa808f94777eee78`.
+The patch changes `src/window.rs`, `src/display_link.rs` and `src/gpui_macos.rs`.
+On macOS 27, the view's CADisplayLink delayed both key dispatch and visible
+terminal echo. Use GPUI's existing shared CVDisplayLink on that OS release.
+Keep the upstream frame source selection elsewhere.
+
+Stop the per-window subscription after a tick with no presentation or further
+frame request. A GPUI invalidation can wake it without taking the window lock.
+An occluded window forgets its display until it becomes visible again. Retain
+the upstream registry and dispatch source cancellation order on window close.
+Preserve early rendering for keyboard shortcuts when GPUI has pending work
+and has not presented during the current tick. For the first activation, wait
+until GPUI has applied focus. A window that is still key can consume that one
+pending update before the first display attachment. This preserves early
+activation when AppKit reports occlusion after focus.
+
+Termior's macOS entry point calls `request_interactive_frame` on this same
+platform crate after a small, recent PTY echo in the focused pane. On macOS 27
+it merges a request into the window's main-queue dispatch source. The normal
+GPUI frame callback handles drawing and throttling. This avoids stopping the
+display link and forcing a layer transaction on each keystroke. Other frame
+sources retain the existing application fallback.
+
+On upgrades, compare the upstream frame source against this patch on macOS
+before carrying it forward. Check key-to-screen time, delayed shell startup,
+repeated new tabs, idle CPU and sustained rendering. See the
+[macOS measurements](../docs/process/macos-input-2026-12-21.md).
+
 ## gpui_d3d11 (gpui-pre-d3d11 0.3.16)
 
 The published crate has SHA-256

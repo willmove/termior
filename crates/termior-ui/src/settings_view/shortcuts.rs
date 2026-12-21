@@ -27,7 +27,7 @@ impl SettingsView {
             let current = self.settings.keymap.bindings.get(&entry.action);
             let label = current
                 .map(|binding| binding.display(Platform::current()))
-                .unwrap_or_else(|| entry.binding.display(Platform::current()));
+                .unwrap_or_else(|| "—".to_owned());
             div()
                 .id(SharedString::from(format!("shortcut-{action:?}")))
                 .test_support()
