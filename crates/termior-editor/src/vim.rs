@@ -2,6 +2,10 @@
 
 use std::collections::HashMap;
 
+/// 数字前缀（count）上限。count 会驱动 `motion_target` 与 `PasteAfter` 的循环，
+/// 不设上限时 `9999999w` 这类输入能把 UI 线程拖到卡死（12 字符文档实测 2.33 s）。
+pub const MAX_COUNT: usize = 9_999;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VimMode {
     Normal,
@@ -97,7 +101,11 @@ impl VimEngine {
             // A leading zero with no pending operator is the `0` motion. After an operator it is
             // a valid count digit (`d0` is parsed as the motion below because count is still zero).
             if digit != 0 || self.count != 0 {
-                self.count = self.count.saturating_mul(10).saturating_add(digit);
+                self.count = self
+                    .count
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(MAX_COUNT);
                 return None;
             }
         }
@@ -270,6 +278,24 @@ mod tests {
         vim.feed(":");
         vim.feed("w");
         assert_eq!(vim.feed("enter"), Some(VimCommand::Execute("w".into())));
+    }
+
+    /// 回归：数字前缀必须封顶在 `MAX_COUNT`。
+    /// 修复前 count 用 saturating 累加，`999999999999w` 会把 `motion_target` /
+    /// `PasteAfter` 的循环拖到卡死。
+    #[test]
+    fn count_prefix_is_capped() {
+        let mut vim = VimEngine::default();
+        for _ in 0..12 {
+            assert_eq!(vim.feed("9"), None);
+        }
+        assert_eq!(
+            vim.feed("w"),
+            Some(VimCommand::Move {
+                motion: Motion::WordForward,
+                count: MAX_COUNT
+            })
+        );
     }
 
     #[test]

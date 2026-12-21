@@ -189,6 +189,8 @@ pub struct TerminalView {
     command_session_id: Option<CommandSessionId>,
     /// 最近持有本会话控制权的 Agent 任务；用户接管后据此提供“交还”操作，关闭横幅时清空。
     agent_controller: Option<String>,
+    /// UI 线程的 PTY 写入统一走这条有界有序队列（见 `terminal_input`）。
+    input_queue: Option<crate::terminal_input::TerminalInputQueue>,
 }
 
 /// The parser, its event stream and the grid move together from the launch
@@ -362,6 +364,23 @@ impl TerminalView {
         );
         let observed_service = command_service.clone();
         let observed_session = command_session_id.clone();
+        // UI 线程绝不直接做 PTY 写：键入 / 粘贴 / 协议回包统一入队，
+        // 由专用写线程按 FIFO 顺序写出（子进程不读 stdin 时写入会长期阻塞）。
+        let input_writer = bridge.writer();
+        let input_service = command_service.clone();
+        let input_session = command_session_id.clone();
+        let input_queue = crate::terminal_input::TerminalInputQueue::spawn(move |bytes| {
+            if let Err(error) = write_user_input(
+                &input_service,
+                input_session.as_ref(),
+                &input_writer,
+                bytes,
+            ) {
+                log::warn!("terminal input write failed: {error}");
+            }
+        })
+        .map_err(|error| log::warn!("terminal input thread failed to start: {error}"))
+        .ok();
         log::info!("PTY attached: cols={cols} rows={rows}");
 
         let focus_handle = cx.focus_handle();
@@ -579,6 +598,7 @@ impl TerminalView {
             command_service,
             command_session_id,
             agent_controller: None,
+            input_queue,
         }
     }
 
@@ -799,7 +819,24 @@ impl TerminalView {
         });
     }
 
+    /// 把字节交给终端。UI 线程只入队，绝不阻塞在 PTY 写上；
+    /// 队列不可用（写线程启动失败）时退回同步写。
     pub fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(queue) = self.input_queue.as_ref() {
+            return queue.write(bytes);
+        }
+        self.write_input_blocking(bytes)
+    }
+
+    /// 协议回包与用户输入共用同一条有序队列。
+    fn write_to_pty(&self, bytes: &[u8]) -> std::io::Result<()> {
+        match self.input_queue.as_ref() {
+            Some(queue) => queue.write(bytes),
+            None => self.bridge.writer().write_all(bytes),
+        }
+    }
+
+    fn write_input_blocking(&self, bytes: &[u8]) -> std::io::Result<()> {
         match self.command_session_id.as_ref() {
             Some(id) => match self
                 .command_service
@@ -879,6 +916,7 @@ impl TerminalView {
                 // Same re-entrancy hazard as ClipboardStore above: read the clipboard
                 // and reply to the PTY after the current update cycle completes.
                 let writer = self.bridge.writer();
+                let input_queue = self.input_queue.clone();
                 cx.defer(move |cx| {
                     let text = match kind {
                         ClipboardType::Clipboard | ClipboardType::Selection => {
@@ -888,7 +926,11 @@ impl TerminalView {
                     .and_then(|item| item.text())
                     .unwrap_or_default();
                     let reply = formatter(&text);
-                    if let Err(error) = writer.write_all(reply.as_bytes()) {
+                    let result = match input_queue.as_ref() {
+                        Some(queue) => queue.write(reply.as_bytes()),
+                        None => writer.write_all(reply.as_bytes()),
+                    };
+                    if let Err(error) = result {
                         log::warn!("terminal clipboard reply failed: {error}");
                     }
                 });
@@ -897,7 +939,7 @@ impl TerminalView {
                 let color = self.term.lock().colors()[index]
                     .unwrap_or_else(|| terminal_rgb_for_index(index, &self.palette));
                 let reply = formatter(color);
-                if let Err(error) = self.bridge.writer().write_all(reply.as_bytes()) {
+                if let Err(error) = self.write_to_pty(reply.as_bytes()) {
                     log::warn!("terminal color reply failed: {error}");
                 }
             }
@@ -909,7 +951,7 @@ impl TerminalView {
                     cell_height: self.line_height_px.round().clamp(1.0, u16::MAX as f32) as u16,
                 };
                 let reply = formatter(size);
-                if let Err(error) = self.bridge.writer().write_all(reply.as_bytes()) {
+                if let Err(error) = self.write_to_pty(reply.as_bytes()) {
                     log::warn!("terminal size reply failed: {error}");
                 }
             }
@@ -935,7 +977,7 @@ impl TerminalView {
             AlacrittyEvent::PtyWrite(text) => {
                 // `TerminalEventProxy` handles this synchronously; keep this branch defensive in
                 // case an alternate proxy forwards it in the future.
-                if let Err(error) = self.bridge.writer().write_all(text.as_bytes()) {
+                if let Err(error) = self.write_to_pty(text.as_bytes()) {
                     log::warn!("terminal protocol reply failed: {error}");
                 }
             }
@@ -1027,16 +1069,21 @@ impl TerminalView {
         let writer = self.bridge.writer();
         let command_service = self.command_service.clone();
         let command_session_id = self.command_session_id.clone();
+        let input_queue = self.input_queue.clone();
         // Same deferral as the copy path above.
         cx.defer(move |cx| {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let bytes = encode_paste(&text, mode);
-                if let Err(error) = write_user_input(
-                    &command_service,
-                    command_session_id.as_ref(),
-                    &writer,
-                    &bytes,
-                ) {
+                let result = match input_queue.as_ref() {
+                    Some(queue) => queue.write(&bytes),
+                    None => write_user_input(
+                        &command_service,
+                        command_session_id.as_ref(),
+                        &writer,
+                        &bytes,
+                    ),
+                };
+                if let Err(error) = result {
                     log::warn!("PTY paste error: {error}");
                 }
             }
@@ -3316,6 +3363,42 @@ mod protocol_tests {
                 case.name,
             );
         }
+    }
+
+    /// 回归：UI 线程的终端写入只入队，绝不阻塞在 PTY 写上。
+    ///
+    /// 修复前 `write_input` 在 UI 线程同步写 PTY，子进程不读 stdin 时整窗冻结。
+    #[test]
+    fn write_input_enqueues_instead_of_blocking_on_the_pty() {
+        let mut cx = TestAppContext::single();
+        let bridge = TerminalBridge::spawn(&PtySessionConfig {
+            shell_program: Some(if cfg!(windows) { "cmd.exe".into() } else { "sh".into() }),
+            ..Default::default()
+        })
+        .unwrap();
+        let window = cx.open_window(size(px(640.), px(480.)), move |_, cx| {
+            TerminalView::from_bridge(
+                bridge,
+                default_theme().palette().clone(),
+                TerminalSettings::default(),
+                UserKeymap::default(),
+                cx,
+            )
+        });
+        let started = std::time::Instant::now();
+        cx.update_window(window.into(), |terminal, _, cx| {
+            let view = terminal.downcast::<TerminalView>().unwrap().read(cx);
+            assert!(view.input_queue.is_some(), "UI 写入必须走有界输入队列");
+            view.write_input(&vec![b'x'; 8 * 1024 * 1024])
+                .expect("入队不应失败");
+        })
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "write_input 必须立即返回，实测 {:?}",
+            started.elapsed()
+        );
+        println!("write_input(8 MiB) 在 {:?} 内返回", started.elapsed());
     }
 
     #[cfg(windows)]

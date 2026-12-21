@@ -26,7 +26,8 @@ use std::{
 use termior_ai::{InlineCompleter, InlineCompletionContext, InlineCompletionResult};
 use termior_editor::{
     builtin_editor_themes, BufferEdit, CompletionController, EditorBuffer, EditorTheme,
-    HighlightKind, Motion, SyntaxDocument, SyntaxLanguage, TextPoint, VimCommand, VimEngine,
+    HighlightKind, MAX_COUNT, Motion, SyntaxDocument, SyntaxLanguage, TextPoint, VimCommand,
+    VimEngine,
     VimMode,
 };
 
@@ -809,7 +810,13 @@ impl EditorView {
             }
             VimCommand::PasteAfter { count } => {
                 if let Some(text) = self.vim.register('"').map(str::to_owned) {
-                    for _ in 0..count {
+                    // count 已由 VimEngine 封顶；这里再按次数与字节预算各夹一次，
+                    // 避免"大寄存器 × 大 count"把整篇文档撑爆。
+                    let repeats = count
+                        .min(MAX_COUNT)
+                        .min(Self::MAX_PASTE_BYTES / text.len().max(1))
+                        .max(1);
+                    for _ in 0..repeats {
                         let _ = self.buffer.insert(&text);
                     }
                 }
@@ -847,6 +854,9 @@ impl EditorView {
         }
     }
 
+    /// 单次粘贴的字节预算：即使 count 与寄存器都很大，插入总量也必须有界。
+    const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
+
     fn motion_target(&self, motion: Motion, count: usize) -> usize {
         let cursor = self.buffer.cursor().char_index;
         let text = self.buffer.text();
@@ -875,16 +885,24 @@ impl EditorView {
             Motion::DocumentStart => 0,
             Motion::DocumentEnd => self.buffer.len_chars(),
             Motion::WordForward | Motion::WordEnd => {
+                // 单趟扫描：count 只决定"最多跨越几个词"，不再每轮把剩余全文复制成
+                // `Vec<char>`（修复前 count=10_000_000 在 12 字符文档上要跑上千万次）。
+                let start = cursor;
                 let mut position = cursor;
-                for _ in 0..count {
-                    let tail: Vec<char> = text.chars().skip(position).collect();
+                if count > 0 {
                     let mut seen_word = false;
-                    for (offset, character) in tail.iter().enumerate().skip(1) {
-                        if character.is_alphanumeric() || *character == '_' {
+                    let mut steps = 0usize;
+                    for (offset, character) in text.chars().skip(start).enumerate().skip(1) {
+                        if character.is_alphanumeric() || character == '_' {
                             seen_word = true;
                         } else if seen_word {
-                            position += offset;
-                            break;
+                            position = start + offset;
+                            steps += 1;
+                            if steps >= count {
+                                break;
+                            }
+                            // 与原实现一致：每跨过一个词就重新开始累计"已见到词字符"。
+                            seen_word = false;
                         }
                     }
                 }
@@ -1092,6 +1110,58 @@ fn parse_hex(value: &str) -> gpui::Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：count 有上限，且 WordForward/WordEnd 是单趟扫描。
+    /// 修复前 `motion_target` 按 count 循环、每轮把剩余全文复制成 `Vec<char>`，
+    /// 在 12 个字符的文档上 count=10_000_000 就要跑上千万次分配（实测 2.33 s）。
+    #[gpui::test]
+    fn vim_count_is_capped_and_word_motion_is_single_pass(cx: &mut gpui::TestAppContext) {
+        let buffer = EditorBuffer::new("hello world\n");
+        let (editor, _vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(buffer, SyntaxLanguage::Rust, "demo.rs".into(), cx)
+        });
+        let mut targets = Vec::new();
+        for count in [1_000_000usize, 10_000_000usize] {
+            let started = std::time::Instant::now();
+            let target =
+                editor.update(cx, |view, _| view.motion_target(Motion::WordForward, count));
+            let elapsed = started.elapsed();
+            println!("count={count} -> target={target}，耗时 {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "count={count} 必须有界，实测 {elapsed:?}"
+            );
+            targets.push(target);
+        }
+        assert_eq!(targets[0], targets[1], "超出文末后结果必须稳定");
+        assert!(targets[0] <= 12, "target 不得越过文末，实测 {}", targets[0]);
+    }
+
+    /// 回归：粘贴的重复次数必须有界（count 封顶 + 字节预算），
+    /// 否则"大寄存器 × 大 count"会把整篇文档撑爆。
+    #[gpui::test]
+    fn paste_repeat_count_is_bounded(cx: &mut gpui::TestAppContext) {
+        let buffer = EditorBuffer::new("");
+        let (editor, _vcx) = cx.add_window_view(|_, cx| {
+            EditorView::from_buffer(buffer, SyntaxLanguage::Rust, "demo.rs".into(), cx)
+        });
+        editor.update(cx, |view, _| {
+            view.vim.set_register('"', "ab");
+            let started = std::time::Instant::now();
+            view.execute_vim(VimCommand::PasteAfter { count: usize::MAX });
+            let elapsed = started.elapsed();
+            let len = view.buffer.len_chars();
+            println!("count=usize::MAX 粘贴后长度 {len}，耗时 {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "粘贴必须有界，实测 {elapsed:?}"
+            );
+            assert!(
+                len <= EditorView::MAX_PASTE_BYTES,
+                "粘贴字节必须受预算约束，实测 {len}"
+            );
+        });
+    }
 
     #[gpui::test]
     fn large_rust_edits_render_before_parser_debounce(cx: &mut gpui::TestAppContext) {

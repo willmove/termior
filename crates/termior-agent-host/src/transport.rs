@@ -1,3 +1,4 @@
+use serde::de::Error as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,17 +13,39 @@ use wait_timeout::ChildExt;
 
 use crate::BackendError;
 
+/// 单行 JSON-RPC 消息的字节上限。后端持续输出无换行内容时缓冲必须有界，
+/// 否则 `pending` 会单调增长直到 OOM。
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct JsonRpcLineCodec {
     pending: Vec<u8>,
+    /// `pending[..scanned]` 已确认不含 `\n`：只扫描新增字节，避免每次 push 都从头
+    /// 重扫（长度为 L 的单行累计开销是 O(L²)）。
+    scanned: usize,
 }
 
 impl JsonRpcLineCodec {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>, serde_json::Error> {
         self.pending.extend_from_slice(bytes);
         let mut messages = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+        loop {
+            let Some(offset) = self.pending[self.scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            else {
+                self.scanned = self.pending.len();
+                if self.pending.len() > MAX_LINE_BYTES {
+                    return Err(self.overflow_error());
+                }
+                return Ok(messages);
+            };
+            let end = self.scanned + offset;
+            if end > MAX_LINE_BYTES {
+                return Err(self.overflow_error());
+            }
             let mut line = self.pending.drain(..=end).collect::<Vec<_>>();
+            self.scanned = 0;
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -32,7 +55,16 @@ impl JsonRpcLineCodec {
             }
             messages.push(serde_json::from_slice(&line)?);
         }
-        Ok(messages)
+    }
+
+    /// 丢弃超长行并返回协议错误：缓冲必须立刻回落，不能继续累积。
+    fn overflow_error(&mut self) -> serde_json::Error {
+        self.pending.clear();
+        self.scanned = 0;
+        // serde_json::Error 没有 `From<io::Error>`，用 serde 的 custom 构造协议错误。
+        serde_json::Error::custom(format!(
+            "JSON-RPC line exceeds the {MAX_LINE_BYTES} byte limit"
+        ))
     }
 }
 

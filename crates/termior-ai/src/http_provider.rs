@@ -691,6 +691,13 @@ fn send_error_event(tx: &UnboundedSender<ChatEvent>, error: impl std::fmt::Displ
     let _ = tx.unbounded_send(ChatEvent::Error(error.to_string()));
 }
 
+/// 单次流式响应允许累积的工具调用数量上限。
+///
+/// OpenAI SSE 的 `tool_calls[].index` 完全由服务端控制，不夹住的话
+/// `while self.tools.len() <= index` 会按该值无界扩容（index = u64::MAX 时
+/// 等于永不结束 + 内存耗尽）。
+const MAX_STREAMED_TOOL_CALLS: usize = 128;
+
 #[derive(Default)]
 struct OpenAiAccumulator {
     text: String,
@@ -708,7 +715,18 @@ impl StreamAccumulator for OpenAiAccumulator {
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                // 索引来自服务端，必须先夹住再扩容，否则一条 SSE 行就能把进程拖到 OOM。
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let Ok(index) = usize::try_from(index) else {
+                    log::warn!("ignoring streamed tool call with an unconvertible index");
+                    continue;
+                };
+                if index >= MAX_STREAMED_TOOL_CALLS {
+                    log::warn!(
+                        "ignoring streamed tool call index {index} (limit {MAX_STREAMED_TOOL_CALLS})"
+                    );
+                    continue;
+                }
                 while self.tools.len() <= index {
                     self.tools.push(ToolCall {
                         id: String::new(),
@@ -907,6 +925,44 @@ mod tests {
     use super::*;
     use crate::ToolRegistry;
     use std::io::Cursor;
+
+    /// 回归：SSE 的 `tool_calls[].index` 由服务端控制，必须夹在
+    /// `MAX_STREAMED_TOOL_CALLS` 之内（修复前 index=200000 会扩容出 200001 个工具调用，
+    /// index=u64::MAX 等于永不结束 + 内存耗尽）。
+    #[test]
+    fn server_controlled_tool_call_index_is_capped() {
+        let line = |index: u64| {
+            let payload = json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": index,
+                    "id": "x",
+                    "function": {"name": "n", "arguments": "{}"}
+                }]}}]
+            });
+            format!("data: {payload}\n")
+        };
+
+        // 越界索引：整条工具调用被忽略，绝不扩容。
+        for index in [200_000u64, u64::MAX] {
+            let events = accumulate_all(Cursor::new(line(index)), OpenAiAccumulator::default());
+            let ChatEvent::Done(message) = events.last().unwrap() else {
+                panic!()
+            };
+            assert!(
+                message.tool_calls.is_empty(),
+                "index={index} 必须被忽略，实测 {} 个工具调用",
+                message.tool_calls.len()
+            );
+        }
+
+        // 边界内的索引仍然正常工作。
+        let events = accumulate_all(Cursor::new(line(127)), OpenAiAccumulator::default());
+        let ChatEvent::Done(message) = events.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(message.tool_calls.len(), 128);
+        assert_eq!(message.tool_calls[127].name, "n");
+    }
 
     #[test]
     fn config_debug_redacts_key() {

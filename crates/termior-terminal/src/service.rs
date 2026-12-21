@@ -271,19 +271,28 @@ impl TerminalService for LocalTerminalService {
         bytes: &[u8],
     ) -> Result<(), TerminalServiceError> {
         self.state.write_stdin(id, controller, bytes)?;
-        if let Some(pty) = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned() {
+        // 句柄在锁内克隆、锁外写入：PTY 写入在子进程不读 stdin 时会长期阻塞
+        // （实测 8 MiB 写入永不返回），绝不能持有 ptys / pane_writers 表锁，
+        // 否则 resize / kill / release / session_ids 会一起卡死。
+        let pty = self
+            .ptys
+            .lock()
+            .map_err(|_| lock_error())?
+            .get(id)
+            .cloned();
+        if let Some(pty) = pty {
             return pty
                 .writer
                 .write_all(bytes)
                 .map_err(|error| TerminalServiceError::Io(error.to_string()));
         }
-        if let Some(writer) = self
+        let writer = self
             .pane_writers
             .lock()
             .map_err(|_| lock_error())?
             .get(id)
-            .cloned()
-        {
+            .cloned();
+        if let Some(writer) = writer {
             return writer
                 .write_all(bytes)
                 .map_err(|error| TerminalServiceError::Io(error.to_string()));
@@ -305,7 +314,14 @@ impl TerminalService for LocalTerminalService {
         rows: u16,
         cols: u16,
     ) -> Result<(), TerminalServiceError> {
-        if let Some(pty) = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned() {
+        // 同 write_stdin：先在锁内取句柄，锁外再做可能阻塞的 ConPTY resize。
+        let pty = self
+            .ptys
+            .lock()
+            .map_err(|_| lock_error())?
+            .get(id)
+            .cloned();
+        if let Some(pty) = pty {
             return pty
                 .bridge
                 .lock()
@@ -320,7 +336,14 @@ impl TerminalService for LocalTerminalService {
         if self.state.session(id)?.state.is_terminal() {
             return Ok(());
         }
-        if let Some(pty) = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned() {
+        // 同 write_stdin：kill 会 TerminateProcess / 等待子进程，必须在表锁之外做。
+        let pty = self
+            .ptys
+            .lock()
+            .map_err(|_| lock_error())?
+            .get(id)
+            .cloned();
+        if let Some(pty) = pty {
             if pty.bridge.lock().map_err(|_| lock_error())?.kill().is_err() {
                 self.state.mark_unknown(id)?;
                 return Ok(());
@@ -349,12 +372,17 @@ impl TerminalService for LocalTerminalService {
 
     fn release(&self, id: &CommandSessionId, detach: bool) -> Result<(), TerminalServiceError> {
         self.state.release(id, detach)?;
-        self.processes.lock().map_err(|_| lock_error())?.remove(id);
-        self.ptys.lock().map_err(|_| lock_error())?.remove(id);
-        self.pane_writers
+        let process = self.processes.lock().map_err(|_| lock_error())?.remove(id);
+        let pty = self.ptys.lock().map_err(|_| lock_error())?.remove(id);
+        let writer = self
+            .pane_writers
             .lock()
             .map_err(|_| lock_error())?
             .remove(id);
+        // 句柄在锁外析构：TerminalBridge::drop 会 kill 会话并等待子进程退出。
+        drop(process);
+        drop(pty);
+        drop(writer);
         Ok(())
     }
 

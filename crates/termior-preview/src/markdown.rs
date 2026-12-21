@@ -1,6 +1,13 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::path::Path;
 
+/// Markdown 嵌套深度上限。
+///
+/// `MarkdownNode` 是递归枚举：渲染、`plain_text`、`Clone`、`Drop` 全部递归。
+/// 不设上限时 `"> ".repeat(100_000)` 这类输入会把调用栈打爆，进程直接 abort
+/// （Rust 栈溢出不可 unwind）。超出深度的容器不再建帧，内容平铺到当前层。
+pub const MAX_NESTING_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownDocument {
     pub blocks: Vec<MarkdownNode>,
@@ -22,11 +29,26 @@ impl MarkdownDocument {
             | Options::ENABLE_WIKILINKS;
         let mut roots = Vec::new();
         let mut frames = Vec::<Frame>::new();
+        // 被深度上限压平的未闭合 Start 数量：pulldown-cmark 的 Start/End 严格配对，
+        // 因此用一个计数器抵消被跳过的 End 即可保持平衡。
+        let mut flattened = 0usize;
 
         for event in Parser::new_ext(source, options) {
             match event {
-                Event::Start(tag) => frames.push(Frame::new(tag)),
-                Event::End(end) => finish_frame(end, &mut frames, &mut roots),
+                Event::Start(tag) => {
+                    if frames.len() >= MAX_NESTING_DEPTH {
+                        flattened += 1;
+                    } else {
+                        frames.push(Frame::new(tag));
+                    }
+                }
+                Event::End(end) => {
+                    if flattened > 0 {
+                        flattened -= 1;
+                    } else {
+                        finish_frame(end, &mut frames, &mut roots);
+                    }
+                }
                 Event::Text(text) => push_node(
                     MarkdownNode::Text(text.into_string()),
                     &mut frames,

@@ -26,10 +26,19 @@ impl StreamingRedactor {
         let mut text = input.to_owned();
         let mut replacements = 0;
         for secret in &self.known {
-            while let Some(index) = text.find(secret) {
-                text.replace_range(index..index + secret.len(), "[REDACTED]");
+            // 单趟扫描：只在尚未处理的区间里查找，绝不重新扫描本轮插入的占位符。
+            // 否则当密钥恰好是占位符 "[REDACTED]" 的子串（如 "ED"）时，替换会重新
+            // 制造出同一个密钥，循环永不终止且文本单调增长。
+            let mut redacted = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(index) = rest.find(secret.as_str()) {
+                redacted.push_str(&rest[..index]);
+                redacted.push_str("[REDACTED]");
+                rest = &rest[index + secret.len()..];
                 replacements += 1;
             }
+            redacted.push_str(rest);
+            text = redacted;
         }
         for prefix in ["sk-", "ghp_", "xai-"] {
             let mut offset = 0;
