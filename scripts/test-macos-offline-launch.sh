@@ -26,6 +26,24 @@ restore_network() {
   done
 }
 
+runner_is_offline() {
+  for service in "${services[@]}"; do
+    if [[ "$(networksetup -getnetworkserviceenabled "$service")" != Disabled ]]; then
+      echo "Network service is still enabled: $service" >&2
+      return 1
+    fi
+  done
+  if netstat -rn -f inet | awk '$1 == "default" {found=1} END {exit !found}'; then
+    echo "An IPv4 default route is still present." >&2
+    return 1
+  fi
+  if curl -fsS --connect-timeout 3 --max-time 4 -o /dev/null https://www.apple.com/ 2>/dev/null; then
+    echo "Apple is still reachable." >&2
+    return 1
+  fi
+  return 0
+}
+
 cleanup() {
   if (( network_disabled )); then restore_network; fi
   if [[ -n "$watchdog" ]]; then kill "$watchdog" 2>/dev/null || true; fi
@@ -61,8 +79,7 @@ for service in "${services[@]}"; do
   sudo -n networksetup -setnetworkserviceenabled "$service" off
 done
 sleep 4
-if route -n get default >/dev/null 2>&1 ||
-   curl -fsS --connect-timeout 3 --max-time 4 -o /dev/null https://www.apple.com/; then
+if ! runner_is_offline; then
   echo "The runner is not offline." >&2
   exit 1
 fi
@@ -93,7 +110,7 @@ if (( ! confirmed )); then
 fi
 grep -F 'TERMIOR_SMOKE_OK' "$scratch/stdout"
 spctl --assess --type execute --verbose=4 "$app"
-if route -n get default >/dev/null 2>&1; then
+if ! runner_is_offline; then
   echo "Network returned before the offline launch finished." >&2
   exit 1
 fi
@@ -104,7 +121,7 @@ network_disabled=0
 kill "$watchdog" 2>/dev/null || true
 watchdog=""
 for ((attempt = 0; attempt < 20; attempt++)); do
-  if curl -fsS --connect-timeout 3 --max-time 5 -o /dev/null https://www.apple.com/; then
+  if curl -fsS --connect-timeout 3 --max-time 5 -o /dev/null https://www.apple.com/ 2>/dev/null; then
     echo "Network restored."
     exit 0
   fi
