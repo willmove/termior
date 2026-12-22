@@ -31,6 +31,16 @@ GPUI frame callback handles drawing and throttling. This avoids stopping the
 display link and forcing a layer transaction on each keystroke. Other frame
 sources retain the existing application fallback.
 
+On macOS 27, keep the layer default until a focused terminal requests an
+interactive echo frame. In that window, disable CAMetalLayer display sync
+for windowed drawing while retaining CoreVideo pacing. Restore synchronized
+presentation in both fullscreen modes and on deactivation. A window needs
+a new echo to opt back in after losing focus. This avoids changing the
+layer policy of settings windows and other windows without terminal input.
+Retest scrolling, tearing and window creation on other displays before
+extending this change. See the
+[fourth macOS comparison](../docs/process/macos-input-v4-2026-12-21.md).
+
 On upgrades, compare the upstream frame source against this patch on macOS
 before carrying it forward. Check key-to-screen time, delayed shell startup,
 repeated new tabs, idle CPU and sustained rendering. See the

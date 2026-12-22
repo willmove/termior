@@ -3,6 +3,7 @@
 /.cache/
 /node_modules
 *.rs.bk
+.DS_Store
 
 # Agent tooling (not part of the project)
 /.zcode/

@@ -1462,11 +1462,6 @@ impl gpui::Render for WorkspaceView {
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::start_sidebar_resize)),
                     ),
                 )
-                .with_animation(
-                    "sidebar-fade-in",
-                    Animation::new(UI_FADE_IN).with_easing(ease_in_out),
-                    |style, delta| style.opacity(delta),
-                )
                 .into_any_element()
         } else {
             div().w(px(0.0)).into_any_element()

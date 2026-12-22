@@ -74,7 +74,7 @@ use termior_ui_kit::{
 // 状态栏按钮共用内核 `open_workspace`。
 actions!(termior_ui, [OpenWorkspace]);
 
-/// Short oneshot fade for sidebar / toast / menus. Never `.repeat()` — that would break idle zero-redraw.
+/// Short oneshot fade for toast / menus. Never `.repeat()` — that would break idle zero-redraw.
 const UI_FADE_IN: Duration = Duration::from_millis(160);
 /// Merge filesystem events before scheduling an explorer rebuild.
 const EXPLORER_RESCAN_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -318,6 +318,7 @@ pub struct WorkspaceView {
     editor_observers: HashMap<gpui::EntityId, gpui::Subscription>,
     settings: Settings,
     data_dir: Option<PathBuf>,
+    layout_writes: std::sync::Arc<workspace_data::LayoutWrites>,
     migration_error: Option<String>,
     workspace_auth: WorkspaceAuthRegistry,
     notification_router: NotificationRouter,
@@ -728,6 +729,7 @@ impl WorkspaceView {
             editor_observers: HashMap::new(),
             settings,
             data_dir,
+            layout_writes: Default::default(),
             migration_error,
             workspace_auth,
             notification_router,

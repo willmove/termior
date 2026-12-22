@@ -1,6 +1,50 @@
 //! 工作区数据：Explorer/VCS 扫描调度、工作区切换与持久化。
 
 use super::*;
+use std::sync::{Mutex, PoisonError};
+use termior_store::collections::WORKSPACE_LAYOUT_FILE;
+
+/// The UI only touches the pending slot on a sidebar toggle. Take the writer
+/// lock *before* removing a snapshot so an earlier job can never publish after
+/// a newer synchronous save (including the final save during teardown).
+#[derive(Default)]
+pub(super) struct LayoutWrites {
+    pending: Mutex<Option<(PathBuf, WorkspaceState)>>,
+    writer: Mutex<()>,
+}
+
+impl LayoutWrites {
+    fn enqueue(&self, dir: &Path, model: &WorkspaceState) -> bool {
+        let snapshot = (dir.to_owned(), model.clone());
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(snapshot)
+            .is_none()
+    }
+
+    fn flush(&self, current: Option<(&Path, &WorkspaceState)>) {
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some((dir, model)) =
+            current.or_else(|| pending.as_ref().map(|(dir, model)| (dir.as_path(), model)))
+        else {
+            return;
+        };
+        match serde_json::to_string_pretty(model) {
+            Ok(raw) => {
+                if let Err(error) = atomic_write(&dir.join(WORKSPACE_LAYOUT_FILE), &raw) {
+                    log::warn!("failed to persist workspace layout: {error}");
+                }
+            }
+            Err(error) => log::warn!("failed to serialize workspace layout: {error}"),
+        }
+    }
+}
 
 pub fn load_settings() -> (Settings, Option<PathBuf>, Option<String>) {
     let data_dir = app_data_dir().ok();
@@ -441,31 +485,28 @@ impl WorkspaceView {
         self.persist_workspace();
         cx.notify();
     }
+    pub(super) fn schedule_layout_save(&self, cx: &Context<Self>) {
+        if let Some(dir) = &self.data_dir {
+            if self.layout_writes.enqueue(dir, &self.model) {
+                let writes = self.layout_writes.clone();
+                cx.background_executor()
+                    .spawn(async move { writes.flush(None) })
+                    .detach();
+            }
+        }
+    }
+
     pub(super) fn persist_workspace(&self) {
         if let Some(dir) = &self.data_dir {
-            match serde_json::to_string_pretty(&self.model) {
-                Ok(raw) => {
-                    if let Err(error) = atomic_write(&dir.join("Termior-workspaces.json"), &raw) {
-                        log::warn!("failed to persist workspace layout: {error}");
-                    }
-                }
-                Err(error) => log::warn!("failed to serialize workspace layout: {error}"),
-            }
+            self.layout_writes.flush(Some((dir, &self.model)));
         }
     }
 }
 
 impl Drop for WorkspaceView {
     fn drop(&mut self) {
+        self.persist_workspace();
         if let Some(dir) = &self.data_dir {
-            match serde_json::to_string_pretty(&self.model) {
-                Ok(raw) => {
-                    if let Err(error) = atomic_write(&dir.join("Termior-workspaces.json"), &raw) {
-                        log::warn!("failed to persist workspace layout on drop: {error}");
-                    }
-                }
-                Err(error) => log::warn!("failed to serialize workspace layout on drop: {error}"),
-            }
             match serde_json::to_string_pretty(&self.settings) {
                 Ok(raw) => {
                     if let Err(error) = atomic_write(&dir.join("Termior-settings.json"), &raw) {
@@ -475,5 +516,36 @@ impl Drop for WorkspaceView {
                 Err(error) => log::warn!("failed to serialize settings on drop: {error}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_write_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_saves_coalesce_and_cannot_overwrite_the_final_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WORKSPACE_LAYOUT_FILE);
+        let writes = LayoutWrites::default();
+        let mut model = WorkspaceState::new(dir.path());
+        let load =
+            || serde_json::from_slice::<WorkspaceState>(&std::fs::read(&path).unwrap()).unwrap();
+
+        model.sidebar_visible = false;
+        assert!(writes.enqueue(dir.path(), &model));
+        model.sidebar_visible = true;
+        assert!(!writes.enqueue(dir.path(), &model));
+        writes.flush(None);
+        assert_eq!(load(), model);
+
+        model.sidebar_visible = false;
+        assert!(writes.enqueue(dir.path(), &model));
+        model.sidebar_visible = true;
+        model.sidebar_width = 320.;
+        writes.flush(Some((dir.path(), &model)));
+        // Delayed worker finally runs after the synchronous save.
+        writes.flush(None);
+        assert_eq!(load(), model);
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 impl WorkspaceView {
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.model.sidebar_visible = !self.model.sidebar_visible;
-        self.persist_workspace();
+        self.schedule_layout_save(cx);
         cx.notify();
     }
     /// 收起 / 展开底部 Agent（Composer）栏。由状态栏图标按钮与 `ToggleComposer`

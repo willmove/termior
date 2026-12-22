@@ -1341,7 +1341,7 @@ impl TerminalView {
         if let Some(frame) = &self.cached_frame {
             return frame.clone();
         }
-        let snapshot = collect_snapshot(self.term.lock().renderable_content());
+        let snapshot = collect_snapshot(&self.term.lock());
         // Only link hit testing needs a second, textual
         // copy of the viewport. URLs recognized by find_hyperlinks all have
         // a scheme separator. The quick check must not reject wide cells
@@ -2121,33 +2121,57 @@ struct CursorSnapshot {
 }
 
 /// 从 RenderableContent 收集 owned 快照（消耗 content，在 render 主线程完成）。
-fn collect_snapshot(content: RenderableContent<'_>) -> RenderSnapshot {
+fn collect_snapshot<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> RenderSnapshot {
     let RenderableContent {
-        display_iter,
         selection,
         cursor,
         display_offset,
         colors,
         ..
-    } = content;
+    } = term.renderable_content();
     let dynamic_colors = (0..alacritty_terminal::term::color::COUNT)
         .map(|index| colors[index])
         .collect();
     let cursor_point = cursor.point;
     let cursor_shape = cursor.shape;
-    let cells = display_iter
-        .map(|indexed| {
-            let cell = indexed.cell;
+    // Trim at the source, before allocating a CellSnapshot for every blank
+    // column. Keep a cell even on empty lines for hyperlink row offsets.
+    // A selection or OSC 11 override can paint the entire line, including
+    // padding, so leave the final decision to the per-cell paint pass there.
+    let trim = selection.is_none() && colors[NamedColor::Background as usize].is_none();
+    let offset = display_offset.min(i32::MAX as usize) as i32;
+    let mut cells = Vec::with_capacity(term.screen_lines());
+    for row in 0..term.screen_lines() {
+        let line = Line(row as i32 - offset);
+        let columns = &term.grid()[line][..];
+        let width = if trim {
+            columns
+                .iter()
+                .rposition(|cell| {
+                    cell.c != ' '
+                        || !cell.flags.is_empty()
+                        || cell.bg != VteColor::Named(NamedColor::Background)
+                        || cell.zerowidth().is_some_and(|chars| !chars.is_empty())
+                })
+                .map_or(1, |col| col + 1)
+        } else {
+            columns.len()
+        };
+        cells.extend(columns[..width].iter().enumerate().map(|(col, cell)| {
             let zerowidth = cell
                 .zerowidth()
                 .map(|chars| chars.to_vec())
                 .unwrap_or_default();
             let selected = selection.as_ref().is_some_and(|selection| {
+                let indexed = alacritty_terminal::grid::Indexed {
+                    point: TerminalPoint::new(line, Column(col)),
+                    cell,
+                };
                 selection.contains_cell(&indexed, cursor_point, cursor_shape)
             });
             (
-                indexed.point.line.0 + display_offset.min(i32::MAX as usize) as i32,
-                indexed.point.column.0,
+                row as i32,
+                col,
                 CellSnapshot {
                     c: cell.c,
                     zerowidth,
@@ -2158,8 +2182,8 @@ fn collect_snapshot(content: RenderableContent<'_>) -> RenderSnapshot {
                     selected,
                 },
             )
-        })
-        .collect();
+        }));
+    }
     let cursor = CursorSnapshot {
         shape: if display_offset == 0 {
             cursor_shape
@@ -3634,8 +3658,7 @@ mod protocol_tests {
                     let view = terminal.read(cx);
                     (view.viewport_origin, view.cell_width, view.line_height_px)
                 };
-                let cursor =
-                    collect_snapshot(terminal.read(cx).term.lock().renderable_content()).cursor;
+                let cursor = collect_snapshot(&terminal.read(cx).term.lock()).cursor;
                 assert_eq!(
                     anchor.origin,
                     point(
@@ -3846,7 +3869,7 @@ mod protocol_tests {
             12,
             2,
         );
-        let snapshot = collect_snapshot(term.renderable_content());
+        let snapshot = collect_snapshot(&term);
 
         let wide = &snapshot
             .cells
@@ -3892,7 +3915,7 @@ mod protocol_tests {
 
     fn plan_for(input: &str, columns: usize) -> TerminalPaintPlan {
         let term = parsed_term(input, columns, 2);
-        let snapshot = collect_snapshot(term.renderable_content());
+        let snapshot = collect_snapshot(&term);
         let palette = termior_theme::builtin_themes()[0].palette().clone();
         let default_bg = theme_color_to_hsla(palette.background);
         plan_terminal_paint(&snapshot, &palette, default_bg)
@@ -3976,11 +3999,27 @@ mod protocol_tests {
     }
 
     #[test]
+    fn sparse_snapshot_keeps_blank_rows_and_decorated_spaces() {
+        let term = parsed_term("a  中e\u{301}\r\n\r\nhttps://x\x1b[4m  \x1b[0m", 160, 48);
+        let snapshot = collect_snapshot(&term);
+        assert_eq!(snapshot.cells.len(), 6 + 1 + 11 + 45);
+        assert!(snapshot_to_text(&snapshot)
+            .0
+            .starts_with("a  中e\u{301}\n\nhttps://x"));
+        let (_, col, cell) = snapshot.cells.iter().rev().find(|c| c.0 == 2).unwrap();
+        assert_eq!(*col, 10);
+        assert!(cell.flags.contains(Flags::UNDERLINE));
+    }
+
+    #[test]
     fn do_not_trim_selected_colored_or_underlined_padding() {
-        let mut snap = collect_snapshot(
-            parsed_term(" \x1b[44m  \x1b[0;4m  \x1b[0m", 10, 2).renderable_content(),
-        );
-        snap.cells[8].2.selected = true;
+        let mut term = parsed_term(" \x1b[44m  \x1b[0;4m  \x1b[0m", 10, 2);
+        let point = TerminalPoint::new(Line(0), Column(8));
+        let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+        selection.update(point, Side::Right);
+        term.selection = Some(selection);
+        let mut snap = collect_snapshot(&term);
+        assert!(snap.cells[8].2.selected);
         let palette = termior_theme::builtin_themes()[0].palette().clone();
         let bg = theme_color_to_hsla(palette.background);
         let plan = plan_terminal_paint(&snap, &palette, bg);
@@ -4018,7 +4057,7 @@ mod protocol_tests {
     fn scrolled_history_is_mapped_back_into_viewport_rows() {
         let mut term = parsed_term("one\r\ntwo\r\nthree", 8, 2);
         term.scroll_display(Scroll::Delta(1));
-        let snapshot = collect_snapshot(term.renderable_content());
+        let snapshot = collect_snapshot(&term);
 
         assert_eq!(snapshot.cursor.shape, CursorShape::Hidden);
         assert!(snapshot
@@ -4031,7 +4070,7 @@ mod protocol_tests {
     #[test]
     fn snapshot_rows_map_viewport_rows_to_byte_offsets() {
         let term = parsed_term("see https://example.com/x now\r\nplain", 40, 3);
-        let snapshot = collect_snapshot(term.renderable_content());
+        let snapshot = collect_snapshot(&term);
         let (text, rows) = snapshot_to_text(&snapshot);
 
         let row0 = &rows[&0];

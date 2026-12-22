@@ -681,6 +681,7 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    terminal_echo_active: bool,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -1201,6 +1202,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    terminal_echo_active: false,
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
@@ -2279,6 +2281,17 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        // Termior: only the window receiving terminal echoes opts into
+        // low-latency presentation. Preserve the layer default for launch,
+        // auxiliary windows and either fullscreen mode.
+        if this.terminal_echo_active
+            && let Some(layer) = this.renderer.layer()
+        {
+            let sync = this.simple_fullscreen_state.is_some() || this.is_fullscreen();
+            if layer.displaySyncEnabled() != sync {
+                layer.setDisplaySyncEnabled(sync);
+            }
+        }
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
@@ -3552,7 +3565,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let lock = window_state.lock();
+    let mut lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
     let first_activation =
         is_active && !lock.activated_least_once && selector == sel!(windowDidBecomeKey:);
@@ -3576,6 +3589,13 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
             let _: () = msg_send![native_window, resignKeyWindow];
         }
         return;
+    }
+
+    if !is_active && lock.terminal_echo_active {
+        lock.terminal_echo_active = false;
+        if let Some(layer) = lock.renderer.layer() {
+            layer.setDisplaySyncEnabled(true);
+        }
     }
 
     let executor = lock.foreground_executor.clone();
@@ -3835,11 +3855,15 @@ pub fn request_interactive_frame(window: &gpui::Window) -> bool {
     let Some(state) = state else {
         return false;
     };
-    let lock = state.lock();
-    match &lock.frame_source {
-        FrameSource::DisplayLink(Some(source)) => source.request_interactive_frame(),
-        _ => false,
+    let mut lock = state.lock();
+    // Only the demand-driven macOS 27 source accepts this request.
+    if let FrameSource::DisplayLink(Some(source)) = &lock.frame_source
+        && source.request_interactive_frame()
+    {
+        lock.terminal_echo_active = true;
+        return true;
     }
+    false
 }
 
 /// Draw dirty UI after a key press without waiting for another display tick.
