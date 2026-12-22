@@ -20,7 +20,11 @@ fn deeply_nested_markdown_no_longer_overflows_the_stack() {
 
     // 修复前这里会栈溢出 abort；修复后必须正常返回。
     let text = document.plain_text();
-    println!("plain_text 长度 = {}，耗时 {:?}", text.len(), started.elapsed());
+    println!(
+        "plain_text 长度 = {}，耗时 {:?}",
+        text.len(),
+        started.elapsed()
+    );
     assert!(text.contains('x'), "内容必须保留");
 
     // 析构同样递归：显式 drop 必须安全。

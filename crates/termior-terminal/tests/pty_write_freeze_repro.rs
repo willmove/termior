@@ -18,12 +18,20 @@ use termior_terminal::{
 /// spawn 一个 shell，并在其中前台运行一个不读 stdin 的长命令。
 fn spawn_busy_child() -> TerminalBridge {
     let config = PtySessionConfig {
-        shell_program: Some(if cfg!(windows) { "cmd.exe".into() } else { "sh".into() }),
+        shell_program: Some(if cfg!(windows) {
+            "cmd.exe".into()
+        } else {
+            "sh".into()
+        }),
         ..PtySessionConfig::default()
     };
     let bridge = TerminalBridge::spawn(&config).expect("spawn PTY");
     std::thread::sleep(Duration::from_millis(1500));
-    let command = if cfg!(windows) { "ping -n 30 127.0.0.1\r" } else { "sleep 30\n" };
+    let command = if cfg!(windows) {
+        "ping -n 30 127.0.0.1\r"
+    } else {
+        "sleep 30\n"
+    };
     bridge
         .writer()
         .write_all(command.as_bytes())
@@ -81,7 +89,8 @@ fn blocking_write_does_not_hold_the_service_table_locks() {
     let writer_id = id.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = writer_service.write_stdin(&writer_id, &Controller::User, &vec![b'x'; 8 * 1024 * 1024]);
+        let result =
+            writer_service.write_stdin(&writer_id, &Controller::User, &vec![b'x'; 8 * 1024 * 1024]);
         let _ = tx.send(result.is_ok());
     });
     // 给写线程时间进入阻塞的 PTY 写。

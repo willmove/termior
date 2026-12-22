@@ -26,9 +26,8 @@ use std::{
 use termior_ai::{InlineCompleter, InlineCompletionContext, InlineCompletionResult};
 use termior_editor::{
     builtin_editor_themes, BufferEdit, CompletionController, EditorBuffer, EditorTheme,
-    HighlightKind, MAX_COUNT, Motion, SyntaxDocument, SyntaxLanguage, TextPoint, VimCommand,
-    VimEngine,
-    VimMode,
+    HighlightKind, Motion, SyntaxDocument, SyntaxLanguage, TextPoint, VimCommand, VimEngine,
+    VimMode, MAX_COUNT,
 };
 
 /// Editor-side debounce: how long after the last keystroke before a completion request fires

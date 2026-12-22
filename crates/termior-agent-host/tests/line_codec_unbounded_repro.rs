@@ -27,10 +27,15 @@ fn overlong_line_is_rejected_and_the_buffer_is_dropped() {
             Err(error) => break error,
         }
     };
-    println!("累计 {pushed} 字节后被拒绝：{error}（{:?}）", started.elapsed());
+    println!(
+        "累计 {pushed} 字节后被拒绝：{error}（{:?}）",
+        started.elapsed()
+    );
     assert!(error.to_string().contains("exceeds"), "{error}");
     // 缓冲必须回落：后续正常行仍然可用。
-    let messages = codec.push(b"{\"ok\":true}\n").expect("清空后必须能继续解析");
+    let messages = codec
+        .push(b"{\"ok\":true}\n")
+        .expect("清空后必须能继续解析");
     assert_eq!(messages.len(), 1);
 }
 

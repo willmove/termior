@@ -20,4 +20,4 @@ pub use completion::{CompletionController, CompletionState};
 pub use outline::{FileOutline, OutlineExtractor, OutlineSymbol, SymbolKind};
 pub use syntax::{HighlightKind, HighlightSpan, SyntaxDocument, SyntaxLanguage};
 pub use theme::{builtin_editor_themes, EditorTheme};
-pub use vim::{MAX_COUNT, Motion, VimCommand, VimEngine, VimMode};
+pub use vim::{Motion, VimCommand, VimEngine, VimMode, MAX_COUNT};

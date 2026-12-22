@@ -63,5 +63,6 @@ pub use restore::{
 };
 pub use session::{ManagedAgentSession, ManagedSessionState, PumpOutcome};
 pub use transport::{
-    MAX_LINE_BYTES, JsonRpcLineCodec, StdioCapture, StdioTransport, TransportCommand, TransportMessage,
+    JsonRpcLineCodec, StdioCapture, StdioTransport, TransportCommand, TransportMessage,
+    MAX_LINE_BYTES,
 };

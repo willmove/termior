@@ -135,6 +135,9 @@ mod tests {
         for _ in 0..3 {
             received.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
         }
-        assert_eq!(received, vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        assert_eq!(
+            received,
+            vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+        );
     }
 }

@@ -441,8 +441,7 @@ impl HookRunner {
         // `wait_timeout` 根本走不到 —— timeout 对写入阶段完全无效。因此把写入放到独立
         // 线程，主流程只按 timeout 等待子进程。写线程故意不 join：子进程被 kill 后孙进程
         // 可能仍持有管道读端，join 会把 run() 重新拖进阻塞。
-        let payload =
-            serde_json::to_vec(event).map_err(|error| self.failure(error.to_string()))?;
+        let payload = serde_json::to_vec(event).map_err(|error| self.failure(error.to_string()))?;
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
                 // 写失败（hook 提前退出或被 kill）不算 hook 失败：决策仍以 stdout 为准。

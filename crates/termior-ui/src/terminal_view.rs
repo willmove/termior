@@ -370,12 +370,9 @@ impl TerminalView {
         let input_service = command_service.clone();
         let input_session = command_session_id.clone();
         let input_queue = crate::terminal_input::TerminalInputQueue::spawn(move |bytes| {
-            if let Err(error) = write_user_input(
-                &input_service,
-                input_session.as_ref(),
-                &input_writer,
-                bytes,
-            ) {
+            if let Err(error) =
+                write_user_input(&input_service, input_session.as_ref(), &input_writer, bytes)
+            {
                 log::warn!("terminal input write failed: {error}");
             }
         })
@@ -3390,7 +3387,11 @@ mod protocol_tests {
     fn write_input_enqueues_instead_of_blocking_on_the_pty() {
         let mut cx = TestAppContext::single();
         let bridge = TerminalBridge::spawn(&PtySessionConfig {
-            shell_program: Some(if cfg!(windows) { "cmd.exe".into() } else { "sh".into() }),
+            shell_program: Some(if cfg!(windows) {
+                "cmd.exe".into()
+            } else {
+                "sh".into()
+            }),
             ..Default::default()
         })
         .unwrap();

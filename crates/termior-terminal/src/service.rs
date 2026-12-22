@@ -274,12 +274,7 @@ impl TerminalService for LocalTerminalService {
         // 句柄在锁内克隆、锁外写入：PTY 写入在子进程不读 stdin 时会长期阻塞
         // （实测 8 MiB 写入永不返回），绝不能持有 ptys / pane_writers 表锁，
         // 否则 resize / kill / release / session_ids 会一起卡死。
-        let pty = self
-            .ptys
-            .lock()
-            .map_err(|_| lock_error())?
-            .get(id)
-            .cloned();
+        let pty = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned();
         if let Some(pty) = pty {
             return pty
                 .writer
@@ -315,12 +310,7 @@ impl TerminalService for LocalTerminalService {
         cols: u16,
     ) -> Result<(), TerminalServiceError> {
         // 同 write_stdin：先在锁内取句柄，锁外再做可能阻塞的 ConPTY resize。
-        let pty = self
-            .ptys
-            .lock()
-            .map_err(|_| lock_error())?
-            .get(id)
-            .cloned();
+        let pty = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned();
         if let Some(pty) = pty {
             return pty
                 .bridge
@@ -337,12 +327,7 @@ impl TerminalService for LocalTerminalService {
             return Ok(());
         }
         // 同 write_stdin：kill 会 TerminateProcess / 等待子进程，必须在表锁之外做。
-        let pty = self
-            .ptys
-            .lock()
-            .map_err(|_| lock_error())?
-            .get(id)
-            .cloned();
+        let pty = self.ptys.lock().map_err(|_| lock_error())?.get(id).cloned();
         if let Some(pty) = pty {
             if pty.bridge.lock().map_err(|_| lock_error())?.kill().is_err() {
                 self.state.mark_unknown(id)?;

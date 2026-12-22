@@ -42,7 +42,11 @@ fn redact_output_never_grows_without_bound() {
     // 占位符本身含密钥时，输出长度必须等于"输入 + 替换增量"，不得逐轮膨胀。
     let redactor = StreamingRedactor::new(["ED".to_string(), "REDACTED".to_string()]);
     let report = redactor.redact("ED");
-    println!("两轮密钥后的输出：{:?}（{} 字节）", report.text, report.text.len());
+    println!(
+        "两轮密钥后的输出：{:?}（{} 字节）",
+        report.text,
+        report.text.len()
+    );
     assert!(
         report.text.len() <= 64,
         "输出必须保持有界，实测 {} 字节",
