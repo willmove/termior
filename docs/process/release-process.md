@@ -148,6 +148,16 @@ Before pushing a public tag, exercise new packaging steps with
 for review and skips publication. Check the six native jobs on a full run. Avoid the
 `linux_windows_only` option when verifying macOS changes.
 
+For macOS signing changes, also run a signed preflight on the reviewed branch:
+
+```bash
+gh workflow run release.yml --ref <branch> -f version=X.Y.Z -f macos_signed_preflight=true
+```
+
+This preflight builds both macOS architectures, uses the configured signing and
+notarization credentials, and uploads test artifacts without creating a release.
+It checks offline first launch on fresh macOS runners after downloading those artifacts.
+
 ## 5. Commit, tag, and push
 
 If the version is already prepared, skip the first two commands. Commit any packaging
@@ -198,8 +208,10 @@ See [desktop acceptance](desktop-workflows-0.4.md) for details.
   `MACOS_*` secrets supply the Developer ID identity, base64-encoded P12 and its password.
   The three `APPLE_API_*` secrets supply the App Store Connect team key ID, issuer ID and
   base64-encoded P8. With no API key settings, the workflow uses the Apple ID credentials.
-  For signed releases, verify that both jobs report `Accepted` and validate the stapled
-  DMG ticket. Branch builds skip signing and notarization.
+  Signed builds submit and staple the app before creating the tar.gz and DMG. They then
+  notarize and staple the signed DMG. The package checks validate the app ticket inside
+  each distribution. Verify that both notarization submissions report `Accepted`.
+  Branch builds skip signing and notarization unless the signed preflight is selected.
 - `Package (windows-x86_64)` and `Package (windows-aarch64)` — ZIP, Inno Setup 6.7.1
   `-setup.exe` and checksums. The job installs the matching executable and verifies the
   installed directory as well as the portable copy.

@@ -30,6 +30,15 @@ jobs:
       - run: npm ci
       - run: npm run icons:check
 
+  notarization-script:
+    name: macOS notarization script
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test macOS notarization script
+        run: python3 scripts/test-notarize-macos.py
+
   core:
     name: Core (${{ matrix.os }})
     strategy:

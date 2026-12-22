@@ -5,6 +5,7 @@ param(
     [ValidateSet("windows", "macos", "linux")]
     [string]$Platform,
     [string]$MacosSigningIdentity = "",
+    [switch]$MacosNotarize,
     [int]$MaxBinaryMiB = 60,
     [int]$MaxArchiveMiB = 100
 )
@@ -22,6 +23,9 @@ $artifactName = "termior-$Version-$Platform-$architecture"
 $stage = Join-Path $distRoot $artifactName
 $binaryName = if ($Platform -eq "windows") { "termior.exe" } else { "termior" }
 $binary = Join-Path $repoRoot "target/release/$binaryName"
+if ($MacosNotarize -and ($Platform -ne "macos" -or -not $MacosSigningIdentity)) {
+    throw "MacosNotarize requires the macOS platform and a signing identity"
+}
 
 function Set-TermiorReleaseSignature([string]$Path) {
     # Use a pre-provisioned Windows certificate, including hardware-backed keys.
@@ -151,6 +155,11 @@ switch ($Platform) {
             if ($LASTEXITCODE -ne 0) { throw "codesign failed for $app" }
             & codesign --verify --strict --verbose=2 $app
             if ($LASTEXITCODE -ne 0) { throw "codesign verification failed for $app" }
+            if ($MacosNotarize) {
+                # Staple the app before either archive is created.
+                & bash (Join-Path $repoRoot "scripts/notarize-macos.sh") $app
+                if ($LASTEXITCODE -ne 0) { throw "notarization failed for $app" }
+            }
         }
         $archive = Join-Path $distRoot "$artifactName.tar.gz"
         if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
@@ -160,7 +169,8 @@ switch ($Platform) {
         $dmgStage = Join-Path $distRoot "$artifactName-dmg"
         if (Test-Path -LiteralPath $dmgStage) { Remove-Item -LiteralPath $dmgStage -Recurse -Force }
         New-Item -ItemType Directory -Path $dmgStage | Out-Null
-        Copy-Item -Recurse -LiteralPath $app -Destination (Join-Path $dmgStage "Termior.app")
+        & ditto $app (Join-Path $dmgStage "Termior.app")
+        if ($LASTEXITCODE -ne 0) { throw "ditto failed for $app" }
         & ln -s /Applications (Join-Path $dmgStage "Applications")
         $dmg = Join-Path $distRoot "$artifactName.dmg"
         if (Test-Path -LiteralPath $dmg) { Remove-Item -LiteralPath $dmg -Force }
