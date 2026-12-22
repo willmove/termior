@@ -193,8 +193,13 @@ See [desktop acceptance](desktop-workflows-0.4.md) for details.
   Cargo and Termior sources and x86_64 AppImage inputs. The ARM64 AppImage has a separate
   [source supplement](../../packaging/rebuild-distributed-sources.md).
 - `Package (macos-x86_64)` and `Package (macos-aarch64)` — tar.gz, DMG and checksums.
-  The Intel runner builds the pinned cargo-about CLI from source. Developer ID signing
-  and notarization are conditional on the repository secrets listed in the workflow.
+  The Intel runner builds the pinned cargo-about CLI from source. Only `v*` tags use the
+  signing secrets in [release.yml](../../.github/workflows/release.yml). The three
+  `MACOS_*` secrets supply the Developer ID identity, base64-encoded P12 and its password.
+  The three `APPLE_API_*` secrets supply the App Store Connect team key ID, issuer ID and
+  base64-encoded P8. With no API key settings, the workflow uses the Apple ID credentials.
+  For signed releases, verify that both jobs report `Accepted` and validate the stapled
+  DMG ticket. Branch builds skip signing and notarization.
 - `Package (windows-x86_64)` and `Package (windows-aarch64)` — ZIP, Inno Setup 6.7.1
   `-setup.exe` and checksums. The job installs the matching executable and verifies the
   installed directory as well as the portable copy.
@@ -241,8 +246,8 @@ One-sentence summary of the release.
 ## Compatibility
 
 - State whether settings or persisted data require migration.
-- State relevant platform limitations. Termior's Windows and macOS installers are unsigned, so
-  SmartScreen or Gatekeeper bypass steps are normally required.
+- State the Windows signing status and the macOS signing and notarization results for
+  this release. Mention any expected SmartScreen or Gatekeeper warnings.
 - The Linux updater downloads a DEB. Update RPM, AppImage and portable copies manually.
 
 ## Downloads
@@ -278,8 +283,8 @@ One-sentence summary of the release.
 ## 兼容性
 
 - 说明设置或持久化数据是否需要迁移。
-- 说明相关的平台限制。Termior 的 Windows 与 macOS 安装包未签名，通常需要手动绕过
-  SmartScreen 或 Gatekeeper。
+- 根据本次发布结果，说明 Windows 签名状态、macOS 签名及公证状态，以及可能出现的
+  SmartScreen 或 Gatekeeper 提示。
 - Linux 应用内更新下载 DEB。RPM、AppImage 和便携版请手动更新。
 
 ## 下载

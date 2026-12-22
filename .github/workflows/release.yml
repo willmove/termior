@@ -118,37 +118,44 @@ jobs:
       - name: Build optimized binary
         if: matrix.platform != 'linux'
         run: cargo build -p termior --release --locked
-      # macOS signing and notarization activate only when these repository secrets are set:
+      # macOS tag builds use the following repository secrets:
       #   MACOS_CERTIFICATE_P12_BASE64       base64-encoded Developer ID Application certificate (.p12)
       #   MACOS_CERTIFICATE_PASSWORD         password protecting that .p12
       #   MACOS_SIGNING_IDENTITY             e.g. "Developer ID Application: Willmove (AB12CD34EF)"
-      #   APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID   notarytool credentials
-      # Without them the workflow still publishes, but macOS Gatekeeper will flag the download.
+      #   APPLE_API_KEY_ID / APPLE_API_ISSUER_ID / APPLE_API_PRIVATE_KEY_BASE64 (team .p8)
+      #   or APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID
       - name: Import macOS signing certificate
         if: matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
-          if [ -z "$MACOS_CERTIFICATE_P12_BASE64" ]; then
+          if [[ -z "$MACOS_CERTIFICATE_P12_BASE64$MACOS_CERTIFICATE_PASSWORD$MACOS_SIGNING_IDENTITY" ]]; then
             echo "MACOS_CERTIFICATE_P12_BASE64 not configured; publishing an unsigned package."
             exit 0
           fi
-          certificate="$RUNNER_TEMP/signing-certificate.p12"
+          : "${MACOS_CERTIFICATE_P12_BASE64:?Missing signing certificate}"
+          : "${MACOS_CERTIFICATE_PASSWORD:?Missing certificate password}"
+          : "${MACOS_SIGNING_IDENTITY:?Missing Developer ID identity}"
+          umask 077
+          certificate="$(mktemp "$RUNNER_TEMP/termior-p12.XXXXXXXX")"
+          trap 'rm -f "$certificate"' EXIT
           keychain="$RUNNER_TEMP/signing.keychain-db"
           keychain_password="$(openssl rand -hex 32)"
-          echo -n "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode --output "$certificate"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$certificate"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          security list-keychain -d user -s "$keychain"
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$keychain_password" "$keychain" >/dev/null
+          security find-identity -v -p codesigning "$keychain" | grep -F -- "$MACOS_SIGNING_IDENTITY" >/dev/null
       - name: Package with binary and archive size gates
         shell: pwsh
         env:
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_SIGNING_IDENTITY: ${{ matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGNING_IDENTITY || '' }}
         run: |
           $packageArgs = @{
             Version = "${{ steps.version.outputs.version }}"
@@ -160,21 +167,48 @@ jobs:
             $packageArgs.MacosSigningIdentity = $env:MACOS_SIGNING_IDENTITY
           }
           ./scripts/package-release.ps1 @packageArgs
+      - name: Remove temporary macOS signing keychain
+        if: always() && matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
       - name: Notarize and staple macOS disk image
         if: matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
+          TERMIOR_VERSION: ${{ steps.version.outputs.version }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_PRIVATE_KEY_BASE64: ${{ secrets.APPLE_API_PRIVATE_KEY_BASE64 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "$MACOS_SIGNING_IDENTITY" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; then
-            echo "macOS signing/notarization secrets not fully configured; skipping."
+          if [[ -z "$MACOS_SIGNING_IDENTITY" ]]; then
+            echo "Skipping notarization for unsigned package."
             exit 0
           fi
-          dmg="$(ls dist/termior-*-macos-*.dmg)"
-          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          if [[ -n "$APPLE_API_KEY_ID$APPLE_API_ISSUER_ID$APPLE_API_PRIVATE_KEY_BASE64" ]]; then
+            : "${APPLE_API_KEY_ID:?Missing App Store Connect key ID}"
+            : "${APPLE_API_ISSUER_ID:?Missing App Store Connect issuer ID}"
+            : "${APPLE_API_PRIVATE_KEY_BASE64:?Missing App Store Connect private key}"
+            umask 077
+            key="$(mktemp "$RUNNER_TEMP/termior-p8.XXXXXXXX")"
+            trap 'rm -f "$key"' EXIT
+            printf '%s' "$APPLE_API_PRIVATE_KEY_BASE64" | base64 --decode > "$key"
+            auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+          else
+            auth=(--apple-id "${APPLE_ID:?Missing Apple ID}"
+                  --password "${APPLE_APP_SPECIFIC_PASSWORD:?Missing app-specific password}"
+                  --team-id "${APPLE_TEAM_ID:?Missing team ID}")
+          fi
+          dmg="dist/termior-$TERMIOR_VERSION-macos-$TERMIOR_ARCH.dmg"
+          codesign --verify --strict "$dmg"
+          result="$(xcrun notarytool submit "$dmg" "${auth[@]}" --wait --output-format json)"
+          jq '{id, status, message}' <<< "$result"
+          jq -e '.status == "Accepted"' <<< "$result" >/dev/null
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
           # Stapling changes the DMG bytes, so the packaging checksum must be regenerated.
