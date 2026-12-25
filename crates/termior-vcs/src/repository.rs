@@ -226,7 +226,7 @@ impl GitRepository {
     pub fn diff_file(&self, relative: impl AsRef<Path>, staged: bool) -> Result<String, GitError> {
         let relative = self.checked_relative(relative)?;
         let mut options = DiffOptions::new();
-        options.pathspec(&relative);
+        options.pathspec(&relative)?;
         let diff = if staged {
             let head_tree = self
                 .repo
@@ -309,7 +309,7 @@ impl GitRepository {
             .repo
             .branches(Some(git2::BranchType::Local))?
             .filter_map(Result::ok)
-            .filter_map(|(branch, _)| branch.name().ok().flatten().map(str::to_owned))
+            .filter_map(|(branch, _)| branch.name().ok().map(str::to_owned))
             .collect::<Vec<_>>();
         names.sort();
         Ok(names)
@@ -449,7 +449,7 @@ impl GitRepository {
         let tree = commit.tree()?;
         let parent_tree = commit.parent(0).ok().and_then(|parent| parent.tree().ok());
         let mut options = DiffOptions::new();
-        options.pathspec(&relative);
+        options.pathspec(&relative)?;
         let diff =
             self.repo
                 .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut options))?;
