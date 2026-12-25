@@ -1176,6 +1176,7 @@ impl gpui::Render for WorkspaceView {
                     )
             })
             .collect::<Vec<_>>();
+        let workspace_handle = cx.entity();
         let new_tab_button = gpui::component::h_flex()
             .flex_none()
             .ml_1()
@@ -2057,6 +2058,11 @@ impl gpui::Render for WorkspaceView {
                                         .menu(overflow)
                                         .max_width(px(if overflow {118.}else{210.}))
                                         .selected_index(selected_index)
+                                        .on_reorder(move |from, to, _, cx| {
+                                            workspace_handle.update(cx, |workspace, cx| {
+                                                workspace.reorder_tab(from, to, cx);
+                                            });
+                                        })
                                         .children(tab_buttons),
                                 ))
                             })

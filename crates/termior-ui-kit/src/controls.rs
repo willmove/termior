@@ -25,13 +25,26 @@ pub enum ButtonKind {
     Danger,
 }
 
+fn identified_button(id: impl Into<gpui::ElementId>) -> Button {
+    let id = id.into();
+    let accessibility_id = match &id {
+        gpui::ElementId::Name(name) => Some(name.clone()),
+        gpui::ElementId::NamedInteger(name, index) => {
+            Some(SharedString::from(format!("{name}-{index}")))
+        }
+        gpui::ElementId::Integer(index) => Some(SharedString::from(format!("button-{index}"))),
+        _ => None,
+    };
+    Button::new(id).when_some(accessibility_id, |button, id| button.accessibility_id(id))
+}
+
 pub fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     kind: ButtonKind,
     _palette: &ResolvedPalette,
 ) -> Button {
-    let button = Button::new(id)
+    let button = identified_button(id)
         .label(label)
         .small()
         .h(px(height::REGULAR))
@@ -55,7 +68,7 @@ pub fn icon_button(
     _palette: &ResolvedPalette,
 ) -> Button {
     let label = label.into();
-    Button::new(id)
+    identified_button(id)
         .ghost()
         .accessibility_label(label.clone())
         .tooltip(label)

@@ -15,13 +15,13 @@ mod system_notifications;
 #[cfg(feature = "screen-capture")]
 mod screen_capture;
 
-use gpui_apple::metal_renderer as renderer;
+use gpui_platform_apple::metal_renderer as renderer;
 
 pub mod metal_renderer {
-    pub use gpui_apple::metal_renderer::SurfaceBounds;
+    pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
 
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-    pub use gpui_apple::metal_renderer::MetalHeadlessRenderer;
+    pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer;
 }
 
 mod platform;
@@ -38,13 +38,12 @@ use std::{ffi::CStr, ops::Range};
 
 pub(crate) use display::*;
 pub(crate) use display_link::*;
-pub(crate) use gpui_apple::{AppleActivity, AppleDispatcher, main_thread_marker};
+pub(crate) use gpui_platform_apple::{AppleActivity, AppleDispatcher, main_thread_marker};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;
-// Termior: schedule a short PTY echo on the existing window frame source.
 pub use window::request_interactive_frame;
 
 trait BoolExt {

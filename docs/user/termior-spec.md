@@ -67,7 +67,7 @@ Termior 是一个从零开始设计的新项目，产品能力、交互模型与
 
 | 领域 | Termior 方案 | 理由 / 备注 |
 |---|---|---|
-| 应用框架 | **GPUI Kit**（GPUI Pre 运行时） | 单进程原生 GPU 渲染，使用 Entity/Context 构建事件驱动 UI |
+| 应用框架 | **GPUI Kit**（官方 GPUI 运行时） | 单进程原生 GPU 渲染，使用 Entity/Context 构建事件驱动 UI |
 | UI 组件 | **GPUI Component + `termior-ui-kit`** | 通过 Kit 使用组件，在内部适配主题、图标和控件语义，业务状态保留在各自模块 |
 | 应用状态 | GPUI `Entity`/`Context` 模型 | 每个子系统维护一个核心 Entity，通过事件更新状态 |
 | 终端仿真 | **alacritty_terminal**（VTE 解析 + 网格模型）+ GPUI 自绘 | 解析、网格状态和渲染职责清晰分离，兼顾性能与兼容性 |

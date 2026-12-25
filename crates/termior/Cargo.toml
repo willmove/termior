@@ -22,7 +22,7 @@ env_logger = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reuse Kit's patched platform for a coalesced PTY frame on macOS 27.
-gpui_macos = { package = "gpui-pre-macos", version = "=0.3.16", default-features = false }
+gpui_macos = { package = "gpui_platform_macos", version = "=0.3.0", default-features = false }
 # Same AppKit and Metal bindings as GPUI, for the first window only.
 objc2 = "0.6"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }

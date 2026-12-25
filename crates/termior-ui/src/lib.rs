@@ -320,6 +320,15 @@ impl WorkspaceState {
         }
     }
 
+    pub fn reorder_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
+
     pub fn switch_index(&mut self, one_based: usize) -> Result<(), WorkspaceError> {
         let tab = self
             .tabs
@@ -611,6 +620,32 @@ mod tests {
 
         assert_eq!(removed.len(), 2);
         assert_eq!(ws.active_tab().unwrap().layout.panes(), vec![second]);
+    }
+
+    #[test]
+    fn reorder_tab_preserves_identity_active_tab_and_json_order() {
+        let mut ws = WorkspaceState::new("/workspace");
+        let first = ws.new_tab(TabKind::Terminal, "one", false);
+        let second = ws.new_tab(TabKind::Editor, "two", false);
+        let third = ws.new_tab(TabKind::Terminal, "three", false);
+        ws.switch_to(first).unwrap();
+
+        assert!(ws.reorder_tab(0, 2));
+        assert_eq!(
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, third, first]
+        );
+        assert_eq!(ws.active, Some(first));
+        assert!(!ws.reorder_tab(2, 3));
+        assert!(!ws.reorder_tab(3, 0));
+
+        let restored: WorkspaceState =
+            serde_json::from_str(&serde_json::to_string(&ws).unwrap()).unwrap();
+        assert_eq!(
+            restored.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, third, first]
+        );
+        assert_eq!(restored.active, Some(first));
     }
 
     #[test]

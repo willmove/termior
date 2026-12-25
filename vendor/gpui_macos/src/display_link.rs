@@ -2,7 +2,7 @@
 //!
 //! Termior uses CoreVideo on macOS 27 and the upstream link on other systems.
 //! On macOS 14 through 26 a window is paced by its view's `CADisplayLink`
-//! ([`gpui_apple::display_link::DisplayLink`]). Earlier systems use the shared
+//! ([`gpui_platform_apple::display_link::DisplayLink`]). Earlier systems use the shared
 //! `CVDisplayLink` registry described below ([`WindowFrameSource`]).
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
@@ -62,8 +62,8 @@ use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
 use gpui::{FrameRequestSource, PlatformFrameSignal};
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
-use scheduler::Instant;
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map},

@@ -6,7 +6,9 @@
 
 ## 决策
 
-应用入口、视图层和共享控件使用工作区提供的同一个 `gpui-kit = 0.13.0`。Cargo 依赖别名保留为 `gpui`，让宏和原生绘制路径都指向 Kit 的重导出。按 [Kit 安装说明](https://gpui-kit.com/zh-CN/docs/installation/) 和 [0.13.0 发布记录](https://github.com/longbridge/gpui-kit/releases/tag/v0.13.0) 使用配套的 GPUI Base、Component、Assets 和 GPUI Pre 0.3.16。工具链固定为 [Rust 1.100.1](https://blog.rust-lang.org/releases/)，CI 和 Linux 打包镜像同步。
+应用入口、视图层和共享控件使用工作区提供的同一个 `gpui-kit = 1.1.0`。Cargo 依赖别名保留为 `gpui`，让宏和原生绘制路径都指向 Kit 的重导出。按 [Kit 安装说明](https://gpui-kit.com/zh-CN/docs/installation/) 和 [1.1.0 发布记录](https://github.com/longbridge/gpui-kit/releases/tag/v1.1.0) 使用配套的 GPUI Base、Component、Assets 和官方 GPUI 0.3.0。工具链固定为 [Rust 1.100.1](https://blog.rust-lang.org/releases/)，CI 和 Linux 打包镜像同步。
+
+2026-12-25 从 0.13.0 升级。默认运行时由 GPUI Pre 0.3.16 切到官方 GPUI 0.3.0，本地平台补丁相应迁移到 `gpui_platform_macos`、`gpui_renderer_d3d11`、`gpui_renderer_wgpu` 和 `wgpu-hal 31.0.0`。工作区标签栏启用 Kit 1.1 的 `on_reorder`，只重排现有标签并保存顺序；共享按钮以既有元素 ID 设置 `accessibility_id`。首次迁移时的组件分工与性能测量仍保留在下文。
 
 旧决策的主要约束是两套不兼容的 Zed 修订以及定制 Windows 后端。现在应用和控件由一个入口提供，窗口通过异步 `open_window` 挂载 Kit Root。快速连续打开设置、SSH 管理器或认证窗口时复用正在创建的窗口，关闭后只保留弱引用。删除旧的 Windows 与 sum_tree 补丁，Linux 软件渲染仍使用两处[兼容补丁](../../vendor/README.md)。
 
@@ -28,7 +30,7 @@
 
 ## 升级和验证
 
-- 按 Cargo.lock 的实际桌面依赖图检查运行时。锁文件可包含可选的 GPUI Fast 包，`cargo tree --locked -p termior -e normal` 应只有一个活跃的 GPUI Pre 版本。
+- 按 Cargo.lock 的实际桌面依赖图检查运行时。锁文件可包含可选的 GPUI Fast 包，`cargo tree --locked -p termior -e normal` 应只有一个活跃的官方 GPUI 版本。
 - UI 输入回归覆盖标签切换与关闭、Markdown 源码焦点、中文与非 BMP 选区、CRLF 文件保存和撤销、终端搜索、工作区命令及文件树第 512 行。
 - 自动化时间计算使用 Jiff。按 [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) 和 [RUSTSEC-2026-0555](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) 移除 chrono 及 chrono-tz 直接依赖。测试覆盖夏令时空档、重复时间的首次执行和时间戳越界。
 - 自动化任务仍每两秒轮询。面板关闭时只在工具栏上的规则数变化时请求重绘。面板展开时会跟踪磁盘用量和任务数据。任务执行、完成和审批通知独立保留。

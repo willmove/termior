@@ -339,6 +339,19 @@ impl WorkspaceView {
             cx.notify();
         }
     }
+    pub(super) fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if !self.model.reorder_tab(from, to) {
+            return;
+        }
+        if from < self.tabs.len() && to < self.tabs.len() {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+        }
+        self.tab_scroll_target = None;
+        self.schedule_layout_save(cx);
+        cx.notify();
+    }
+
     pub(super) fn activate_runtime(&mut self, id: TabId, cx: &mut Context<Self>) {
         let _ = self.model.switch_to(id);
         // No per-pane activation hook is needed now that the embedded WebView is gone

@@ -1,14 +1,14 @@
 # GPUI Kit platform patches
 
-The workspace uses GPUI Kit 0.13.0 and its matching GPUI Pre 0.3.16 runtime.
+The workspace uses GPUI Kit 1.1.0 and its matching official GPUI 0.3.0 runtime.
 The patched crates are crates.io sources with their published version,
 licenses, normalized Cargo manifest and original source. The workspace lockfile
 pins their dependencies. Termior changes are marked in the Rust files.
 
-## gpui_macos (gpui-pre-macos 0.3.16)
+## gpui_macos (gpui_platform_macos 0.3.0)
 
 The published crate has SHA-256
-`c4dc5323d8d8a3285a457b6122c035341df2130a720f91dfaa808f94777eee78`.
+`c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd`.
 The patch changes `src/window.rs`, `src/display_link.rs` and `src/gpui_macos.rs`.
 On macOS 27, the view's CADisplayLink delayed both key dispatch and visible
 terminal echo. Use GPUI's existing shared CVDisplayLink on that OS release.
@@ -46,10 +46,10 @@ before carrying it forward. Check key-to-screen time, delayed shell startup,
 repeated new tabs, idle CPU and sustained rendering. See the
 [macOS measurements](../docs/process/macos-input-2026-12-21.md).
 
-## gpui_d3d11 (gpui-pre-d3d11 0.3.16)
+## gpui_d3d11 (gpui_renderer_d3d11 0.3.0)
 
 The published crate has SHA-256
-`12b6dcd2d72f51b62968b5824ffd44bc14ad6de8ee5c4dcf24e35f2d8c72942c`.
+`45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447`.
 In `src/directx_atlas.rs` the first packed
 glyph or icon page for each unused format starts at 512 × 512, the largest
 non-dedicated tile size. Subsequent pages and image pages retain their
@@ -63,9 +63,12 @@ Consecutive sprite batches at the same depth reuse the viewport.
 An opaque solid quad covering every pixel with square corners and no
 borders can supply both clear values. The opaque pass then skips that
 background and all earlier quads, preserving the original depth indices. On Windows
-run `cargo test --locked -p gpui-pre-d3d11 --lib` after upgrades.
+run `cargo test --locked -p gpui_renderer_d3d11 --lib` after upgrades.
 
-## gpui_wgpu (gpui-pre-wgpu 0.3.16)
+## gpui_wgpu (gpui_renderer_wgpu 0.3.0)
+
+The published crate has SHA-256
+`4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60`.
 
 In src/wgpu_context.rs the instance reads WGPU_BACKEND. This allows
 termior-ui::gpu::prepare to select OpenGL on systems without an accessible
@@ -93,11 +96,16 @@ To exercise the renderer tests, use a scratch checkout. The published
 crate omits its upstream test fixtures. Restore Lilex Regular and Bold,
 IBM Plex Sans Regular under `assets/fonts` and `GpuiTestColor.ttf` under
 `vendor/gpui/test_fonts` from the GPUI revision in the manifest. Add
-`naga = { version = "30", features = ["wgsl-in"] }` to the scratch crate's
-dependencies for shader validation. Run
-`cargo test -p gpui-pre-wgpu --lib` with a working Linux GPU or Mesa.
+`naga = { version = "31", features = ["wgsl-in"] }` to the scratch crate's
+dependencies for shader validation. The published manifest also omits GPUI's
+test-support development dependency; restore `gpui = { version = "=0.3.0",
+features = ["test-support"] }`. Run the scratch crate's library tests with a
+working Linux GPU or Mesa.
 
-## wgpu-hal 30.0.2
+## wgpu-hal 31.0.0
+
+The published crate has SHA-256
+`f6e783dcf9c85f07151b45c037edbff03f9e99496b61c297d20d5ab4b496225e`.
 
 In src/gles/egl.rs, prefer an OpenGL 4.5 context for storage-buffer shaders,
 then fall back to upstream OpenGL 3.3 and GLES. If an XCB display is used

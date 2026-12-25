@@ -6,6 +6,10 @@
 
 Rust 固定在 `rust-toolchain.toml` 的 1.100.1。升级时同步 `clippy.toml`、CI 和 Linux 镜像。按 [ADR 0008](../adr/0008-gpui-kit.md) 对齐 GPUI Kit、运行时与 [图形后端补丁](../../vendor/README.md)。本页带日期的旧记录仅说明当时的依赖图。
 
+## 2026 年 12 月 25 日 GPUI Kit 1.1.0 升级
+
+GPUI Kit 从 0.13.0 升到 1.1.0，默认运行时从 GPUI Pre 0.3.16 切到官方 GPUI 0.3.0。根 `[patch.crates-io]` 改用 `gpui_platform_macos`、`gpui_renderer_d3d11`、`gpui_renderer_wgpu` 和 `wgpu-hal 31.0.0`，保留 macOS 帧调度、D3D 图集/深度、WGPU 后端选择及 Mesa 兼容修复。Kit 的 `TabBar::on_reorder` 用于工作区标签排序，共享按钮设置稳定的 `accessibility_id`；编辑器仍由 `termior-editor` 单独管理撤销历史。
+
 ## 2026 年 12 月 13 日桌面依赖升级
 
 GPUI Kit 0.13.0 使用 GPUI Pre 0.3.16。依赖解析回到 crates.io，移除旧 Zed Git 源及 Windows、sum_tree 补丁。更新 `notify`、`keyring`、`reqwest`、`sysinfo`、`tree-sitter` 及各语言解析器。本地自动化调度迁到 Jiff 1.1.1，保留 IANA 时区数据。NFR 工具只采样被测子进程。凭据通过 keyring 4 的 v1 接口访问系统后端。

@@ -1444,6 +1444,62 @@ mod tab_focus_tests {
     }
 
     #[gpui::test]
+    fn dragging_tab_reorders_model_and_runtime_without_recreating_it(cx: &mut TestAppContext) {
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            crate::updater::init(cx);
+            WorkspaceView::from_startup(
+                std::env::temp_dir(),
+                false,
+                (Settings::default(), None, None),
+                cx,
+            )
+        });
+        let (first, second, third) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.create_editor(window, cx);
+                let first = ws.model.active.unwrap();
+                ws.create_editor(window, cx);
+                let second = ws.model.active.unwrap();
+                ws.create_editor(window, cx);
+                (first, second, ws.model.active.unwrap())
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let first_editor = cx.update(|_, cx| editor_focus_handle(workspace.read(cx), first, cx));
+        let from = tab_header_bounds(first, cx).center();
+        let target = tab_header_bounds(third, cx);
+        let at = gpui::point(target.center().x + gpui::px(10.), target.center().y);
+
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(from.x + gpui::px(10.), from.y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.model.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                [second, third, first]
+            );
+            assert_eq!(
+                ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                [second, third, first]
+            );
+            assert_eq!(ws.model.active, Some(third));
+            assert_eq!(editor_focus_handle(ws, first, cx), first_editor);
+        });
+    }
+
+    #[gpui::test]
     fn kit_tab_close_button_does_not_activate_the_removed_tab(cx: &mut TestAppContext) {
         let (ws, vcx) = cx.add_window_view(|_, cx| {
             crate::updater::init(cx);
@@ -1475,7 +1531,12 @@ mod tab_focus_tests {
     fn switching_tabs_by_keyboard_keeps_focus_in_pane(cx: &mut TestAppContext) {
         let (workspace, cx) = cx.add_window_view(|_window, cx| {
             crate::updater::init(cx);
-            WorkspaceView::new(std::env::temp_dir(), false, cx)
+            WorkspaceView::from_startup(
+                std::env::temp_dir(),
+                false,
+                (Settings::default(), None, None),
+                cx,
+            )
         });
 
         let (tab_a, tab_b) = cx.update(|window, cx| {

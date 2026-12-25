@@ -91,7 +91,7 @@ crates/
 
 ### Build and verify
 
-Use Rust 1.100.1 from `rust-toolchain.toml`, the native build toolchain and the platform dependencies for GPUI Kit 0.13.0. See [ADR 0008](docs/adr/0008-gpui-kit.md) for the runtime pin and measurements.
+Use Rust 1.100.1 from `rust-toolchain.toml`, the native build toolchain and the platform dependencies for GPUI Kit 1.1.0. See [ADR 0008](docs/adr/0008-gpui-kit.md) for the runtime pin and measurements.
 
 #### Windows: activate the MSVC environment first
 
@@ -275,7 +275,7 @@ crates/
 
 ### 构建与验证
 
-使用 `rust-toolchain.toml` 固定的 Rust 1.100.1、平台原生编译工具及 GPUI Kit 0.13.0 所需的系统依赖。运行时选择和实测数据见 [ADR 0008](docs/adr/0008-gpui-kit.md)。
+使用 `rust-toolchain.toml` 固定的 Rust 1.100.1、平台原生编译工具及 GPUI Kit 1.1.0 所需的系统依赖。运行时选择和实测数据见 [ADR 0008](docs/adr/0008-gpui-kit.md)。
 
 #### Windows：先加载 MSVC 开发环境
 

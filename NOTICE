@@ -92,9 +92,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-GPUI Kit, GPUI Base, GPUI Component and GPUI Kit Assets 0.13.0
+GPUI Kit, GPUI Base, GPUI Component and GPUI Kit Assets 1.1.0
 (https://github.com/longbridge/gpui-kit) are used under Apache-2.0.
-GPUI Pre 0.3.16 is derived from GPUI by Zed Industries, Inc.
-The local gpui-pre-wgpu copy honors the requested graphics backend.
-The local wgpu-hal 30.0.2 copy includes Termior's XCB display and OpenGL
+The official GPUI 0.3.0 family is derived from GPUI by Zed Industries, Inc.
+The local gpui_renderer_wgpu copy honors the requested graphics backend.
+The local wgpu-hal 31.0.0 copy includes Termior's XCB display and OpenGL
 context fallbacks. See vendor/README.md for the modifications.

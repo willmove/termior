@@ -29,7 +29,7 @@ members = [
 exclude = ["vendor/gpui_wgpu", "vendor/wgpu-hal", "vendor/gpui_d3d11", "vendor/gpui_macos"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "MIT"
 authors = ["Termior Contributors"]
@@ -38,7 +38,7 @@ repository = "https://github.com/willmove/termior"
 # 统一版本管理（对齐 Spec §3.1「版本与依赖纪律」）
 [workspace.dependencies]
 # Kit re-exports its pinned GPUI runtime, including the procedural macro paths.
-gpui = { package = "gpui-kit", version = "=0.13.0" }
+gpui = { package = "gpui-kit", version = "=1.1.0" }
 termior-ssh = { path = "crates/termior-ssh" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -136,7 +136,7 @@ opt-level = 3
 
 # GPUI renderer patches. See vendor/README.md.
 [patch.crates-io]
-gpui-pre-macos = { path = "vendor/gpui_macos" }
-gpui-pre-d3d11 = { path = "vendor/gpui_d3d11" }
-gpui-pre-wgpu = { path = "vendor/gpui_wgpu" }
+gpui_platform_macos = { path = "vendor/gpui_macos" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_d3d11" }
+gpui_renderer_wgpu = { path = "vendor/gpui_wgpu" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
