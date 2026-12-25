@@ -45,7 +45,7 @@ pub use list::{list_row, list_row_meta};
 #[cfg(feature = "gpui-kit")]
 pub use menu::{menu_hint, menu_item, menu_panel, menu_separator};
 #[cfg(feature = "gpui-kit")]
-pub use scroll::scrollbar;
+pub use scroll::{hover_scrollbar_exit_guard, scrollbar};
 
 /// Key context for views that read Tab, Shift+Tab and the platform copy chord
 /// as raw keys (the terminal completes on Tab and interrupts on Ctrl+C).
@@ -72,6 +72,14 @@ fn bind_raw_keys(cx: &mut gpui::App) {
     ]);
 }
 
+#[cfg(feature = "gpui-kit")]
+fn ensure_hover_scrollbars(cx: &mut gpui::App) {
+    use gpui::component::{scroll::ScrollbarMode, Theme};
+    if Theme::global(cx).scrollbar_mode != ScrollbarMode::Hover {
+        Theme::set_scrollbar_mode(ScrollbarMode::Hover, cx);
+    }
+}
+
 /// Initialize the component globals once per App (including isolated test apps).
 #[cfg(feature = "gpui-kit")]
 pub fn init(cx: &mut gpui::App) {
@@ -79,6 +87,7 @@ pub fn init(cx: &mut gpui::App) {
         gpui::init(cx);
         bind_raw_keys(cx);
     }
+    ensure_hover_scrollbars(cx);
     gpui::component::set_locale(termior_i18n::current_locale());
 }
 
@@ -107,5 +116,6 @@ pub fn init_with_monospace(cx: &mut gpui::App, family: gpui::SharedString) {
     theme.light_theme = light;
     theme.dark_theme = dark;
     Theme::change(ThemeMode::Light, None, cx);
+    ensure_hover_scrollbars(cx);
     gpui::component::set_locale(termior_i18n::current_locale());
 }

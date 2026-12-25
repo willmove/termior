@@ -393,6 +393,7 @@ impl gpui::Render for SettingsView {
             .size_full()
             .bg(crate::ui::color(p.background))
             .text_color(crate::ui::color(p.foreground))
+            .child(termior_ui_kit::hover_scrollbar_exit_guard())
             .child(
                 div()
                     .id("settings-nav")

@@ -2,7 +2,7 @@
 //! persistent SFTP client; transfers retain the existing cancellable PTY jobs.
 use super::helpers::{explorer_icon, gpui_color, remote_icon_kind};
 use super::*;
-use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::scroll::{ScrollableElement as _, Scrollbar};
 use termior_ssh::{Connection, Profile, SessionKind, Transfer};
 
 pub(super) fn is_browser_connection(connection: &Connection) -> bool {
@@ -1408,10 +1408,23 @@ impl WorkspaceView {
                     }),
             );
         }
-        local = local.child(rows).child(div().py_1().text_xs().child(tf!(
-            "sftp.local_footer",
-            "count" => tn!(state.entries.len(), "sftp.item_count")
-        )));
+        local = local
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(rows)
+                    .child(Scrollbar::vertical(&state.scroll)),
+            )
+            .child(div().py_1().text_xs().child(tf!(
+                "sftp.local_footer",
+                "count" => tn!(state.entries.len(), "sftp.item_count")
+            )));
         let remote_drop = remote_path.clone();
         let remote_external = remote_path.clone();
         let remote = div()

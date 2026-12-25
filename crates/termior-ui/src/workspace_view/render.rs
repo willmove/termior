@@ -660,43 +660,60 @@ impl WorkspaceView {
                                 },
                             ),
                         )
-                        .child(
+                        .child({
+                            let results_mode = matches!(
+                                self.command_mode,
+                                CommandMode::FindFile | CommandMode::SearchContent
+                            );
                             div()
-                                .id("explorer-scroll")
+                                .relative()
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .overflow_x_scroll()
-                                .when(
-                                    matches!(
-                                        self.command_mode,
-                                        CommandMode::FindFile | CommandMode::SearchContent
-                                    ),
-                                    |el| el.overflow_y_scroll(),
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("explorer-scroll")
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .overflow_x_scroll()
+                                        .when(results_mode, |el| {
+                                            el.overflow_y_scroll()
+                                                .track_scroll(&self.explorer_results_scroll)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    this.show_explorer_context_menu(
+                                                        background_target.clone(),
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .children(rows)
+                                        .children(
+                                            (self.explorer.is_some()
+                                                && !self.explorer_deep_indexing
+                                                && self.explorer.as_ref().is_some_and(|index| {
+                                                    index.entries().is_empty()
+                                                }))
+                                            .then(|| {
+                                                empty_hint(
+                                                    t!("empty.no_visible_files"),
+                                                    &self.palette,
+                                                )
+                                            }),
+                                        ),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        this.show_explorer_context_menu(
-                                            background_target.clone(),
-                                            event.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .children(rows)
-                                .children(
-                                    (self.explorer.is_some()
-                                        && !self.explorer_deep_indexing
-                                        && self
-                                            .explorer
-                                            .as_ref()
-                                            .is_some_and(|index| index.entries().is_empty()))
-                                    .then(|| {
-                                        empty_hint(t!("empty.no_visible_files"), &self.palette)
-                                    }),
-                                ),
-                        )
+                                .when(results_mode, |el| {
+                                    el.child(Scrollbar::vertical(&self.explorer_results_scroll))
+                                })
+                        })
                         .children(self.explorer_skipped_footer(cx))
                         .into_any_element()
                 }
@@ -2023,6 +2040,7 @@ impl gpui::Render for WorkspaceView {
                 background_layer_element(background_layer),
                 |root, element| root.child(element),
             )
+            .child(termior_ui_kit::hover_scrollbar_exit_guard())
             .child(
                 // Kit owns platform hit testing, drag, double click and window controls.
                 // Occlude the interactive groups and keep a dedicated drag gap.

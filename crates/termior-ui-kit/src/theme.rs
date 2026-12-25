@@ -38,6 +38,7 @@ pub fn set_palette(cx: &mut App, palette: ResolvedPalette) {
     }
     // Theme::update also synchronizes Base's semantic tokens (scrollbars, splitters).
     Theme::update(cx, |theme| {
+        theme.scrollbar_mode = gpui::component::scroll::ScrollbarMode::Hover;
         let t = &mut theme.colors;
         t.background = color(p.background).into();
         t.foreground = color(p.foreground).into();

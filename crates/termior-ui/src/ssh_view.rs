@@ -1149,6 +1149,7 @@ impl Render for SshView {
                 .flex()
                 .flex_col()
                 .gap(px(space::MD))
+                .child(termior_ui_kit::hover_scrollbar_exit_guard())
                 .track_focus(&self.focus)
                 // Kit's Root binds Tab to focus traversal; the form orders its
                 // own fields and keeps the key.
@@ -1656,6 +1657,7 @@ impl Render for SshView {
             .flex()
             .flex_col()
             .gap(px(space::MD))
+            .child(termior_ui_kit::hover_scrollbar_exit_guard())
             .child(
                 div()
                     .text_size(px(font_size::HEADING))

@@ -19,7 +19,7 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, Hsla,
     InputHandler, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    ScrollEvent, SharedString, Size, StatefulInteractiveElement, StrikethroughStyle, Styled,
     Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window,
 };
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
@@ -40,6 +40,7 @@ use termior_ui_kit::{tokens, Icon, SearchOverlay};
 
 use crate::keystroke::{encode_paste, keystroke_to_pty_bytes};
 use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui::AppContext as _;
 
 mod history_search;
@@ -136,7 +137,8 @@ pub struct TerminalView {
     /// 是否为 WSL 会话（影响 cd 注入的路径形式）。
     is_wsl: bool,
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    cached_frame: Option<Rc<TerminalFrame>>,
+    cached_frame: Option<(usize, Rc<TerminalFrame>)>,
+    scrollbar_viewport: Rc<Cell<Bounds<Pixels>>>,
     palette: ResolvedPalette,
     focus_handle: FocusHandle,
     /// PTY 字节消费任务（持有以避免被取消）。
@@ -549,6 +551,7 @@ impl TerminalView {
             is_wsl,
             term,
             cached_frame: None,
+            scrollbar_viewport: Rc::new(Cell::new(Bounds::default())),
             palette,
             focus_handle,
             _consumer: consumer,
@@ -1335,10 +1338,15 @@ impl TerminalView {
     /// the visible grid's layout-independent paint plan. GPUI still paints
     /// every requested frame with the current origin, scale and font.
     fn terminal_frame(&mut self) -> Rc<TerminalFrame> {
-        if let Some(frame) = &self.cached_frame {
-            return frame.clone();
+        let term = self.term.lock();
+        let display_offset = term.grid().display_offset();
+        if let Some((cached_offset, frame)) = &self.cached_frame {
+            if *cached_offset == display_offset {
+                return frame.clone();
+            }
         }
-        let snapshot = collect_snapshot(&self.term.lock());
+        let snapshot = collect_snapshot(&term);
+        drop(term);
         // Only link hit testing needs a second, textual
         // copy of the viewport. URLs recognized by find_hyperlinks all have
         // a scheme separator. The quick check must not reject wide cells
@@ -1365,7 +1373,7 @@ impl TerminalView {
             cursor: snapshot.cursor,
             plan,
         });
-        self.cached_frame = Some(frame.clone());
+        self.cached_frame = Some((display_offset, frame.clone()));
         frame
     }
 
@@ -1647,9 +1655,17 @@ impl Render for TerminalView {
         let current_line_height = self.line_height_px;
         let current_origin = self.viewport_origin;
         let ime_cursor_bounds = self.ime_cursor_bounds.clone();
+        let scrollbar_viewport = self.scrollbar_viewport.clone();
+        let scrollbar_handle = TerminalScrollbarHandle {
+            term: self.term.clone(),
+            line_height_px: self.line_height_px,
+            viewport: self.scrollbar_viewport.clone(),
+        };
 
         div()
             .id("terminal-view")
+            .debug_selector(|| "terminal-view".to_owned())
+            .relative()
             .on_drop(
                 cx.listener(|view, paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();
@@ -1691,6 +1707,7 @@ impl Render for TerminalView {
             .text_color(fg)
             .child(terminal_canvas(
                 move |bounds, window, _cx| {
+                    scrollbar_viewport.set(bounds);
                     let line_height = px(text_style.font_size * text_style.line_height);
                     let cell_width = cell_advance_width(window, &text_style);
                     // 网格原点内移固定间隙，且可用宽高扣除两侧间隙，文字不再紧贴窗格边缘。
@@ -1756,6 +1773,11 @@ impl Render for TerminalView {
                     paint_terminal(&layout, &frame, &palette, &search, &paint_style, window, cx);
                 },
             ))
+            .child(
+                Scrollbar::vertical(&scrollbar_handle)
+                    .id("terminal-scrollbar")
+                    .mode(ScrollbarMode::Hover),
+            )
             // 查找条打开时预编辑串显示在查询框里，不再画到终端光标单元格上。
             .when(
                 !marked_text.is_empty() && !self.search_overlay.visible,
@@ -1882,6 +1904,60 @@ impl Render for TerminalView {
                         ),
                 )
             })
+    }
+}
+
+#[derive(Clone)]
+struct TerminalScrollbarHandle {
+    term: Arc<FairMutex<Term<TerminalEventProxy>>>,
+    line_height_px: f32,
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl TerminalScrollbarHandle {
+    fn line_height(&self) -> f32 {
+        self.line_height_px.max(1.0)
+    }
+}
+
+impl ScrollbarHandle for TerminalScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.viewport.get()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        let term = self.term.lock();
+        let history = term.history_size();
+        let display_offset = term.grid().display_offset().min(history);
+        let from_top = history.saturating_sub(display_offset) as f32 * self.line_height();
+        point(px(0.), px(-from_top))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let line_height = self.line_height();
+        let mut term = self.term.lock();
+        let history = term.history_size();
+        if history == 0 {
+            return;
+        }
+        let max_offset = history as f32 * line_height;
+        let from_top_px = (-f32::from(offset.y)).clamp(0.0, max_offset);
+        let from_top_lines = (from_top_px / line_height).round() as usize;
+        let target_display = history.saturating_sub(from_top_lines.min(history));
+        let current_display = term.grid().display_offset();
+        let delta = target_display as i32 - current_display as i32;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        let viewport = self.viewport.get();
+        let history = self.term.lock().history_size();
+        Size {
+            width: viewport.size.width,
+            height: viewport.size.height + px(history as f32 * self.line_height()),
+        }
     }
 }
 
@@ -4366,5 +4442,372 @@ mod echo_tests {
         probe.start();
         probe.observe_render();
         assert_eq!(probe.samples.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::{Processor as VteProcessor, StdSyncHandler};
+    use gpui::{Entity, MouseExitEvent, PlatformInput, TestAppContext, VisualTestContext};
+    use termior_theme::default_theme;
+
+    const HANDLE_LINE_HEIGHT: f32 = 20.0;
+
+    struct TestRoot {
+        terminal: Entity<TerminalView>,
+    }
+
+    impl Render for TestRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(termior_ui_kit::hover_scrollbar_exit_guard())
+                .child(self.terminal.clone())
+        }
+    }
+
+    fn isolated_terminal(
+        cx: &mut TestAppContext,
+        instant_motion: bool,
+    ) -> (Entity<TerminalView>, &mut VisualTestContext) {
+        let bridge = TerminalBridge::spawn(&PtySessionConfig::default()).expect("PTY spawn");
+        let (root, cx) = cx.add_window_view(move |_, cx| {
+            termior_ui_kit::init(cx);
+            let terminal = cx.new(|cx| {
+                TerminalView::from_bridge(
+                    bridge,
+                    default_theme().palette().clone(),
+                    TerminalSettings::default(),
+                    UserKeymap::default(),
+                    cx,
+                )
+            });
+            TestRoot { terminal }
+        });
+        let view = root.read_with(cx, |root, _| root.terminal.clone());
+        if instant_motion {
+            cx.update(|_, cx| {
+                let scrollbar = gpui::base::Theme::global_mut(cx).scrollbar.clone();
+                gpui::base::Theme::global_mut(cx).scrollbar = scrollbar.with_motion(
+                    gpui::base::ScrollbarMotion::default()
+                        .with_idle(std::time::Duration::ZERO)
+                        .with_enter(std::time::Duration::ZERO)
+                        .with_exit(std::time::Duration::ZERO),
+                );
+            });
+        }
+        view.update(cx, |view, _| view._consumer = Task::ready(()));
+        draw(cx);
+        let (cols, rows) = view.read_with(cx, |view, _| (view.cols, view.rows));
+        view.update(cx, |view, _| {
+            view.term = Arc::new(FairMutex::new(Term::new(
+                TermConfig {
+                    scrolling_history: 500,
+                    ..Default::default()
+                },
+                &TermSize {
+                    columns: cols,
+                    screen_lines: rows,
+                },
+                TerminalEventProxy::disconnected(),
+            )));
+            view.cached_frame = None;
+        });
+        draw(cx);
+        (view, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn feed_lines(view: &Entity<TerminalView>, count: usize, cx: &mut VisualTestContext) {
+        view.update(cx, |view, _| {
+            let mut term = view.term.lock();
+            let mut processor = VteProcessor::<StdSyncHandler>::default();
+            let mut input = String::new();
+            for i in 0..count {
+                input.push_str(&format!("row-{i:03}\r\n"));
+            }
+            processor.advance(&mut *term, input.as_bytes());
+        });
+        draw(cx);
+    }
+
+    fn display_offset(view: &Entity<TerminalView>, cx: &VisualTestContext) -> usize {
+        view.read_with(cx, |view, _| view.term.lock().grid().display_offset())
+    }
+
+    fn selection_is_some(view: &Entity<TerminalView>, cx: &VisualTestContext) -> bool {
+        view.read_with(cx, |view, _| view.term.lock().selection.is_some())
+    }
+
+    #[gpui::test]
+    fn scrollbar_handle_maps_offsets_and_invalidates_frame_cache(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, false);
+        feed_lines(&view, 120, cx);
+
+        let viewport_bounds = Bounds::new(point(px(0.), px(0.)), gpui::size(px(600.), px(480.)));
+        let viewport_cell = Rc::new(Cell::new(viewport_bounds));
+        let handle = TerminalScrollbarHandle {
+            term: view.read_with(cx, |view, _| view.term.clone()),
+            line_height_px: HANDLE_LINE_HEIGHT,
+            viewport: viewport_cell,
+        };
+        let history = view.read_with(cx, |view, _| view.term.lock().history_size());
+        assert!(history > 20, "expected scrollback history, got {history}");
+
+        let max_offset_px = history as f32 * HANDLE_LINE_HEIGHT;
+        assert_eq!(
+            handle.offset(),
+            point(px(0.), px(-max_offset_px)),
+            "bottom of scrollback maps to most negative GPUI offset"
+        );
+        assert_eq!(
+            handle.content_size().height,
+            px(480.0) + px(max_offset_px),
+            "content height is viewport plus scrollable extent"
+        );
+
+        handle.set_offset(point(px(0.), px(0.)));
+        assert_eq!(
+            display_offset(&view, cx),
+            history,
+            "zero offset scrolls to top"
+        );
+        assert_eq!(handle.offset(), point(px(0.), px(0.)));
+
+        handle.set_offset(point(px(0.), px(-max_offset_px / 2.0)));
+        let mid_display = display_offset(&view, cx);
+        assert!((mid_display as f32 - history as f32 / 2.0).abs() <= 1.0);
+        assert_eq!(
+            handle.offset().y,
+            px(-((history - mid_display) as f32 * HANDLE_LINE_HEIGHT))
+        );
+
+        handle.set_offset(point(px(0.), px(-max_offset_px * 2.0)));
+        assert_eq!(
+            display_offset(&view, cx),
+            0,
+            "past bottom clamps to live bottom"
+        );
+        handle.set_offset(point(px(0.), px(100.0)));
+        assert_eq!(
+            display_offset(&view, cx),
+            history,
+            "positive offset clamps to history top"
+        );
+
+        handle.set_offset(point(px(0.), px(0.)));
+        view.update(cx, |view, _| view.cached_frame = None);
+        let top_frame = view.update(cx, |view, _| view.terminal_frame());
+        let cached_top_frame = view.update(cx, |view, _| view.terminal_frame());
+        assert!(Rc::ptr_eq(&top_frame, &cached_top_frame));
+
+        handle.set_offset(point(px(0.), px(-max_offset_px)));
+        assert_eq!(display_offset(&view, cx), 0);
+        let bottom_frame = view.update(cx, |view, _| view.terminal_frame());
+        assert!(
+            !Rc::ptr_eq(&top_frame, &bottom_frame),
+            "scrollbar-driven offset change must not reuse stale cached frame"
+        );
+        let cached_bottom_frame = view.update(cx, |view, _| view.terminal_frame());
+        assert!(Rc::ptr_eq(&bottom_frame, &cached_bottom_frame));
+    }
+
+    #[gpui::test]
+    fn scrollbar_hover_shows_and_hides_and_track_click_never_selects(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, true);
+        let rows = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        feed_lines(&view, rows + 150, cx);
+        let history = view.read_with(cx, |view, _| view.term.lock().history_size());
+        assert!(history > 20);
+
+        let bounds = cx
+            .debug_bounds("terminal-view")
+            .expect("terminal view bounds");
+        let track_point = point(bounds.right() - px(6.0), bounds.top() + px(40.0));
+        let away_point = point(bounds.left() + px(120.0), bounds.top() + px(200.0));
+
+        cx.simulate_mouse_move(away_point, None, Modifiers::none());
+        draw(cx);
+        assert_eq!(display_offset(&view, cx), 0);
+        cx.simulate_click(track_point, Modifiers::none());
+        assert_eq!(
+            display_offset(&view, cx),
+            0,
+            "hidden scrollbar must not handle track click"
+        );
+        assert!(
+            selection_is_some(&view, cx),
+            "click on hidden scrollbar should reach terminal"
+        );
+        view.update(cx, |view, _| view.term.lock().selection = None);
+        draw(cx);
+
+        cx.simulate_mouse_move(track_point, None, Modifiers::none());
+        draw(cx);
+        cx.simulate_click(track_point, Modifiers::none());
+        assert!(
+            display_offset(&view, cx) > 0,
+            "hovering track reveals scrollbar and enables track jump"
+        );
+        assert!(
+            !selection_is_some(&view, cx),
+            "visible scrollbar track click must not select terminal text"
+        );
+
+        cx.simulate_mouse_move(away_point, None, Modifiers::none());
+        draw(cx);
+        let scrolled = display_offset(&view, cx);
+        cx.simulate_click(track_point, Modifiers::none());
+        assert_eq!(
+            display_offset(&view, cx),
+            scrolled,
+            "moving pointer away from track hides scrollbar again"
+        );
+        assert!(
+            selection_is_some(&view, cx),
+            "after leaving track clicks reach terminal again"
+        );
+    }
+
+    #[gpui::test]
+    fn scrollbar_thumb_drag_scrolls_history_without_text_selection(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, true);
+        let rows = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        feed_lines(&view, rows + 150, cx);
+        view.update(cx, |view, _| {
+            view.term.lock().scroll_display(Scroll::Bottom);
+            view.cached_frame = None;
+        });
+        draw(cx);
+
+        let bounds = cx
+            .debug_bounds("terminal-view")
+            .expect("terminal view bounds");
+        let viewport_h: f32 = bounds.size.height.into();
+        let (line_h, history) = view.read_with(cx, |view, _| {
+            let term = view.term.lock();
+            (view.line_height_px, term.history_size())
+        });
+        assert!(history > 20);
+        let content_h = viewport_h + history as f32 * line_h;
+        let logical_length = ((viewport_h / content_h) * viewport_h)
+            .max(48.0)
+            .min(viewport_h);
+        let thumb_center = point(
+            bounds.right() - px(6.0),
+            bounds.top() + px(viewport_h - logical_length / 2.0),
+        );
+
+        cx.simulate_mouse_move(thumb_center, None, Modifiers::none());
+        draw(cx);
+        cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!selection_is_some(&view, cx));
+
+        let target = point(thumb_center.x, thumb_center.y - px(120.0));
+        cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        let dragged = display_offset(&view, cx);
+        assert!(
+            dragged > 0 && dragged <= history,
+            "dragging thumb up should scroll into history, got display_offset {dragged}"
+        );
+        assert!(
+            !selection_is_some(&view, cx),
+            "dragging scrollbar thumb must not select terminal text"
+        );
+    }
+
+    #[gpui::test]
+    fn scrollbar_stays_absent_without_scrollback(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, true);
+        feed_lines(&view, 3, cx);
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.term.lock().history_size()),
+            0
+        );
+        let bounds = cx
+            .debug_bounds("terminal-view")
+            .expect("terminal view bounds");
+        let track_point = point(bounds.right() - px(6.0), bounds.top() + px(40.0));
+        cx.simulate_mouse_move(track_point, None, Modifiers::none());
+        draw(cx);
+        cx.simulate_click(track_point, Modifiers::none());
+
+        assert_eq!(display_offset(&view, cx), 0);
+        assert!(
+            selection_is_some(&view, cx),
+            "when scrollback fits viewport, right edge clicks still reach terminal"
+        );
+    }
+
+    #[gpui::test]
+    fn scrollbar_hover_clears_when_pointer_leaves_window(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, true);
+        let rows = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        feed_lines(&view, rows + 150, cx);
+
+        let bounds = cx
+            .debug_bounds("terminal-view")
+            .expect("terminal view bounds");
+        let track_point = point(bounds.right() - px(6.0), bounds.top() + px(40.0));
+
+        cx.simulate_mouse_move(track_point, None, Modifiers::none());
+        draw(cx);
+        cx.simulate_click(track_point, Modifiers::none());
+        assert!(
+            display_offset(&view, cx) > 0,
+            "hovering track reveals scrollbar before window exit"
+        );
+
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseExited(MouseExitEvent {
+                    position: track_point,
+                    modifiers: Modifiers::none(),
+                    pressed_button: None,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        view.update(cx, |view, _| view.term.lock().selection = None);
+        cx.simulate_click(track_point, Modifiers::none());
+        assert!(
+            selection_is_some(&view, cx),
+            "after window exit scrollbar must be hidden and click should pass to terminal"
+        );
+    }
+
+    #[gpui::test]
+    fn kit_theme_uses_hover_scrollbars(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            termior_ui_kit::init(cx);
+            assert_eq!(
+                gpui::component::Theme::global(cx).scrollbar_mode,
+                ScrollbarMode::Hover
+            );
+            crate::ui::set_palette(cx, default_theme().palette().clone());
+            assert_eq!(
+                gpui::component::Theme::global(cx).scrollbar_mode,
+                ScrollbarMode::Hover
+            );
+        });
     }
 }

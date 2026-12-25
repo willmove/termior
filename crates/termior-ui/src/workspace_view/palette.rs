@@ -2,6 +2,7 @@
 use super::*;
 use crate::{FileView, NamedLayout};
 use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::scroll::Scrollbar;
 
 pub(super) struct Palette {
     input: Entity<InputState>,
@@ -533,7 +534,16 @@ impl WorkspaceView {
                                         })),
                                 );
                             }
-                            el.child(list).child(
+                            el.child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(list)
+                                    .child(Scrollbar::vertical(&state.scroll)),
+                            )
+                            .child(
                                 div()
                                     .text_xs()
                                     .text_color(ui::muted(p))
