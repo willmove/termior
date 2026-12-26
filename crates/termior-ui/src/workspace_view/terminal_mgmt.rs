@@ -659,18 +659,18 @@ impl WorkspaceView {
             Some(_) => {
                 // The exited pane had keyboard focus: hand it to the surviving pane.
                 if had_focus {
-                    let focus = self.active_pane_focus_handle(cx);
-                    if let (Some(handle), Some(focus)) = (window_handle, focus) {
-                        let _ = cx.update_window(handle, |_, window, cx| {
-                            window.focus(&focus, cx);
-                        });
-                    }
+                    self.refocus_active_pane(window_handle, cx);
                 }
             }
             None => {
+                // 整个 tab 随 shell 退出而关闭：被关闭 tab 的焦点随终端实体消亡，
+                // 必须显式交给幸存 tab 的活动 pane，否则返回后无法直接输入。
                 self.tabs.retain(|tab| tab.id != tab_id);
                 if let Some(active) = self.model.active {
                     self.activate_runtime(active, cx);
+                    if had_focus {
+                        self.refocus_active_pane(window_handle, cx);
+                    }
                 } else {
                     self.follow_active_tab_project(cx);
                 }

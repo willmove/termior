@@ -434,6 +434,25 @@ impl WorkspaceView {
             window.focus(&focus, cx);
         }
     }
+    /// 关闭/退出等没有 `&mut Window` 的异步流程：经窗口句柄把键盘焦点
+    /// 交还给当前活动 pane，落点与 [`Self::focus_active_pane`] 一致。
+    pub(super) fn refocus_active_pane(
+        &self,
+        window_handle: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = if self.terminal_area_hidden() || self.active_is_sftp_browser() {
+            Some(self.focus_handle.clone())
+        } else {
+            self.active_pane_focus_handle(cx)
+        };
+        let (Some(handle), Some(focus)) = (window_handle.or(self.main_window), focus) else {
+            return;
+        };
+        let _ = cx.update_window(handle, |_, window, cx| {
+            window.focus(&focus, cx);
+        });
+    }
     /// 焦点 pane 恰好是终端时返回它（不回退到同 tab 的其他终端）。
     pub(super) fn focused_terminal(&self) -> Option<&Entity<TerminalView>> {
         let active = self.model.active?;

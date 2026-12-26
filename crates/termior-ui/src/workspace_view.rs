@@ -931,7 +931,7 @@ impl WorkspaceView {
             for index in 0..samples {
                 let key: &[u8] = if index % 2 == 0 { b"x" } else { b"\x7f" };
                 let sent = terminal
-                    .update(cx, |terminal, _| terminal.nfr_echo_send(key).is_ok())
+                    .update(cx, |terminal, cx| terminal.nfr_echo_send(key, cx).is_ok())
                     .unwrap_or(false);
                 if !sent {
                     break;
@@ -1526,6 +1526,107 @@ mod tab_focus_tests {
             let model = &ws.read(cx).model;
             assert!(model.tab(first).is_none());
             assert_eq!(model.active, Some(second));
+        });
+    }
+
+    fn terminal_focus_handle(ws: &WorkspaceView, tab_id: TabId, cx: &App) -> FocusHandle {
+        let tab = ws.tabs.iter().find(|tab| tab.id == tab_id).unwrap();
+        let focused = ws.model.tab(tab_id).unwrap().layout.focused;
+        match tab.panes.get(&focused).unwrap() {
+            PaneContent::Terminal(terminal) => terminal.read(cx).focus_handle(cx),
+            _ => panic!("expected terminal pane"),
+        }
+    }
+
+    #[test]
+    fn exiting_terminal_tab_hands_focus_to_surviving_terminal() {
+        let mut cx = TestAppContext::single();
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            crate::updater::init(cx);
+            WorkspaceView::new(std::env::temp_dir(), false, cx)
+        });
+        let (tab_a, tab_b) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.create_terminal(false, window, cx);
+                let tab_a = ws.model.active.unwrap();
+                ws.create_terminal(false, window, cx);
+                let tab_b = ws.model.active.unwrap();
+                (tab_a, tab_b)
+            })
+        });
+        let wait_for_terminal = |cx: &mut gpui::VisualTestContext, tab_id: TabId| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                cx.run_until_parked();
+                let ready = workspace.read_with(cx, |ws, _| {
+                    ws.tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .is_some_and(|tab| {
+                            tab.panes
+                                .values()
+                                .any(|pane| matches!(pane, PaneContent::Terminal(_)))
+                        })
+                });
+                if ready {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "terminal for tab {} did not install",
+                    tab_id.0
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait_for_terminal(cx, tab_a);
+        wait_for_terminal(cx, tab_b);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let handle_a = cx.update(|_, cx| terminal_focus_handle(workspace.read(cx), tab_a, cx));
+        let handle_b = cx.update(|_, cx| terminal_focus_handle(workspace.read(cx), tab_b, cx));
+        cx.update(|window, cx| window.focus(&handle_b, cx));
+
+        // 在活动终端 tab B 里执行 exit：shell 退出会关闭整个 tab 并回到 tab A。
+        let terminal_b = cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let tab = ws.tabs.iter().find(|tab| tab.id == tab_b).unwrap();
+            tab.panes
+                .values()
+                .find_map(|pane| match pane {
+                    PaneContent::Terminal(terminal) => Some(terminal.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        cx.update(|_, cx| {
+            terminal_b.update(cx, |terminal, _| {
+                let _ = terminal.write_input(b"exit\r");
+            });
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            let closed = workspace.read_with(cx, |ws, _| ws.model.tab(tab_b).is_none());
+            if closed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal tab B did not close after `exit`"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.model.active, Some(tab_a));
+            assert_eq!(
+                window.focused(cx),
+                Some(handle_a),
+                "closing the focused terminal tab must hand focus to the surviving terminal"
+            );
         });
     }
 

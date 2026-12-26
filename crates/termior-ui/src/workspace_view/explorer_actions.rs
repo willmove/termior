@@ -521,7 +521,7 @@ impl WorkspaceView {
                 }
                 match workspace.explorer_tree.delete(&relative) {
                     Ok(()) => {
-                        workspace.close_tabs_for_deleted_path(&path, cx);
+                        workspace.close_tabs_for_deleted_path(&path, Some(window_handle), cx);
                         workspace.explorer_tree.clear_selection();
                         workspace.command_message =
                             Some(tf!("ws.deleted", "path" => path.display()).to_string());
@@ -537,7 +537,12 @@ impl WorkspaceView {
         })
         .detach();
     }
-    fn close_tabs_for_deleted_path(&mut self, deleted: &Path, cx: &mut Context<Self>) {
+    fn close_tabs_for_deleted_path(
+        &mut self,
+        deleted: &Path,
+        window_handle: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
         let removed = self
             .model
             .tabs
@@ -562,6 +567,7 @@ impl WorkspaceView {
             self.model.active = self.model.tabs.last().map(|tab| tab.id);
             if let Some(active) = self.model.active {
                 self.activate_runtime(active, cx);
+                self.refocus_active_pane(window_handle, cx);
             } else {
                 self.follow_active_tab_project(cx);
             }

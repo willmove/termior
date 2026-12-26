@@ -113,8 +113,12 @@ impl WorkspaceView {
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             cx.stop_propagation();
-                                                            if dest.read(cx).insert_draft(&command)
-                                                            {
+                                                            let inserted =
+                                                                dest.update(cx, |terminal, cx| {
+                                                                    terminal
+                                                                        .insert_draft(&command, cx)
+                                                                });
+                                                            if inserted {
                                                                 this.history_terminal = None;
                                                                 window.focus(
                                                                     &dest.focus_handle(cx),

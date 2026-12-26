@@ -674,8 +674,8 @@ impl TerminalView {
     }
 
     /// NFR-02 探针：像用户键入一样写入 `bytes`，并开始计时到回显上屏。
-    pub fn nfr_echo_send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.write_key(bytes)?;
+    pub fn nfr_echo_send(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.write_key(bytes, cx)?;
         self.nfr_echo.start();
         Ok(())
     }
@@ -743,7 +743,7 @@ impl TerminalView {
         })
     }
 
-    pub(crate) fn insert_draft(&self, text: &str) -> bool {
+    pub(crate) fn insert_draft(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if text.is_empty() || text.chars().any(char::is_control) {
             return false;
         }
@@ -751,7 +751,11 @@ impl TerminalView {
         if mode.contains(TermMode::ALT_SCREEN) {
             return false;
         }
-        self.write_input(&encode_paste(text, mode)).is_ok()
+        let written = self.write_input(&encode_paste(text, mode)).is_ok();
+        if written {
+            self.reveal_live_input(cx);
+        }
+        written
     }
 
     pub fn has_failed_command(&self) -> bool {
@@ -771,9 +775,26 @@ impl TerminalView {
         }
     }
 
+    /// 用户输入（键入、输入法上屏/预编辑、粘贴、拖入草稿）把视口拉回底部：
+    /// 向上翻阅历史输出后重新输入时，当前输入光标必须立即可见，与 Windows
+    /// Terminal 等终端一致。只由用户输入路径调用；协议回包、焦点报告、
+    /// 鼠标上报与滚轮滚动本身不改变视口位置。
+    fn reveal_live_input(&mut self, cx: &mut Context<Self>) {
+        let mut term = self.term.lock();
+        if term.grid().display_offset() == 0 {
+            return;
+        }
+        term.scroll_display(Scroll::Bottom);
+        drop(term);
+        self.cached_frame = None;
+        self.scroll_px = 0.0;
+        cx.notify();
+    }
+
     // Only typed input can expedite the next small echo. Focus reports,
     // mouse tracking, bulk paste and streaming output stay frame-paced.
-    fn write_key(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write_key(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.reveal_live_input(cx);
         self.write_input(bytes)?;
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -1058,7 +1079,8 @@ impl TerminalView {
         }
     }
 
-    pub fn paste_clipboard(&self, cx: &mut Context<Self>) {
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.reveal_live_input(cx);
         let mode = *self.term.lock().mode();
         let writer = self.bridge.writer();
         let command_service = self.command_service.clone();
@@ -1189,7 +1211,7 @@ impl TerminalView {
             // Tell macOS the key was handled so AppKit does not dispatch it
             // again through doCommandBySelector / the text input handler.
             cx.stop_propagation();
-            if let Err(e) = self.write_key(&bytes) {
+            if let Err(e) = self.write_key(&bytes, cx) {
                 log::warn!("PTY write error: {e}");
             }
         }
@@ -1674,7 +1696,7 @@ impl Render for TerminalView {
                         view.is_wsl,
                         &paths.0,
                     ) {
-                        if view.insert_draft(&text) {
+                        if view.insert_draft(&text, cx) {
                             window.focus(&view.focus_handle, cx);
                         }
                     }
@@ -2018,7 +2040,7 @@ impl InputHandler for TerminalInputHandler {
                 }
                 let had_composition = !view.marked_text.is_empty();
                 view.marked_text.clear();
-                if let Err(error) = view.write_key(text.as_bytes()) {
+                if let Err(error) = view.write_key(text.as_bytes(), cx) {
                     log::warn!("PTY IME write error: {error}");
                 }
                 // Plain text becomes visible only after the PTY responds.
@@ -2040,6 +2062,8 @@ impl InputHandler for TerminalInputHandler {
         if let Some(view) = self.view.upgrade() {
             view.update(cx, |view, cx| {
                 view.marked_text = new_text.to_owned();
+                // 预编辑一开始就把视口拉回光标所在行，IME 候选窗随之定位。
+                view.reveal_live_input(cx);
                 cx.notify();
             });
             // 预编辑串变化时重新上报锚点，窗口移动/缩放后候选窗仍贴住光标。
@@ -4547,6 +4571,82 @@ mod scrollbar_tests {
 
     fn selection_is_some(view: &Entity<TerminalView>, cx: &VisualTestContext) -> bool {
         view.read_with(cx, |view, _| view.term.lock().selection.is_some())
+    }
+
+    fn focus_terminal(view: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+        let focus = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&focus, cx));
+        draw(cx);
+    }
+
+    fn scroll_into_history(view: &Entity<TerminalView>, lines: i32, cx: &mut VisualTestContext) {
+        view.update(cx, |view, _| {
+            view.term.lock().scroll_display(Scroll::Delta(lines));
+            view.cached_frame = None;
+        });
+        draw(cx);
+        assert!(
+            display_offset(view, cx) > 0,
+            "expected scrolled-back viewport"
+        );
+    }
+
+    #[gpui::test]
+    fn user_input_returns_scrolled_viewport_to_live_bottom(cx: &mut TestAppContext) {
+        let (view, cx) = isolated_terminal(cx, false);
+        let rows = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        feed_lines(&view, rows + 150, cx);
+        focus_terminal(&view, cx);
+
+        // 协议回包 / 焦点报告这类非用户输入不改动视口位置。
+        scroll_into_history(&view, 20, cx);
+        view.update(cx, |view, _| {
+            view.write_input(b"\x1b[I").unwrap();
+        });
+        assert!(
+            display_offset(&view, cx) > 0,
+            "non-input writes must not pull a scrolled viewport back"
+        );
+
+        // 普通字符经平台 InputHandler 上屏：回到底部并清掉残留的滚动偏移。
+        view.update(cx, |view, _| view.scroll_px = 5.0);
+        cx.simulate_input("a");
+        assert_eq!(display_offset(&view, cx), 0);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.scroll_px, 0.0);
+        });
+
+        // 控制键（Enter/Backspace 等走 handle_key_down）同样回到底部。
+        scroll_into_history(&view, 20, cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(display_offset(&view, cx), 0);
+
+        // 粘贴立即回到底部（剪贴板读取延后执行）。
+        scroll_into_history(&view, 20, cx);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+        });
+        view.update(cx, |view, cx| view.paste_clipboard(cx));
+        assert_eq!(display_offset(&view, cx), 0);
+        cx.run_until_parked();
+
+        // 终端历史面板插入草稿回到底部。
+        scroll_into_history(&view, 20, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.insert_draft("draft", cx));
+        });
+        assert_eq!(display_offset(&view, cx), 0);
+
+        // IME 预编辑开始即回到底部，候选窗锚点跟随输入光标。
+        scroll_into_history(&view, 20, cx);
+        cx.update(|window, cx| {
+            let mut input = TerminalInputHandler {
+                view: view.downgrade(),
+            };
+            input.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+        });
+        assert_eq!(display_offset(&view, cx), 0);
+        view.read_with(cx, |view, _| assert_eq!(view.marked_text, "zhong"));
     }
 
     #[gpui::test]

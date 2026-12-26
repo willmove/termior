@@ -68,6 +68,7 @@ impl WorkspaceView {
                 .find(|t| t.kind == TabKind::Preview && t.resource.as_ref() == Some(&resource))
             {
                 self.activate_runtime(tab.id, cx);
+                self.focus_active_pane(window, cx);
             } else {
                 self.create_preview_url(resource, window, cx);
                 if let Some(tab) = self.model.active_tab_mut() {

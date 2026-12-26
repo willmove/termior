@@ -1596,8 +1596,8 @@ impl gpui::Render for WorkspaceView {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |workspace, _event, _window, cx| {
-                            workspace.open_agent_surface(tab_id, cx)
+                        cx.listener(move |workspace, _event, window, cx| {
+                            workspace.open_agent_surface(tab_id, window, cx)
                         }),
                     )
             })
@@ -1664,9 +1664,9 @@ impl gpui::Render for WorkspaceView {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |workspace, _event, _window, cx| {
+                        cx.listener(move |workspace, _event, window, cx| {
                             workspace.toasts.retain(|toast| toast.id != id);
-                            workspace.open_notification_target(target, cx);
+                            workspace.open_notification_target(target, window, cx);
                         }),
                     )
                     .with_animation(

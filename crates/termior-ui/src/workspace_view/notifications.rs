@@ -94,15 +94,21 @@ impl WorkspaceView {
         self.bell_open = !self.bell_open;
         cx.notify();
     }
-    pub(super) fn open_agent_surface(&mut self, tab_id: Option<u64>, cx: &mut Context<Self>) {
+    pub(super) fn open_agent_surface(
+        &mut self,
+        tab_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = tab_id.map_or(NotificationTarget::Composer, NotificationTarget::Tab);
-        self.open_notification_target(target, cx);
+        self.open_notification_target(target, window, cx);
         self.bell_open = false;
         cx.notify();
     }
     pub(super) fn open_notification_target(
         &mut self,
         target: NotificationTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match target {
@@ -110,6 +116,7 @@ impl WorkspaceView {
                 let id = TabId(tab_id);
                 if self.model.tabs.iter().any(|tab| tab.id == id) {
                     self.activate_runtime(id, cx);
+                    self.focus_active_pane(window, cx);
                 }
             }
             NotificationTarget::Composer => self.model.composer_visible = true,
