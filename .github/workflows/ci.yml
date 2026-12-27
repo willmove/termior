@@ -136,10 +136,24 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Check desktop application
         run: cargo check -p termior
+      - name: Check lightweight desktop and parser fallback
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo check --locked -p termior --no-default-features
+          cargo test --locked -p termior-editor --no-default-features --lib
+          cargo tree --locked -p termior --no-default-features -e normal --prefix none > target/lite-dependencies.txt
+          if grep -E '^tree-sitter-(typescript|go|c|cpp|java|html|css|md) v' target/lite-dependencies.txt; then
+            echo "Optional grammars leaked into the lightweight desktop build" >&2
+            exit 1
+          fi
       - name: Clippy desktop application
         run: cargo clippy -p termior --all-targets -- -D warnings
       - name: Test desktop application
         run: cargo test -p termior --all-targets
+      - name: Check D3D11 partial updates against full frames on WARP
+        if: matrix.platform == 'windows'
+        run: cargo test --locked -p gpui_renderer_d3d11 --lib
       - name: Build release desktop application
         run: cargo build -p termior --release
       - name: Enforce binary size and record dependency tree

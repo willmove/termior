@@ -113,11 +113,117 @@ pub(super) fn load_vcs(
     }
 }
 
+type PreparedIndex = (FileIndex, TreeState, Option<VisibleRows>);
+
+fn prepare_explorer(index: FileIndex, tree: TreeState) -> PreparedIndex {
+    // Building parent/child relations for a large tree allocates a path map.
+    // Keep that work off GPUI's first paint, including after structural edits.
+    let rows = (index.entries().len() >= 4096)
+        .then(|| VisibleRows::build(index.entries(), tree.root(), |path| tree.is_expanded(path)));
+    (index, tree, rows)
+}
+
 impl WorkspaceView {
+    pub(super) fn poll_explorer_changes(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if let Some(watcher) = &self.explorer_watcher {
+            self.explorer_changes.merge(watcher.take_changes());
+        }
+        if self.explorer_changes == WorkspaceChanges::None {
+            return;
+        }
+        // A stream of writes must not move the deadline forever. While a
+        // scan is active the pending set remains bounded and keeps merging.
+        let deadline = self
+            .explorer_rescan_after
+            .get_or_insert(now + EXPLORER_RESCAN_DEBOUNCE);
+        if debounced_rescan_action(now >= *deadline, self.explorer_scan_in_progress)
+            != DebouncedRescanAction::ScheduleNow
+        {
+            return;
+        }
+        self.explorer_rescan_after = None;
+        let changes = std::mem::take(&mut self.explorer_changes);
+        self.refresh_documents(cx);
+        if self.vcs_scan_running {
+            self.vcs_scan_pending = true;
+        } else {
+            self.refresh_vcs_data(cx);
+        }
+        self.update_explorer_paths(changes, cx);
+    }
+
+    pub(super) fn refresh_local_paths(
+        &mut self,
+        changes: WorkspaceChanges,
+        cx: &mut Context<Self>,
+    ) {
+        if changes == WorkspaceChanges::None {
+            return;
+        }
+        // Drain already delivered native events along with the mutation.
+        // If another scan owns the snapshot, leave this batch pending.
+        self.explorer_changes.merge(changes);
+        let now = Instant::now();
+        self.explorer_rescan_after = Some(now);
+        self.poll_explorer_changes(now, cx);
+    }
+
+    fn update_explorer_paths(&mut self, changes: WorkspaceChanges, cx: &mut Context<Self>) {
+        let Some(index) = self.explorer.clone() else {
+            self.schedule_explorer_scan(self.explorer_requested_root.clone(), cx);
+            return;
+        };
+        match changes {
+            WorkspaceChanges::None | WorkspaceChanges::Contents => return,
+            WorkspaceChanges::Full => {
+                self.schedule_explorer_scan(self.explorer_requested_root.clone(), cx);
+                return;
+            }
+            WorkspaceChanges::Paths(_) => {}
+        }
+        self.explorer_scan_in_progress = true;
+        self.explorer_scan_generation = self.explorer_scan_generation.wrapping_add(1);
+        let generation = self.explorer_scan_generation;
+        let tree = self.explorer_tree.clone();
+        let task = cx.background_executor().spawn(async move {
+            index
+                .updated(changes)
+                .map(|next| next.map(|index| prepare_explorer(index, tree)))
+        });
+        cx.spawn(async move |workspace, cx| {
+            let result = task.await;
+            let _ = workspace.update(cx, |ws, cx| {
+                if generation != ws.explorer_scan_generation {
+                    return;
+                }
+                ws.explorer_scan_in_progress = false;
+                match result {
+                    Ok(Some(prepared)) => {
+                        ws.apply_prepared_index(prepared, cx);
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(_) => ws.schedule_explorer_scan(ws.explorer_requested_root.clone(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn schedule_explorer_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.explorer_requested_root != root {
             self.files.selected.clear();
-            self.explorer = None;
+            self.explorer_changes = WorkspaceChanges::None;
+            self.explorer_rescan_after = None;
+            self.replace_explorer_index(None, cx);
+            if let Some(old) = self.explorer_watcher.take() {
+                cx.background_executor()
+                    .spawn(async move { drop(old) })
+                    .detach();
+            }
+            self.content_search_generation = self.content_search_generation.wrapping_add(1);
+            self.content_matches.clear();
+            self.content_searching = false;
             self.vcs_history.clear();
             self.vcs_limit = 100;
             self.vcs_has_more = false;
@@ -125,166 +231,147 @@ impl WorkspaceView {
             self.vcs_branch = None;
         }
         self.explorer_requested_root = root.clone();
-        self.explorer_rows.take();
         self.explorer_tree.set_root(root.clone());
         self.explorer_scan_generation = self.explorer_scan_generation.saturating_add(1);
-        if !root.is_dir() {
-            self.explorer_deep_indexing = false;
-            self.explorer_scan_in_progress = false;
-            self.explorer_pending_rescan = false;
-            self.explorer_rescan_after = None;
-            self.explorer_index_incomplete = false;
-            self.explorer_rows.take();
-            self.explorer = None;
-            self.explorer_skips_expanded = false;
-            self.explorer_error = Some(t!("explorer.root_invalid").into());
-            cx.notify();
-            return;
-        }
-
         self.explorer_deep_indexing = true;
         self.explorer_scan_in_progress = true;
-        self.explorer_pending_rescan = false;
-        self.explorer_rescan_after = None;
         self.explorer_index_incomplete = false;
         self.explorer_error = None;
         self.explorer_skips_expanded = false;
         let generation = self.explorer_scan_generation;
         let show_dotfiles = self.settings.show_dotfiles;
 
-        let shallow_root = root.clone();
-        let shallow = cx
-            .background_executor()
-            .spawn(async move { FileIndex::build_shallow(shallow_root, show_dotfiles) });
-        let deep = cx
-            .background_executor()
-            .spawn(async move { FileIndex::build(root, show_dotfiles) });
+        // Avoid replacing an expanded tree with a shallow listing on every
+        // save. Only the initial scan needs a preview. Root checks, recursive
+        // watch registration and the directory walk can all block on I/O.
+        let shallow = self.explorer.is_none().then(|| {
+            let root = root.clone();
+            cx.background_executor()
+                .spawn(async move { FileIndex::build_shallow(root, show_dotfiles) })
+        });
+        let start_watcher = self.explorer_watcher.is_none();
+        let tree = self.explorer_tree.clone();
+        let deep = cx.background_executor().spawn(async move {
+            let watcher = if start_watcher {
+                RescanWatcher::watch(&root).ok()
+            } else {
+                None
+            };
+            (
+                FileIndex::build(root, show_dotfiles).map(|index| prepare_explorer(index, tree)),
+                watcher,
+            )
+        });
 
         cx.spawn(async move |workspace, cx| {
-            let shallow_result = shallow.await;
-            let continue_deep = workspace
-                .update(cx, |workspace, cx| {
-                    if generation != workspace.explorer_scan_generation {
-                        return false;
-                    }
-                    match shallow_result {
-                        Ok(index) => {
+            if let Some(shallow) = shallow {
+                let preview = shallow.await;
+                let current = workspace
+                    .update(cx, |workspace, cx| {
+                        if generation != workspace.explorer_scan_generation {
+                            return false;
+                        }
+                        if let Ok(index) = preview {
                             workspace.apply_explorer_index(index, cx);
-                            // Keep deep-indexing indicator on while the full walk runs.
-                            workspace.explorer_deep_indexing = true;
+                            cx.notify();
                         }
-                        Err(_) => {
-                            workspace.explorer_rows.take();
-                            workspace.explorer = None;
-                            workspace.explorer_skips_expanded = false;
-                            workspace.explorer_deep_indexing = false;
-                            workspace.explorer_error = Some(t!("explorer.root_invalid").into());
-                            workspace.finish_explorer_scan(cx);
-                        }
-                    }
-                    cx.notify();
-                    generation == workspace.explorer_scan_generation
-                        && workspace.explorer_scan_in_progress
-                })
-                .unwrap_or(false);
-
-            if !continue_deep {
-                return;
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
             }
 
             let timeout = cx.background_executor().timer(EXPLORER_DEEP_SCAN_TIMEOUT);
-            match future::select(Box::pin(deep), Box::pin(timeout)).await {
-                Either::Left((deep_result, _)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if generation != workspace.explorer_scan_generation {
-                            return;
-                        }
-                        match deep_result {
-                            Ok(index) => {
-                                workspace.apply_explorer_index(index, cx);
-                                workspace.explorer_index_incomplete = false;
-                                workspace.explorer_deep_indexing = false;
-                                workspace.finish_explorer_scan(cx);
+            let (result, watcher) = match future::select(Box::pin(deep), Box::pin(timeout)).await {
+                Either::Left((result, _)) => result,
+                Either::Right((_, deep)) => {
+                    let current = workspace
+                        .update(cx, |workspace, cx| {
+                            if generation != workspace.explorer_scan_generation {
+                                return false;
                             }
-                            Err(_) => {
-                                // Keep any shallow results; only fail hard if we have none.
-                                if workspace.explorer.is_none() {
-                                    workspace.explorer_error =
-                                        Some(t!("explorer.root_invalid").into());
-                                }
-                                workspace.explorer_deep_indexing = false;
-                                workspace.finish_explorer_scan(cx);
-                            }
-                        }
-                        cx.notify();
-                    });
+                            workspace.explorer_deep_indexing = false;
+                            workspace.explorer_index_incomplete = workspace.explorer.is_some();
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !current {
+                        return;
+                    }
+                    deep.await
                 }
-                Either::Right((_, deep_fut)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if generation != workspace.explorer_scan_generation {
-                            return;
-                        }
-                        // Soft timeout: keep visible results, stop blocking on indexing.
-                        workspace.explorer_deep_indexing = false;
-                        workspace.explorer_index_incomplete = workspace.explorer.is_some();
-                        cx.notify();
-                    });
-                    let deep_result = deep_fut.await;
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if generation != workspace.explorer_scan_generation {
-                            return;
-                        }
-                        if let Ok(index) = deep_result {
-                            workspace.apply_explorer_index(index, cx);
-                            workspace.explorer_index_incomplete = false;
-                        }
-                        workspace.explorer_deep_indexing = false;
-                        workspace.finish_explorer_scan(cx);
-                        cx.notify();
-                    });
+            };
+            let _ = workspace.update(cx, |workspace, cx| {
+                if generation != workspace.explorer_scan_generation {
+                    return;
                 }
-            }
+                if let Some(watcher) = watcher {
+                    workspace.explorer_watcher = Some(watcher);
+                }
+                match result {
+                    Ok(prepared) => workspace.apply_prepared_index(prepared, cx),
+                    Err(_) => {
+                        workspace.replace_explorer_index(None, cx);
+                        workspace.explorer_error = Some(t!("explorer.root_invalid").into());
+                    }
+                }
+                workspace.explorer_index_incomplete = false;
+                workspace.explorer_deep_indexing = false;
+                workspace.explorer_scan_in_progress = false;
+                cx.notify();
+            });
         })
         .detach();
     }
+
+    fn apply_prepared_index(&mut self, (index, tree, rows): PreparedIndex, cx: &mut Context<Self>) {
+        self.apply_explorer_index(index, cx);
+        // Expansion can change independently while the worker is running.
+        if self.explorer_tree.same_expansion(&tree) {
+            if let (Some(rows), Some(index)) = (rows, &self.explorer) {
+                let _ = self
+                    .explorer_rows
+                    .set(super::render::ExplorerRows::from_rows(
+                        rows,
+                        index.entries(),
+                    ));
+            }
+        }
+    }
+
     fn apply_explorer_index(&mut self, index: FileIndex, cx: &mut Context<Self>) {
-        let root_changed = self
+        if self
             .explorer
             .as_ref()
-            .is_none_or(|current| current.root() != index.root());
-        if root_changed {
+            .is_none_or(|current| current.root() != index.root())
+        {
             self.explorer_scroll = gpui::component::VirtualListScrollHandle::new();
         }
-        if root_changed || self.explorer_watcher.is_none() {
-            self.explorer_watcher = WorkspaceWatcher::watch(index.root()).ok();
-        }
-        let paths = index
-            .entries()
-            .iter()
-            .filter(|entry| !entry.is_dir)
-            .map(|entry| entry.relative.clone())
-            .collect();
-        self.composer
-            .update(cx, |composer, _| composer.set_workspace_paths(paths));
         if index.skipped().is_empty() {
             self.explorer_skips_expanded = false;
         }
-        self.explorer_rows.take();
-        self.explorer = Some(index);
+        self.replace_explorer_index(Some(Arc::new(index)), cx);
         self.explorer_error = None;
     }
-    fn finish_explorer_scan(&mut self, cx: &mut Context<Self>) {
-        self.explorer_scan_in_progress = false;
-        if self.explorer_pending_rescan {
-            self.explorer_pending_rescan = false;
-            let root = self.explorer_requested_root.clone();
-            self.composer.update(cx, |composer, cx| {
-                composer.follow_project(&root, &self.workspace_auth, cx)
-            });
-            self.schedule_explorer_scan(root, cx);
-            self.refresh_vcs_data(cx);
+
+    fn replace_explorer_index(&mut self, index: Option<Arc<FileIndex>>, cx: &mut Context<Self>) {
+        self.explorer_rows.take();
+        self.composer.update(cx, |composer, _| {
+            composer.set_workspace_index(index.clone())
+        });
+        let old = std::mem::replace(&mut self.explorer, index);
+        if let Some(old) = old {
+            // Freeing two strings per path is noticeable on large projects.
+            cx.background_executor()
+                .spawn(async move { drop(old) })
+                .detach();
         }
+        self.refresh_file_matches(cx);
     }
+
     pub(super) fn refresh_workspace_data(&mut self, cx: &mut Context<Self>) {
         if self.refresh_remote_explorer(cx) {
             return;
@@ -301,6 +388,8 @@ impl WorkspaceView {
     }
     pub(super) fn refresh_vcs_data(&mut self, cx: &mut Context<Self>) {
         let root = self.model.active_project_dir().to_path_buf();
+        self.vcs_scan_running = true;
+        self.vcs_scan_pending = false;
         self.vcs_scan_generation = self.vcs_scan_generation.saturating_add(1);
         let generation = self.vcs_scan_generation;
         let auth = self.workspace_auth.clone();
@@ -323,11 +412,14 @@ impl WorkspaceView {
                 if generation != workspace.vcs_scan_generation {
                     return;
                 }
-                if snapshot.root != workspace.model.active_project_dir() {
-                    return;
+                workspace.vcs_scan_running = false;
+                if snapshot.root == workspace.model.active_project_dir() {
+                    workspace.apply_vcs_snapshot(snapshot, cx);
+                    cx.notify();
                 }
-                workspace.apply_vcs_snapshot(snapshot, cx);
-                cx.notify();
+                if workspace.vcs_scan_pending {
+                    workspace.refresh_vcs_data(cx);
+                }
             });
         })
         .detach();
@@ -522,6 +614,67 @@ impl Drop for WorkspaceView {
 #[cfg(test)]
 mod layout_write_tests {
     use super::*;
+
+    #[gpui::test]
+    fn changes_queue_while_indexing_and_content_writes_reuse_the_index(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = Arc::new(FileIndex::build(root, false).unwrap());
+        let (ws, cx) = cx.add_window_view(|_, cx| {
+            crate::updater::init(cx);
+            WorkspaceView::from_startup(
+                root.into(),
+                false,
+                (default_settings(), Some(root.to_owned()), None),
+                cx,
+            )
+        });
+        let first = root.join("one.rs");
+        let second = root.join("two.rs");
+        cx.update(|_, cx| {
+            ws.update(cx, |v, cx| {
+                v.explorer_requested_root = root.to_owned();
+                v.explorer_tree.set_root(root.to_owned());
+                v.explorer = Some(original.clone());
+                let generation = v.explorer_scan_generation;
+                v.vcs_scan_running = true;
+                let now = Instant::now();
+                v.explorer_changes = WorkspaceChanges::Contents;
+                v.poll_explorer_changes(now, cx);
+                assert!(!v.vcs_scan_pending);
+                v.poll_explorer_changes(now + EXPLORER_RESCAN_DEBOUNCE, cx);
+                assert!(v.vcs_scan_pending);
+                assert_eq!(generation, v.explorer_scan_generation);
+                assert!(Arc::ptr_eq(v.explorer.as_ref().unwrap(), &original));
+
+                v.explorer_scan_in_progress = true;
+                std::fs::write(&first, "a").unwrap();
+                v.refresh_local_paths(WorkspaceChanges::structural([first.clone()]), cx);
+                std::fs::write(&second, "b").unwrap();
+                v.refresh_local_paths(WorkspaceChanges::structural([second.clone()]), cx);
+                assert_eq!(generation, v.explorer_scan_generation);
+                assert_eq!(
+                    v.explorer_changes,
+                    WorkspaceChanges::structural([first, second])
+                );
+                v.explorer_scan_in_progress = false;
+                v.poll_explorer_changes(Instant::now(), cx);
+                assert_eq!(generation + 1, v.explorer_scan_generation);
+                assert_eq!(v.explorer_changes, WorkspaceChanges::None);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = ws.read(cx);
+            assert!(!v.explorer_scan_in_progress);
+            assert_eq!(
+                v.explorer.as_ref().unwrap().entries(),
+                FileIndex::build(root, false).unwrap().entries()
+            );
+        });
+    }
 
     #[test]
     fn sidebar_saves_coalesce_and_cannot_overwrite_the_final_layout() {

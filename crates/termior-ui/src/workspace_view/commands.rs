@@ -42,6 +42,56 @@ impl CommandMode {
 }
 
 impl WorkspaceView {
+    // At most one matcher per window. A changed query or index supersedes
+    // the worker's result. Never run the matcher from a paint callback.
+    pub(super) fn refresh_file_matches(&mut self, cx: &mut Context<Self>) {
+        self.file_matches.clear();
+        if self.command_mode != CommandMode::FindFile || self.file_search_running {
+            return;
+        }
+        let Some(index) = self.explorer.clone() else {
+            return;
+        };
+        let query = self.command_input.trim().to_owned();
+        if query.is_empty() {
+            self.file_matches.extend(
+                index
+                    .files()
+                    .iter()
+                    .take(80)
+                    .map(|entry| SharedString::from(entry.relative.clone())),
+            );
+            return;
+        }
+        self.file_search_running = true;
+        cx.spawn(async move |workspace, cx| {
+            let work_index = index.clone();
+            let work_query = query.clone();
+            let matches = cx
+                .background_executor()
+                .spawn(async move { work_index.fuzzy(&work_query, 80) })
+                .await;
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.file_search_running = false;
+                if ws.command_mode != CommandMode::FindFile {
+                    return;
+                }
+                if ws.command_input.trim() == query
+                    && ws
+                        .explorer
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &index))
+                {
+                    ws.file_matches = matches.into_iter().map(|hit| hit.path.into()).collect();
+                } else {
+                    ws.refresh_file_matches(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn prepare_command_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::component::input::{InputEvent, InputState};
         if self.command_mode == CommandMode::Browse {
@@ -63,7 +113,9 @@ impl WorkspaceView {
                 match event {
                     InputEvent::Change => {
                         this.command_input = input.read(cx).value().to_string();
-                        if this.command_mode == CommandMode::SearchContent {
+                        if this.command_mode == CommandMode::FindFile {
+                            this.refresh_file_matches(cx);
+                        } else if this.command_mode == CommandMode::SearchContent {
                             this.content_matches.clear();
                             this.content_search_generation =
                                 this.content_search_generation.wrapping_add(1);
@@ -104,7 +156,9 @@ impl WorkspaceView {
         self.command_input.clear();
         self.command_field = None;
         self.command_message = None;
-        if mode == CommandMode::SearchContent {
+        if mode == CommandMode::FindFile {
+            self.refresh_file_matches(cx);
+        } else if mode == CommandMode::SearchContent {
             self.content_matches.clear();
             self.content_search_generation = self.content_search_generation.saturating_add(1);
             self.content_searching = false;
@@ -306,14 +360,22 @@ impl WorkspaceView {
             }
         }
         let completed_mode = self.command_mode;
+        let mut changed = WorkspaceChanges::None;
         let result = match self.command_mode {
             CommandMode::RemotePath => return,
             CommandMode::FindFile => {
                 let path = self.explorer.as_ref().and_then(|index| {
-                    index
-                        .fuzzy(&input, 1)
-                        .first()
-                        .map(|hit| index.root().join(&hit.path))
+                    if self.file_search_running {
+                        // Enter can beat the worker. Never open an old query's first hit.
+                        index
+                            .fuzzy(&input, 1)
+                            .first()
+                            .map(|hit| index.root().join(&hit.path))
+                    } else {
+                        self.file_matches
+                            .first()
+                            .map(|path| index.root().join(path.as_ref()))
+                    }
                 });
                 if let Some(path) = path {
                     self.open_editor(path, window, cx);
@@ -341,6 +403,7 @@ impl WorkspaceView {
                         .map_err(|error| error.to_string())
                 };
                 result.map(|path| {
+                    changed = WorkspaceChanges::structural([path.clone()]);
                     self.explorer_tree.select(path.clone());
                     self.open_editor(path, window, cx);
                 })
@@ -360,7 +423,10 @@ impl WorkspaceView {
                         .create_directory(&input)
                         .map_err(|error| error.to_string())
                 };
-                result.map(|path| self.explorer_tree.select(path))
+                result.map(|path| {
+                    changed = WorkspaceChanges::structural([path.clone()]);
+                    self.explorer_tree.select(path);
+                })
             }
             CommandMode::Rename => {
                 let selected = self
@@ -382,6 +448,7 @@ impl WorkspaceView {
                                 .map_err(|error| error.to_string())
                                 .map(|renamed| {
                                     self.retarget_open_editors(&path, &renamed, cx);
+                                    changed = WorkspaceChanges::structural([path, renamed.clone()]);
                                     self.explorer_tree.select(renamed);
                                 })
                         })
@@ -427,17 +494,12 @@ impl WorkspaceView {
                     self.pending_name_parent = None;
                     self.pending_rename_target = None;
                 }
-                if matches!(
-                    completed_mode,
-                    CommandMode::CreateFile
-                        | CommandMode::CreateDirectory
-                        | CommandMode::Rename
-                        | CommandMode::Move
-                        | CommandMode::GitCommit
-                        | CommandMode::GitCreateBranch
-                        | CommandMode::GitSwitchBranch
-                ) {
-                    self.refresh_workspace_data(cx);
+                match completed_mode {
+                    CommandMode::GitSwitchBranch => self.refresh_workspace_data(cx),
+                    CommandMode::GitCommit | CommandMode::GitCreateBranch => {
+                        self.refresh_vcs_data(cx)
+                    }
+                    _ => self.refresh_local_paths(changed, cx),
                 }
             }
             Err(error) => self.command_message = Some(error),

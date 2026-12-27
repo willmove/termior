@@ -518,7 +518,7 @@ struct QuadFragmentInput {
     PreparedBackground background;
 };
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// With depth, opaque rectangles are already drawn by the opaque prepass.
 bool is_opaque_rectangle(Quad quad) {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
@@ -532,7 +532,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (depth_scale != 0.0 && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -845,7 +845,8 @@ struct OpaqueQuadFragmentInput {
 };
 
 OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    uint quad_id = batch_start_index - instance_id;
+    // Without a depth target the CPU submits opaque runs in paint order.
+    uint quad_id = depth_scale == 0.0 ? batch_start_index + instance_id : batch_start_index - instance_id;
     Quad quad = quads[quad_id];
 
     OpaqueQuadFragmentInput output;

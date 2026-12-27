@@ -14,7 +14,7 @@ serde_json = { workspace = true }
 alacritty_terminal = { workspace = true }
 termior-terminal = { workspace = true }
 # nfr-context 测的是真实的仓库地图服务（Agent 上下文延迟）。
-termior-ai = { workspace = true }
+termior-ai = { workspace = true, features = ["full-grammars"] }
 termior-security = { workspace = true }
 # nfr-agent-io 测的是真实的任务日志写路径（Stage D 8.3）。
 termior-store = { workspace = true }

@@ -14,10 +14,38 @@ const MAX_QUEUED_MESSAGES: usize = 64;
 /// 队列最多缓存的字节数：一次超大粘贴也不会把内存吃光。
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 
+// Avoid heap allocations for common key sequences. Keep long pastes as one
+// atomic FIFO item so control sequences can never interleave with them.
+enum Input {
+    Key { len: u8, bytes: [u8; 16] },
+    Paste(Vec<u8>),
+}
+
+impl Input {
+    fn new(data: &[u8]) -> Self {
+        let mut bytes = [0; 16];
+        if data.len() > bytes.len() {
+            return Self::Paste(data.to_vec());
+        }
+        bytes[..data.len()].copy_from_slice(data);
+        Self::Key {
+            len: data.len() as u8,
+            bytes,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Key { len, bytes } => &bytes[..*len as usize],
+            Self::Paste(bytes) => bytes,
+        }
+    }
+}
+
 /// 把 UI 线程的终端输入转交给专用写线程。
 #[derive(Clone)]
 pub(crate) struct TerminalInputQueue {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Input>,
     queued_bytes: Arc<AtomicUsize>,
 }
 
@@ -27,15 +55,16 @@ impl TerminalInputQueue {
     where
         F: Fn(&[u8]) + Send + 'static,
     {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_MESSAGES);
+        let (tx, rx) = mpsc::sync_channel::<Input>(MAX_QUEUED_MESSAGES);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&queued_bytes);
         std::thread::Builder::new()
             .name("termior-terminal-input".into())
             .spawn(move || {
-                while let Ok(bytes) = rx.recv() {
+                while let Ok(input) = rx.recv() {
+                    let bytes = input.bytes();
                     counter.fetch_sub(bytes.len(), Ordering::Relaxed);
-                    sink(&bytes);
+                    sink(bytes);
                 }
             })?;
         Ok(Self { tx, queued_bytes })
@@ -43,21 +72,24 @@ impl TerminalInputQueue {
 
     /// 非阻塞入队。队列已满（子进程不读 stdin）时立即返回错误，绝不阻塞调用线程。
     pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        if self.queued_bytes.load(Ordering::Relaxed) + bytes.len() > MAX_QUEUED_BYTES {
-            return Err(io::Error::other(
-                "terminal input queue is full; the shell is not reading input",
-            ));
+        // Reserve before publishing. A fast receiver can drain an item
+        // before try_send returns, and producers may be cloned.
+        self.queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes.len())
+                    .filter(|&total| total <= MAX_QUEUED_BYTES)
+            })
+            .map_err(|_| {
+                io::Error::other("terminal input queue is full; the shell is not reading input")
+            })?;
+        if let Err(error) = self.tx.try_send(Input::new(bytes)) {
+            self.queued_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+            return Err(io::Error::other(match error {
+                TrySendError::Full(_) => "terminal input queue is full",
+                TrySendError::Disconnected(_) => "terminal input thread stopped",
+            }));
         }
-        match self.tx.try_send(bytes.to_vec()) {
-            Ok(()) => {
-                self.queued_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(TrySendError::Full(_)) => Err(io::Error::other("terminal input queue is full")),
-            Err(TrySendError::Disconnected(_)) => {
-                Err(io::Error::other("terminal input thread stopped"))
-            }
-        }
+        Ok(())
     }
 }
 
@@ -66,6 +98,31 @@ mod tests {
     use super::*;
     use std::sync::mpsc as std_mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn small_input_and_paste_preserve_arbitrary_bytes() {
+        for len in [0, 1, 15, 16, 17, 127, 4097] {
+            let bytes = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+            let input = Input::new(&bytes);
+            assert_eq!(input.bytes(), bytes);
+            assert_eq!(matches!(input, Input::Key { .. }), len <= 16);
+        }
+    }
+
+    #[test]
+    fn failed_send_refunds_reserved_bytes() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queue = TerminalInputQueue {
+            tx,
+            queued_bytes: Arc::default(),
+        };
+        queue.write(&[0; 17]).unwrap();
+        assert!(queue.clone().write(b"x").is_err());
+        assert_eq!(queue.queued_bytes.load(Ordering::Relaxed), 17);
+        drop(rx);
+        assert!(queue.write(b"z").is_err());
+        assert_eq!(queue.queued_bytes.load(Ordering::Relaxed), 17);
+    }
 
     /// 写线程卡死（模拟永不返回的 PTY 写）时，UI 线程的写入必须立即返回。
     #[test]

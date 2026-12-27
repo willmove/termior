@@ -39,7 +39,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use termior_ai::{
@@ -48,7 +51,7 @@ use termior_ai::{
 };
 use termior_explorer::{
     debounced_rescan_action, ContentMatch, ContentSearch, DebouncedRescanAction, FileEntry,
-    FileIndex, IconKind, TreeState, VisibleRows, WorkspaceWatcher,
+    FileIndex, IconKind, RescanWatcher, TreeState, VisibleRows, WorkspaceChanges,
 };
 use termior_platform::{
     open_local_file, AgentIndicator, AgentStatus, NativeNotifier, Notification,
@@ -234,7 +237,9 @@ pub struct WorkspaceView {
     palette: ResolvedPalette,
     focus_handle: FocusHandle,
     composer: Entity<ComposerView>,
-    explorer: Option<FileIndex>,
+    explorer: Option<Arc<FileIndex>>,
+    file_matches: Vec<SharedString>,
+    file_search_running: bool,
     explorer_rows: std::cell::OnceCell<render::ExplorerRows>,
     explorer_scroll: gpui::component::VirtualListScrollHandle,
     explorer_results_scroll: gpui::ScrollHandle,
@@ -242,7 +247,7 @@ pub struct WorkspaceView {
     history_scroll: gpui::component::VirtualListScrollHandle,
     files: file_operations::FileOperations,
     explorer_tree: TreeState,
-    explorer_watcher: Option<WorkspaceWatcher>,
+    explorer_watcher: Option<RescanWatcher>,
     remote_explorers: HashMap<TabId, RemoteExplorerState>,
     remote_auth_sessions: HashMap<TabId, termior_ssh::auth::Session>,
     /// SSH 端口转发运行时状态，按承载会话所在标签索引（FR-SSH-10）。
@@ -266,8 +271,8 @@ pub struct WorkspaceView {
     explorer_scan_generation: u64,
     /// True from scan start until deep completes/fails (or is superseded).
     explorer_scan_in_progress: bool,
-    /// FS change arrived while a scan was running — rescan once when it finishes.
-    explorer_pending_rescan: bool,
+    /// Merge paths across polls, including changes arriving during a walk.
+    explorer_changes: WorkspaceChanges,
     /// Debounced deadline for a watch-triggered rescan.
     explorer_rescan_after: Option<Instant>,
     explorer_error: Option<String>,
@@ -313,6 +318,8 @@ pub struct WorkspaceView {
     vcs_branch: Option<BranchState>,
     /// Bumped on every scheduled VCS refresh so stale background results are dropped.
     vcs_scan_generation: u64,
+    vcs_scan_running: bool,
+    vcs_scan_pending: bool,
     history_terminal: Option<gpui::WeakEntity<TerminalView>>,
     history_selection: Option<String>,
     closing: bool,
@@ -665,6 +672,8 @@ impl WorkspaceView {
             focus_handle: cx.focus_handle(),
             composer,
             explorer: None,
+            file_matches: Vec::new(),
+            file_search_running: false,
             explorer_rows: Default::default(),
             explorer_scroll: gpui::component::VirtualListScrollHandle::new(),
             explorer_results_scroll: gpui::ScrollHandle::default(),
@@ -690,7 +699,7 @@ impl WorkspaceView {
             explorer_deep_indexing: true,
             explorer_scan_generation: 0,
             explorer_scan_in_progress: false,
-            explorer_pending_rescan: false,
+            explorer_changes: WorkspaceChanges::None,
             explorer_rescan_after: None,
             explorer_error: None,
             explorer_index_incomplete: false,
@@ -725,6 +734,8 @@ impl WorkspaceView {
             vcs_has_more: false,
             vcs_branch: None,
             vcs_scan_generation: 0,
+            vcs_scan_running: false,
+            vcs_scan_pending: false,
             history_terminal: None,
             history_selection: None,
             closing: false,
@@ -851,34 +862,7 @@ impl WorkspaceView {
                 .await;
             if workspace
                 .update(cx, |workspace, cx| {
-                    let changed = workspace
-                        .explorer_watcher
-                        .as_ref()
-                        .is_some_and(|watcher| !watcher.try_changes().is_empty());
-                    if changed {
-                        workspace.explorer_rescan_after =
-                            Some(Instant::now() + EXPLORER_RESCAN_DEBOUNCE);
-                    }
-                    let due = workspace
-                        .explorer_rescan_after
-                        .is_some_and(|deadline| Instant::now() >= deadline);
-                    match debounced_rescan_action(due, workspace.explorer_scan_in_progress) {
-                        DebouncedRescanAction::Wait => {}
-                        DebouncedRescanAction::QueuePending => {
-                            workspace.explorer_rescan_after = None;
-                            workspace.explorer_pending_rescan = true;
-                        }
-                        DebouncedRescanAction::ScheduleNow => {
-                            workspace.explorer_rescan_after = None;
-                            workspace.schedule_explorer_scan(
-                                workspace.explorer_requested_root.clone(),
-                                cx,
-                            );
-                            workspace.refresh_documents(cx);
-                            workspace.refresh_vcs_data(cx);
-                            cx.notify();
-                        }
-                    }
+                    workspace.poll_explorer_changes(Instant::now(), cx);
                 })
                 .is_err()
             {
@@ -955,14 +939,12 @@ impl WorkspaceView {
             let samples = terminal
                 .read_with(cx, |terminal, _| terminal.nfr_echo_samples().to_vec())
                 .unwrap_or_default();
-            let (grid, wait) = terminal
+            let phases = terminal
                 .read_with(cx, |terminal, _| terminal.nfr_echo_phases())
-                .ok()
-                .flatten()
                 .unwrap_or_default();
             match crate::nfr::percentile(&samples, 0.99) {
                 Some(p99) => crate::nfr::emit(&format!(
-                    "TERMIOR_NFR_ECHO_P99_MS={p99:.1} samples={} grid_p99_ms={grid:.2} frame_wait_p99_ms={wait:.2}",
+                    "TERMIOR_NFR_ECHO_P99_MS={p99:.1} samples={} {phases}",
                     samples.len()
                 )),
                 None => crate::nfr::emit("TERMIOR_NFR_ECHO_UNAVAILABLE"),
@@ -1294,7 +1276,7 @@ mod explorer_ui_tests {
             ws.model.sidebar_visible = true;
             ws.model.sidebar_panel = SidebarPanel::Explorer;
             ws.explorer_tree.set_root(dir.path());
-            ws.explorer = Some(FileIndex::build(dir.path(), true).unwrap());
+            ws.explorer = Some(Arc::new(FileIndex::build(dir.path(), true).unwrap()));
             assert_eq!(ws.explorer.as_ref().unwrap().entries().len(), 512);
             ws.explorer_rows.take();
             assert_eq!(ws.visible_explorer_rows().rows().len(), 512);
@@ -1307,6 +1289,76 @@ mod explorer_ui_tests {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
             assert!(workspace.read(cx).explorer_scroll.offset().y < px(-10000.));
+        });
+    }
+
+    #[gpui::test]
+    fn only_latest_finder_query_and_index_are_displayed(cx: &mut gpui::TestAppContext) {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("old.rs"), "").unwrap();
+        std::fs::write(second.path().join("new.rs"), "").unwrap();
+        std::fs::write(second.path().join("other.rs"), "").unwrap();
+        let (workspace, vcx) =
+            cx.add_window_view(|_, cx| WorkspaceView::new(first.path().to_owned(), false, cx));
+        workspace.update(vcx, |ws, cx| {
+            ws.explorer = Some(Arc::new(FileIndex::build(first.path(), false).unwrap()));
+            ws.begin_command(CommandMode::FindFile, cx);
+            assert_eq!(ws.file_matches[0].as_ref(), "old.rs");
+            ws.command_input = "old".into();
+            ws.refresh_file_matches(cx);
+            ws.explorer = Some(Arc::new(FileIndex::build(second.path(), false).unwrap()));
+            ws.command_input = "new".into();
+            ws.refresh_file_matches(cx);
+            assert!(ws.file_matches.is_empty());
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.file_matches.len(), 1);
+            assert_eq!(ws.file_matches[0].as_ref(), "new.rs");
+            assert!(!ws.file_search_running);
+        });
+    }
+
+    #[gpui::test]
+    fn enter_during_a_pending_file_search_opens_the_latest_query(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.rs");
+        std::fs::write(dir.path().join("old.rs"), "").unwrap();
+        std::fs::write(&target, "").unwrap();
+        let (workspace, vcx) = cx.add_window_view(|_, cx| {
+            crate::updater::init(cx);
+            WorkspaceView::from_startup(
+                dir.path().to_owned(),
+                false,
+                (default_settings(), Some(dir.path().to_owned()), None),
+                cx,
+            )
+        });
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.explorer = Some(Arc::new(FileIndex::build(dir.path(), false).unwrap()));
+            ws.begin_command(CommandMode::FindFile, cx);
+            for query in ["old", "new"] {
+                ws.command_input = query.into();
+                ws.refresh_file_matches(cx);
+            }
+            assert!(ws.file_search_running);
+            let enter = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            assert!(ws.handle_command_key(&enter, window, cx));
+        });
+        vcx.run_until_parked();
+        workspace.update(vcx, |ws, cx| {
+            assert_eq!(
+                ws.active_editor().unwrap().read(cx).path(),
+                Some(target.as_path())
+            );
+            assert_eq!(ws.command_mode, CommandMode::Browse);
+            assert!(!ws.file_search_running);
         });
     }
 

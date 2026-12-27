@@ -178,6 +178,7 @@ impl WorkspaceView {
                         for (old, new) in &done.moved {
                             v.retarget_open_editors(old, new, cx);
                         }
+                        let changed = done.changes();
                         if !done.is_empty() {
                             v.files.undo = Some((root, done));
                         }
@@ -186,7 +187,7 @@ impl WorkspaceView {
                         }
                         v.files.selected.clear();
                         v.command_message = None;
-                        v.refresh_workspace_data(cx);
+                        v.refresh_local_paths(changed, cx);
                     }
                     Err(err) => v.command_message = Some(err.to_string()),
                 }
@@ -221,7 +222,7 @@ impl WorkspaceView {
                     for (old, new) in &done.moved {
                         v.retarget_open_editors(new, old, cx);
                     }
-                    v.refresh_workspace_data(cx);
+                    v.refresh_local_paths(done.changes(), cx);
                 }
                 cx.notify();
             });

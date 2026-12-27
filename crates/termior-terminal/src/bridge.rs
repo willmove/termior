@@ -96,6 +96,53 @@ impl EventListener for TerminalEventProxy {
     }
 }
 
+/// Timing only, for the single outstanding NFR keystroke in a pane.
+/// Disabled for normal sessions. No terminal contents are recorded.
+#[derive(Default)]
+pub struct EchoClock {
+    times: Mutex<EchoTimes>,
+}
+
+#[derive(Default)]
+struct EchoTimes {
+    armed: bool,
+    writer: Option<std::time::Instant>,
+    reader: Option<std::time::Instant>,
+}
+
+impl EchoClock {
+    pub fn arm(&self) {
+        if let Ok(mut t) = self.times.lock() {
+            *t = EchoTimes {
+                armed: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    pub fn writer_started(&self) {
+        if let Ok(mut t) = self.times.lock() {
+            if t.armed {
+                t.writer.get_or_insert_with(std::time::Instant::now);
+            }
+        }
+    }
+
+    fn reader_ready(&self) {
+        if let Ok(mut t) = self.times.lock() {
+            if t.writer.is_some() {
+                t.reader.get_or_insert_with(std::time::Instant::now);
+            }
+        }
+    }
+
+    pub fn take(&self) -> Option<(std::time::Instant, std::time::Instant)> {
+        let mut guard = self.times.lock().ok()?;
+        let times = std::mem::take(&mut *guard);
+        Some((times.writer?, times.reader?))
+    }
+}
+
 /// PTY 会话 + reader 线程 + 输出 channel 的统一句柄。
 ///
 /// 典型用法：
@@ -106,6 +153,7 @@ impl EventListener for TerminalEventProxy {
 /// // 主线程循环：while let Some(data) = rx.next().await { vte_parser.advance(&mut term, &data.bytes); }
 /// ```
 pub struct TerminalBridge {
+    echo_clock: Option<Arc<EchoClock>>,
     exit_rx: Option<futures::channel::oneshot::Receiver<Option<i32>>>,
     session: PtySession,
     output_rx: Option<Receiver<PtyData>>,
@@ -127,10 +175,13 @@ impl TerminalBridge {
         let mut exit_signaler = output_tx.clone();
         let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
 
+        let echo_clock =
+            std::env::var_os("TERMIOR_NFR_ECHO_SAMPLES").map(|_| Arc::new(EchoClock::default()));
+        let reader_clock = echo_clock.clone();
         let handle = thread::Builder::new()
             .name("termior-pty-reader".into())
             .spawn(move || {
-                run_reader_filtered(&mut reader, output_tx, remote);
+                run_reader_filtered(&mut reader, output_tx, remote, reader_clock.as_deref());
             })
             .map_err(|e| SpawnError::Open(format!("reader thread: {e}")))?;
 
@@ -164,6 +215,7 @@ impl TerminalBridge {
             .map_err(|e| SpawnError::Open(format!("child watcher thread: {e}")))?;
 
         Ok(Self {
+            echo_clock,
             exit_rx: Some(exit_rx),
             session,
             output_rx: Some(output_rx),
@@ -193,6 +245,10 @@ impl TerminalBridge {
     }
     pub fn release_auth(&mut self) {
         self.session.release_auth();
+    }
+
+    pub fn echo_clock(&self) -> Option<&Arc<EchoClock>> {
+        self.echo_clock.as_ref()
     }
 
     /// 线程安全的 PTY 写句柄（键盘转发用）。
@@ -237,14 +293,19 @@ pub fn replay_output(
         .spawn(move || {
             if wait.recv().is_ok() {
                 let mut reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(bytes));
-                run_reader_filtered(&mut reader, tx, false);
+                run_reader_filtered(&mut reader, tx, false, None);
             }
         })?;
     Ok((start, rx))
 }
 
 /// reader 线程主循环：循环 read，每批投递到 channel；PTY EOF 或 channel 关闭时退出。
-fn run_reader_filtered(reader: &mut Box<dyn Read + Send>, mut tx: Sender<PtyData>, remote: bool) {
+fn run_reader_filtered(
+    reader: &mut Box<dyn Read + Send>,
+    mut tx: Sender<PtyData>,
+    remote: bool,
+    clock: Option<&EchoClock>,
+) {
     let mut buf = [0u8; 8192];
     let mut osc_filter = OscStreamFilter::new();
     let mut url_detector = LocalhostDetector::default();
@@ -253,6 +314,9 @@ fn run_reader_filtered(reader: &mut Box<dyn Read + Send>, mut tx: Sender<PtyData
         match reader.read(&mut buf) {
             Ok(0) => break, // EOF：子进程关闭了输出
             Ok(n) => {
+                if let Some(clock) = clock {
+                    clock.reader_ready();
+                }
                 let filtered = osc_filter.feed(&buf[..n]);
                 let localhost_urls = if remote {
                     Vec::new()
@@ -283,16 +347,21 @@ fn run_reader_filtered(reader: &mut Box<dyn Read + Send>, mut tx: Sender<PtyData
                 } else {
                     (filtered.events, filtered.event_offsets)
                 };
-                if futures::executor::block_on(tx.send(PtyData {
+                let packet = PtyData {
                     bytes: filtered.visible,
                     events,
                     event_offsets,
                     localhost_urls,
                     forward_notices,
-                }))
-                .is_err()
-                {
-                    break;
+                };
+                // Avoid entering an executor on the common, uncontended
+                // echo path. A full queue must still backpressure the reader.
+                if let Err(error) = tx.try_send(packet) {
+                    if !error.is_full()
+                        || futures::executor::block_on(tx.send(error.into_inner())).is_err()
+                    {
+                        break;
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -330,12 +399,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_ignores_idle_reads_and_only_uses_the_first_reply() {
+        let clock = EchoClock::default();
+        clock.arm();
+        clock.reader_ready();
+        assert!(clock.take().is_none());
+        clock.arm();
+        clock.writer_started();
+        clock.reader_ready();
+        let end = std::time::Instant::now();
+        clock.reader_ready();
+        let (write, read) = clock.take().unwrap();
+        assert!(write <= read && read <= end);
+        assert!(clock.take().is_none());
+    }
+
+    #[test]
     fn remote_output_cannot_mutate_local_context() {
         let mut reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(
             b"hello\x1b]7;file://remote/etc\x07\x1b]777;notify;Termior;working\x07 http://localhost:3000\r\n".to_vec()
         ));
         let (tx, mut rx) = mpsc::channel(64);
-        run_reader_filtered(&mut reader, tx, true);
+        run_reader_filtered(&mut reader, tx, true, None);
         let data = rx.try_recv().unwrap();
         assert!(matches!(
             data.events.as_slice(),

@@ -19,13 +19,28 @@ pub fn fuzzy_match<'a, I>(query: &str, candidates: I) -> Vec<FuzzyHit>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let candidates: Vec<&str> = candidates.into_iter().collect();
+    fuzzy_match_limit(query, candidates, usize::MAX)
+}
+
+/// Same ordering as a stable descending sort, but the file picker and @-menu
+/// only retain their best K borrowed paths. Clone strings after ranking.
+pub fn fuzzy_match_limit<'a>(
+    query: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<FuzzyHit> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    if limit == 0 {
+        return Vec::new();
+    }
+    let candidates = candidates.into_iter();
     if query.trim().is_empty() {
-        // 空查询：返回全部，分数 0（上层可决定是否展示）
         return candidates
-            .into_iter()
-            .map(|c| FuzzyHit {
-                path: c.to_string(),
+            .take(limit)
+            .map(|path| FuzzyHit {
+                path: path.to_owned(),
                 score: 0,
             })
             .collect();
@@ -33,28 +48,67 @@ where
 
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-
-    let mut buf: Vec<char> = Vec::new();
-    let mut hits: Vec<FuzzyHit> = candidates
-        .iter()
-        .filter_map(|c| {
-            let haystack = Utf32Str::new(c, &mut buf);
-            let score = pattern.score(haystack, &mut matcher)?;
-            Some(FuzzyHit {
-                path: c.to_string(),
-                score,
-            })
+    let mut buf = Vec::new();
+    // The worst (lowest score, latest input position) sits at the top.
+    let mut hits = BinaryHeap::new();
+    for (position, path) in candidates.enumerate() {
+        let Some(score) = pattern.score(Utf32Str::new(path, &mut buf), &mut matcher) else {
+            continue;
+        };
+        let hit = (Reverse(score), position, path);
+        if hits.len() < limit {
+            hits.push(hit);
+        } else if let Some(mut worst) = hits.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
+            }
+        }
+    }
+    hits.into_sorted_vec()
+        .into_iter()
+        .map(|(Reverse(score), _, path)| FuzzyHit {
+            path: path.to_owned(),
+            score,
         })
-        .collect();
-
-    // 稳定排序：分数降序；同分保持原顺序（稳定）。
-    hits.sort_by_key(|h| std::cmp::Reverse(h.score));
-    hits
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_search_matches_stable_sort_including_ties_and_unicode() {
+        let paths = [
+            "src/xx.rs",
+            "b/x",
+            "a/x",
+            "a/x",
+            "X",
+            "x",
+            "中文/x",
+            "x/a/b",
+            "src/y.rs",
+        ];
+        for query in ["", " ", "x", "中文", "src", "zz"] {
+            let mut all: Vec<_> = paths
+                .iter()
+                .flat_map(|path| fuzzy_match(query, [*path]))
+                .collect();
+            all.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+            for k in 0..=paths.len() + 1 {
+                assert_eq!(fuzzy_match_limit(query, paths, k), all[..k.min(all.len())]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_query_stops_iterating_at_limit() {
+        let mut seen = 0;
+        let paths = std::iter::repeat_n("example", 100_000).inspect(|_| seen += 1);
+        assert_eq!(fuzzy_match_limit("", paths, 8).len(), 8);
+        assert_eq!(seen, 8);
+    }
 
     #[test]
     fn empty_query_returns_all() {

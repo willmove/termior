@@ -55,6 +55,10 @@ impl TreeState {
         }
     }
 
+    pub fn same_expansion(&self, other: &Self) -> bool {
+        self.root == other.root && self.expanded == other.expanded
+    }
+
     pub fn is_expanded(&self, path: impl AsRef<Path>) -> bool {
         self.expanded.contains(path.as_ref())
     }

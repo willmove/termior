@@ -70,22 +70,39 @@ impl SyntaxLanguage {
         }
     }
 
+    /// Language detection and completion IDs remain available even when the
+    /// terminal-focused build omits a parser's static tables.
+    pub fn has_grammar(self) -> bool {
+        self.tree_sitter_language().is_some()
+    }
+
     pub(crate) fn tree_sitter_language(self) -> Option<Language> {
         match self {
+            #[cfg(feature = "full-grammars")]
             Self::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
             Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Go => Some(tree_sitter_go::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::C => Some(tree_sitter_c::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Java => Some(tree_sitter_java::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Html => Some(tree_sitter_html::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Css => Some(tree_sitter_css::LANGUAGE.into()),
             Self::Json => Some(tree_sitter_json::LANGUAGE.into()),
+            #[cfg(feature = "full-grammars")]
             Self::Markdown => Some(tree_sitter_md::LANGUAGE.into()),
             Self::PlainText => None,
+            #[cfg(not(feature = "full-grammars"))]
+            _ => None,
         }
     }
 }
@@ -399,6 +416,26 @@ mod tests {
         assert!(spans.iter().any(|s| s.kind == HighlightKind::Comment));
         doc.reparse("fn main() {}\n");
         assert!(!doc.has_error());
+    }
+
+    #[test]
+    fn grammar_bundle_preserves_language_detection_and_fallback() {
+        for file in ["lib.rs", "app.py", "app.js", "settings.json"] {
+            assert!(SyntaxLanguage::detect(file).has_grammar());
+        }
+        for file in [
+            "a.ts", "a.tsx", "a.cpp", "a.c", "a.go", "a.java", "a.css", "a.html", "a.md",
+        ] {
+            let language = SyntaxLanguage::detect(file);
+            assert_ne!(language, SyntaxLanguage::PlainText);
+            assert_eq!(language.has_grammar(), cfg!(feature = "full-grammars"));
+            if !language.has_grammar() {
+                let doc = SyntaxDocument::new(language, "class Test {}");
+                assert!(doc.fold_ranges().is_empty());
+                assert!(doc.highlight_spans(0..13).is_empty());
+                assert!(!language.has_outline());
+            }
+        }
     }
 
     #[test]

@@ -540,7 +540,7 @@ impl EditorView {
         let state = self
             .state
             .get_or_insert_with(|| {
-                let language = if self.buffer.is_large() {
+                let language = if self.buffer.is_large() || !self.language.has_grammar() {
                     SyntaxLanguage::PlainText
                 } else {
                     self.language

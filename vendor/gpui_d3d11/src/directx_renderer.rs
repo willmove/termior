@@ -14,7 +14,7 @@ use gpui::{
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -54,7 +54,8 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
                     DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT,
+                DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
                 IDXGISwapChain1,
@@ -68,6 +69,9 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+
+mod damage;
+use damage::{Damage, History};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // Termior: GPUI uses constant, discrete layers rather than a 3D projection.
@@ -91,7 +95,9 @@ pub struct D3D11Renderer {
     width: u32,
     height: u32,
 
-    /// Whether we want to skip drwaing due to device lost events.
+    history: Option<Box<History>>,
+
+    /// Whether we want to skip drawing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
@@ -101,6 +107,7 @@ pub struct D3D11Renderer {
 /// Direct3D objects
 #[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
+    mode: RenderMode,
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
@@ -110,12 +117,57 @@ pub(crate) struct DirectXRendererDevices {
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
+/// Discrete adapters keep depth rejection. On shared-memory adapters
+/// the full-window depth texture competes directly with application RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Hardware,
+    Incremental,
+    IncrementalDepth,
+    Legacy,
+}
+
+impl RenderMode {
+    fn select(flags: u32, name: &str, unified_memory: bool, preference: Option<&str>) -> Self {
+        match preference {
+            Some("incremental") => return Self::Incremental,
+            Some("incremental-depth") => return Self::IncrementalDepth,
+            Some("depth") => return Self::Legacy,
+            Some("full") => return Self::Hardware,
+            _ => {}
+        }
+        let virtual_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+        let name = name.to_ascii_lowercase();
+        if unified_memory
+            || flags & virtual_flags != 0
+            || [
+                "vmware svga",
+                "virtualbox",
+                "parallels display",
+                "virtio",
+                "microsoft hyper-v video",
+                "microsoft remote display",
+            ]
+            .iter()
+            .any(|marker| name.contains(marker))
+        {
+            Self::Incremental
+        } else {
+            Self::Hardware
+        }
+    }
+
+    fn buffer_count(self) -> u32 {
+        if self == Self::Legacy { 3 } else { 2 }
+    }
+}
+
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
+    depth_stencil_texture: Option<ID3D11Texture2D>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
     // Cached viewport
@@ -123,16 +175,16 @@ struct DirectXResources {
 }
 
 struct DirectXRenderPipelines {
-    shadow_pipeline: PipelineState<Shadow>,
+    shadow_pipeline: LazyPipeline<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
-    underline_pipeline: PipelineState<Underline>,
-    mono_sprites: PipelineState<MonochromeSprite>,
-    subpixel_sprites: PipelineState<SubpixelSprite>,
-    poly_sprites: PipelineState<PolychromeSprite>,
+    underline_pipeline: LazyPipeline<Underline>,
+    mono_sprites: LazyPipeline<MonochromeSprite>,
+    subpixel_sprites: LazyPipeline<SubpixelSprite>,
+    poly_sprites: LazyPipeline<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -162,6 +214,24 @@ struct DirectComposition {
     comp_visual: IDCompositionVisual,
 }
 
+// Query the actual memory architecture instead of guessing from the
+// vendor or the advertised VRAM size. An older runtime may reject OPTIONS2.
+fn unified_memory(device: &ID3D11Device) -> bool {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
+    };
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+    // SAFETY: the feature selector, output type and byte count match.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS2,
+            std::ptr::from_mut(&mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    result.is_ok() && options.UnifiedMemoryArchitecture.as_bool()
+}
+
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
@@ -181,7 +251,16 @@ impl DirectXRendererDevices {
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
 
+        let desc = unsafe { adapter.GetDesc1() }.unwrap_or_default();
+        let mode = RenderMode::select(
+            desc.Flags,
+            &String::from_utf16_lossy(&desc.Description),
+            device_context1.is_some() && unified_memory(device),
+            std::env::var("TERMIOR_D3D11_MODE").ok().as_deref(),
+        );
+        log::info!("D3D11 {mode:?}, {} swap buffers", mode.buffer_count());
         Ok(Self {
+            mode,
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
@@ -209,8 +288,6 @@ impl D3D11Renderer {
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
-        let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
-            .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -221,9 +298,6 @@ impl D3D11Renderer {
         } else {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
-            composition
-                .set_swap_chain(&resources.swap_chain)
-                .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
 
@@ -231,7 +305,7 @@ impl D3D11Renderer {
             hwnd,
             atlas,
             devices: Some(devices),
-            resources: Some(resources),
+            resources: None,
             globals,
             pipelines,
             direct_composition,
@@ -240,6 +314,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            history: None,
         })
     }
 
@@ -248,7 +323,39 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, quads: &[Quad], clear_color: &[f32; 4], depth_scale: f32) -> Result<usize> {
+    // GPUI constructs the renderer during window creation, before it knows
+    // the final DPI and client size. Fold all initial WM_SIZE messages into
+    // the first allocation. Subsequent resize, recovery and offscreen draws
+    // still go through the same resource factory.
+    fn ensure_targets(&mut self) -> Result<()> {
+        if self.resources.is_some() {
+            return Ok(());
+        }
+        log::debug!("First D3D11 target {}x{}", self.width, self.height);
+        let resources = DirectXResources::new(
+            self.devices.as_ref().context("devices missing")?,
+            self.width,
+            self.height,
+            self.hwnd,
+            self.direct_composition.is_none(),
+        )
+        .context("Creating DirectX resources")?;
+        if let Some(composition) = &self.direct_composition {
+            composition
+                .set_swap_chain(&resources.swap_chain)
+                .context("Setting swap chain for DirectComposition")?;
+        }
+        self.resources = Some(resources);
+        Ok(())
+    }
+
+    fn pre_draw(
+        &self,
+        quads: &[Quad],
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        dirty: Option<RECT>,
+    ) -> Result<usize> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -287,22 +394,32 @@ impl D3D11Renderer {
             None => (0, *clear_color, 0.0),
         };
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
+            let target = resources
+                .render_target_view
+                .as_ref()
+                .context("missing render target view")?;
+            // Present1 requires every dirty pixel to be current and no
+            // writes outside it, even when rotating through stale buffers.
+            let clip = dirty.unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            });
+            device_context.RSSetScissorRects(Some(slice::from_ref(&clip)));
+            if dirty.is_some() {
+                let context = self
+                    .devices
                     .as_ref()
-                    .context("missing render target view")?,
-                &color,
-            );
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                depth,
-                0,
-            );
+                    .and_then(|d| d.device_context1.as_ref())
+                    .context("partial clear unavailable")?;
+                context.ClearView(target, &color, Some(slice::from_ref(&clip)));
+            } else {
+                device_context.ClearRenderTargetView(target, &color);
+            }
+            if let Some(view) = &resources.depth_stencil_view {
+                device_context.ClearDepthStencilView(view, D3D11_CLEAR_DEPTH.0, depth, 0);
+            }
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
@@ -325,16 +442,27 @@ impl D3D11Renderer {
         Some(())
     }
 
-    #[inline]
-    fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
-        };
-        result.ok().context("Presenting swap chain failed")
+    fn present(&self, dirty: Option<RECT>) -> windows::core::HRESULT {
+        let chain = &self
+            .resources
+            .as_ref()
+            .expect("resources missing")
+            .swap_chain;
+        unsafe {
+            if let Some(mut rect) = dirty {
+                chain.Present1(
+                    0,
+                    DXGI_PRESENT(0),
+                    &DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: 1,
+                        pDirtyRects: &mut rect,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                chain.Present(0, DXGI_PRESENT(0))
+            }
+        }
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -345,6 +473,7 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        self.history = None;
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -418,13 +547,70 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        if self.skip_draws {
-            // skip drawing this frame, we just recovered from a device lost event
-            // and so likely do not have the textures anymore that are required for drawing
-            return Ok(());
+        let probe = super::FRAME_PROBE.get();
+        let result = self.draw_inner(scene, background_appearance);
+        if let Some(callback) = probe {
+            callback(matches!(&result, Ok(true)));
         }
-        self.render(scene, background_appearance)?;
-        self.present()
+        result.map(|_| ())
+    }
+
+    fn draw_inner(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<bool> {
+        if self.skip_draws {
+            // The forced re-render recreates textures after device loss.
+            return Ok(false);
+        }
+        let damage = self.damage(scene, background_appearance);
+        log::trace!("D3D11 frame {damage:?}");
+        let dirty = match damage {
+            Damage::Unchanged => return Ok(false),
+            Damage::Full => None,
+            Damage::Region(rect) => Some(rect),
+        };
+        // Only a successful Present establishes a reusable frame. In
+        // particular, don't reuse the scene after occlusion or device loss.
+        self.render(scene, background_appearance, dirty)
+            .inspect_err(|_| self.history = None)?;
+        let mut status = self.present(dirty);
+        if status.0 != 0 {
+            self.history = None;
+        }
+        if status.is_err() && dirty.is_some() {
+            log::warn!("Present1 failed ({status:?}), disabling partial updates");
+            if let Some(devices) = &mut self.devices {
+                devices.mode = RenderMode::Hardware;
+            }
+            self.render(scene, background_appearance, None)?;
+            status = self.present(None);
+        }
+        status.ok().context("Presenting swap chain failed")?;
+        Ok(status.0 == 0)
+    }
+
+    fn damage(&mut self, scene: &Scene, background: WindowBackgroundAppearance) -> Damage {
+        if !self.devices.as_ref().is_some_and(|d| {
+            matches!(
+                d.mode,
+                RenderMode::Incremental | RenderMode::IncrementalDepth
+            ) && d.device_context1.is_some()
+        }) {
+            return Damage::Full;
+        }
+        if self.atlas.take_changed() {
+            log::trace!("D3D11 atlas invalidation");
+            self.history = None;
+        }
+        History::update(
+            &mut self.history,
+            scene,
+            background,
+            self.width,
+            self.height,
+        )
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -436,25 +622,42 @@ impl D3D11Renderer {
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+        dirty: Option<RECT>,
     ) -> Result<()> {
-        if scene.quads.len() > MAX_D16_QUADS {
+        self.ensure_targets()?;
+        // Use the actual target, including during recovery or after a
+        // failed Present1 when the renderer retries with a full frame.
+        let depth = self
+            .resources
+            .as_ref()
+            .is_some_and(|r| r.depth_stencil_view.is_some());
+        if depth && scene.quads.len() > MAX_D16_QUADS {
             let resources = self.resources.as_mut().context("resources missing")?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { resources.depth_stencil_texture.GetDesc(&mut desc) };
+            unsafe {
+                resources
+                    .depth_stencil_texture
+                    .as_ref()
+                    .context("depth texture missing")?
+                    .GetDesc(&mut desc)
+            };
             if desc.Format != DXGI_FORMAT_D32_FLOAT {
                 let device = &self.devices.as_ref().context("devices missing")?.device;
-                (
-                    resources.depth_stencil_texture,
-                    resources.depth_stencil_view,
-                ) = create_depth_stencil_texture_and_view(
+                let (texture, view) = create_depth_stencil_texture_and_view(
                     device,
                     desc.Width,
                     desc.Height,
                     DXGI_FORMAT_D32_FLOAT,
                 )?;
+                resources.depth_stencil_texture = Some(texture);
+                resources.depth_stencil_view = view;
             }
         }
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let depth_scale = if depth {
+            quad_depth_scale(scene.quads.len())
+        } else {
+            0.0
+        };
         let skip = self.pre_draw(
             &scene.quads,
             &match background_appearance {
@@ -462,6 +665,7 @@ impl D3D11Renderer {
                 _ => [0.0f32; 4],
             },
             depth_scale,
+            dirty,
         )?;
         self.upload_scene_buffers(scene)?;
 
@@ -471,7 +675,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if skip < scene.quads.len() {
+        if depth && skip < scene.quads.len() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -494,7 +698,18 @@ impl D3D11Renderer {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let fixed = !matches!(&batch, PrimitiveBatch::Quads(_));
-            if fixed != fixed_depth {
+            // A clear that replaces a full-window quad also covers all
+            // preceding non-quad primitives. Preserve the path tile offsets.
+            if fixed && (quad_cursor as usize) < skip {
+                if let PrimitiveBatch::Paths(range) = batch {
+                    path_tile_cursor += scene.paths[range]
+                        .iter()
+                        .map(PaintedPath::tile_count)
+                        .sum::<usize>();
+                }
+                continue;
+            }
+            if depth && fixed != fixed_depth {
                 if fixed {
                     let depth = quad_depth(quad_cursor, depth_scale);
                     self.set_viewport_depth_range(depth, depth)?;
@@ -507,8 +722,13 @@ impl D3D11Renderer {
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    quad_cursor = range.end as u32;
+                    let start = range.start.max(skip);
+                    if depth {
+                        self.draw_quads(start, range.end.saturating_sub(start))
+                    } else {
+                        self.draw_ordered_quads(&scene.quads, start..range.end)
+                    }
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -569,8 +789,15 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, background_appearance)?;
+        self.history = None;
+        self.render(scene, background_appearance, None)?;
+        let (width, height, pixels) = self.readback()?;
+        image::RgbaImage::from_raw(width, height, pixels)
+            .context("Failed to build RgbaImage from staging readback")
+    }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn readback(&self) -> Result<(u32, u32, Vec<u8>)> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -625,8 +852,7 @@ impl D3D11Renderer {
         for px in pixels.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
+        Ok((width, height, pixels))
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -656,7 +882,38 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quads.start as u32..quads.end as u32,
+            self.resources
+                .as_ref()
+                .is_some_and(|r| r.depth_stencil_view.is_some()),
         )
+    }
+
+    // Preserve GPUI paint order across sprites, paths and translucent
+    // fills. Simple opaque runs still use the tiny unblended shader,
+    // instead of shading entire backgrounds through the border shader.
+    fn draw_ordered_quads(&mut self, quads: &[Quad], range: Range<usize>) -> Result<()> {
+        let mut start = range.start;
+        // Bound draw calls even for huge alternating selections. Without
+        // a depth buffer quad_vertex can also paint opaque instances.
+        let mut runs = 0;
+        while start < range.end {
+            if runs == 8 {
+                return self.draw_quads(start, range.end - start);
+            }
+            runs += 1;
+            let opaque = is_opaque_rectangle(&quads[start]);
+            let mut end = start + 1;
+            while end < range.end && is_opaque_rectangle(&quads[end]) == opaque {
+                end += 1;
+            }
+            if opaque {
+                self.draw_opaque_quads(start..end)?;
+            } else {
+                self.draw_quads(start, end - start)?;
+            }
+            start = end;
+        }
+        Ok(())
     }
 
     /// Resizes the render target, requesting device recovery if the resize fails.
@@ -674,8 +931,12 @@ impl D3D11Renderer {
         if self.width == width && self.height == height {
             return Ok(());
         }
+        self.history = None;
         self.width = width;
         self.height = height;
+        if self.resources.is_none() {
+            return Ok(());
+        }
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -683,6 +944,8 @@ impl D3D11Renderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.depth_stencil_view.take();
+        resources.depth_stencil_texture.take();
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -692,7 +955,7 @@ impl D3D11Renderer {
             resources
                 .swap_chain
                 .ResizeBuffers(
-                    BUFFER_COUNT as u32,
+                    devices.mode.buffer_count(),
                     width,
                     height,
                     RENDER_TARGET_FORMAT,
@@ -733,24 +996,30 @@ impl D3D11Renderer {
         }
 
         if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
-            for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
-            }
+            // Reuse the data already prepared for the damage comparison.
+            let packed;
+            let paths = if let Some(history) = &self.history {
+                &history.paths
+            } else {
+                packed = damage::PathData::new(scene);
+                &packed
+            };
 
             self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &tiles,
+                &paths.tiles,
             )?;
-            self.pipelines
-                .path_curves
-                .write(&devices.device, &devices.device_context, &curves)?;
-            self.pipelines
-                .path_paints
-                .write(&devices.device, &devices.device_context, &paints)?;
+            self.pipelines.path_curves.write(
+                &devices.device,
+                &devices.device_context,
+                &paths.curves,
+            )?;
+            self.pipelines.path_paints.write(
+                &devices.device,
+                &devices.device_context,
+                &paths.paints,
+            )?;
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
                 self.pipelines.path_paints.view.clone(),
@@ -805,7 +1074,7 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
+        self.pipelines.shadow_pipeline.ready()?.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -853,7 +1122,7 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
+        self.pipelines.underline_pipeline.ready()?.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -877,17 +1146,20 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .mono_sprites
+            .ready()?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_subpixel_sprites(
@@ -903,17 +1175,20 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .subpixel_sprites
+            .ready()?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_polychrome_sprites(
@@ -929,17 +1204,20 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .poly_sprites
+            .ready()?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
@@ -999,13 +1277,21 @@ impl DirectXResources {
         disable_direct_composition: bool,
     ) -> Result<Self> {
         let swap_chain = if disable_direct_composition {
-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
+            create_swap_chain(
+                &devices.dxgi_factory,
+                &devices.device,
+                hwnd,
+                width,
+                height,
+                devices.mode.buffer_count(),
+            )?
         } else {
             create_swap_chain_for_composition(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
+                devices.mode.buffer_count(),
             )?
         };
 
@@ -1053,13 +1339,7 @@ impl DirectXResources {
 
 impl DirectXRenderPipelines {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let shadow_pipeline = PipelineState::new(
-            device,
-            "shadow_pipeline",
-            ShaderModule::Shadow,
-            4,
-            create_blend_state(device)?,
-        )?;
+        let shadow_pipeline = LazyPipeline::new("shadow_pipeline", ShaderModule::Shadow, 4);
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
@@ -1076,36 +1356,13 @@ impl DirectXRenderPipelines {
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
-        let underline_pipeline = PipelineState::new(
-            device,
-            "underline_pipeline",
-            ShaderModule::Underline,
-            4,
-            create_blend_state(device)?,
-        )?;
-        let mono_sprites = PipelineState::new(
-            device,
-            "monochrome_sprite_pipeline",
-            ShaderModule::MonochromeSprite,
-            512,
-            create_blend_state(device)?,
-        )?;
-        let subpixel_sprites = PipelineState::new(
-            device,
-            "subpixel_sprite_pipeline",
-            ShaderModule::SubpixelSprite,
-            512,
-            create_blend_state_for_subpixel_rendering(device)?,
-        )?;
-        let poly_sprites = PipelineState::new(
-            device,
-            "polychrome_sprite_pipeline",
-            ShaderModule::PolychromeSprite,
-            16,
-            create_blend_state(device)?,
-        )?;
+        let underline_pipeline =
+            LazyPipeline::new("underline_pipeline", ShaderModule::Underline, 4);
+        let mono_sprites = LazyPipeline::new("mono_sprites", ShaderModule::MonochromeSprite, 512);
+        let subpixel_sprites =
+            LazyPipeline::new("subpixel_sprites", ShaderModule::SubpixelSprite, 512);
+        let poly_sprites = LazyPipeline::new("poly_sprites", ShaderModule::PolychromeSprite, 16);
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
-
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
@@ -1253,6 +1510,57 @@ impl<T> StructuredBuffer<T> {
     }
 }
 
+// The same window rarely uses all three sprite formats. Allocate the
+// uncommon shaders, blend state and buffers only once there is data to draw.
+// Device recovery constructs fresh slots, just like the eager pipelines.
+struct LazyPipeline<T> {
+    state: Option<PipelineState<T>>,
+    label: &'static str,
+    shader: ShaderModule,
+    capacity: usize,
+}
+
+impl<T> LazyPipeline<T> {
+    fn new(label: &'static str, shader: ShaderModule, capacity: usize) -> Self {
+        Self {
+            state: None,
+            label,
+            shader,
+            capacity,
+        }
+    }
+
+    fn update_buffer(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        data: &[T],
+    ) -> Result<()> {
+        let state = match &mut self.state {
+            Some(state) => state,
+            slot @ None => {
+                let blend = if self.shader == ShaderModule::SubpixelSprite {
+                    create_blend_state_for_subpixel_rendering(device)?
+                } else {
+                    create_blend_state(device)?
+                };
+                slot.insert(PipelineState::new(
+                    device,
+                    self.label,
+                    self.shader,
+                    self.capacity,
+                    blend,
+                )?)
+            }
+        };
+        state.update_buffer(device, context, data)
+    }
+
+    fn ready(&self) -> Result<&PipelineState<T>> {
+        self.state.as_ref().context(self.label)
+    }
+}
+
 struct PipelineState<T> {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
@@ -1393,6 +1701,7 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quads: std::ops::Range<u32>,
+        front_to_back: bool,
     ) -> Result<()> {
         if quads.is_empty() {
             return Ok(());
@@ -1401,7 +1710,12 @@ impl OpaqueQuadPipeline {
         quad_pipeline.ensure_range(quads.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quads.end - 1)?;
+        let start = if front_to_back {
+            quads.end - 1
+        } else {
+            quads.start
+        };
+        update_batch_start(device_context, batch_params_buffer, start)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1435,6 +1749,7 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    buffer_count: u32,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1446,7 +1761,7 @@ fn create_swap_chain_for_composition(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: buffer_count,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1462,6 +1777,7 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    buffer_count: u32,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
@@ -1475,7 +1791,7 @@ fn create_swap_chain(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: buffer_count,
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1496,21 +1812,32 @@ fn create_resources(
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
-    ID3D11Texture2D,
+    Option<ID3D11Texture2D>,
     Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (depth_stencil_texture, depth_stencil_view) = create_depth_stencil_texture_and_view(
-        &devices.device,
-        width,
-        height,
-        DXGI_FORMAT_D16_UNORM,
-    )
-    .or_else(|_| {
-        create_depth_stencil_texture_and_view(&devices.device, width, height, DXGI_FORMAT_D32_FLOAT)
-    })?;
+    let (depth_stencil_texture, depth_stencil_view) =
+        if devices.mode == RenderMode::Incremental && devices.device_context1.is_some() {
+            (None, None)
+        } else {
+            let (texture, view) = create_depth_stencil_texture_and_view(
+                &devices.device,
+                width,
+                height,
+                DXGI_FORMAT_D16_UNORM,
+            )
+            .or_else(|_| {
+                create_depth_stencil_texture_and_view(
+                    &devices.device,
+                    width,
+                    height,
+                    DXGI_FORMAT_D32_FLOAT,
+                )
+            })?;
+            (Some(texture), view)
+        };
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
@@ -1588,7 +1915,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: true.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
@@ -1816,8 +2143,6 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
-
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
@@ -1885,6 +2210,13 @@ pub(crate) mod shader_resources {
     }
 }
 
+// Must agree with is_opaque_rectangle in shaders.hlsl.
+fn is_opaque_rectangle(q: &Quad) -> bool {
+    q.background.as_solid().is_some_and(|c| c.a >= 1.0)
+        && q.corner_radii == Default::default()
+        && q.border_widths == Default::default()
+}
+
 // Keep this conservative and in sync with is_opaque_rectangle in shaders.hlsl.
 // Root backgrounds occur early. Missing one only costs a normal clear.
 fn opaque_cover(quads: &[Quad], width: f32, height: f32) -> Option<(usize, gpui::Rgba)> {
@@ -1912,6 +2244,328 @@ fn opaque_cover(quads: &[Quad], width: f32, height: f32) -> Option<(usize, gpui:
 #[cfg(test)]
 mod depth_tests {
     use super::*;
+
+    #[test]
+    fn virtual_software_and_shared_memory_adapters_use_incremental_rendering() {
+        assert_eq!(
+            RenderMode::select(0, "discrete", false, None),
+            RenderMode::Hardware
+        );
+        assert_eq!(
+            RenderMode::select(0, "integrated", true, None),
+            RenderMode::Incremental
+        );
+        assert_eq!(
+            RenderMode::select(0, "integrated", true, Some("full")),
+            RenderMode::Hardware
+        );
+        assert_eq!(
+            RenderMode::select(0, "VMware SVGA 3D", false, None),
+            RenderMode::Incremental
+        );
+        assert_eq!(
+            RenderMode::select(DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, "", false, None),
+            RenderMode::Incremental
+        );
+        assert_eq!(
+            RenderMode::select(DXGI_ADAPTER_FLAG_REMOTE.0 as u32, "", false, Some("depth")),
+            RenderMode::Legacy
+        );
+        assert_eq!(
+            RenderMode::select(0, "", false, Some("incremental")),
+            RenderMode::Incremental
+        );
+    }
+
+    fn offscreen(dx: &DirectXDevices, mode: RenderMode) -> Result<D3D11Renderer> {
+        let mut devices = DirectXRendererDevices::new(dx, false)?;
+        devices.mode = mode;
+        let hwnd = HWND::default();
+        let resources = DirectXResources::new(&devices, 128, 64, hwnd, false)?;
+        assert_eq!(
+            resources.depth_stencil_view.is_some(),
+            mode != RenderMode::Incremental
+        );
+        assert_eq!(
+            unsafe { resources.swap_chain.GetDesc1()? }.BufferCount,
+            mode.buffer_count()
+        );
+        Ok(D3D11Renderer {
+            hwnd,
+            atlas: Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context)),
+            globals: DirectXGlobalElements::new(&devices.device)?,
+            pipelines: DirectXRenderPipelines::new(&devices.device)?,
+            devices: Some(devices),
+            resources: Some(resources),
+            direct_composition: None,
+            font_rendering_params: FontRenderingParams {
+                gamma_ratios: [0.; 4],
+                grayscale_enhanced_contrast: 0.,
+                subpixel_enhanced_contrast: 0.,
+                is_bgr: false,
+            },
+            invalidate_devices: Arc::new(AtomicBool::new(false)),
+            width: 128,
+            height: 64,
+            skip_draws: false,
+            history: None,
+        })
+    }
+
+    #[test]
+    fn cursor_insertion_before_a_static_path_does_not_dirty_the_rest_of_the_window() -> Result<()> {
+        use gpui::{ContentMask, PathBuilder, ScaledPixels, point, px, size};
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(2.), px(2.)));
+        path.line_to(point(px(22.), px(2.)));
+        path.line_to(point(px(2.), px(22.)));
+        path.close();
+        let mut mask = ContentMask::default();
+        mask.bounds.size = size(px(640.), px(480.));
+        let path = PaintedPath::new(path.build()?, 1., mask, gpui::red().into());
+        let mut scene = Scene::default();
+        let mut history = None;
+        let mut cursor = Quad::default();
+        cursor.bounds.origin = point(ScaledPixels(28.), ScaledPixels(35.));
+        cursor.bounds.size = size(ScaledPixels(2.), ScaledPixels(20.));
+        cursor.content_mask.bounds = cursor.bounds;
+        let mut distant = cursor;
+        distant.bounds.origin = point(ScaledPixels(630.), ScaledPixels(450.));
+        distant.content_mask.bounds = distant.bounds;
+        for step in 0..3 {
+            scene.clear();
+            if step == 1 {
+                scene.insert_primitive(cursor);
+            }
+            scene.insert_primitive(distant);
+            scene.insert_primitive(path.clone());
+            scene.finish();
+            let damage = History::update(
+                &mut history,
+                &scene,
+                WindowBackgroundAppearance::Opaque,
+                640,
+                480,
+            );
+            if step == 0 {
+                assert_eq!(damage, Damage::Full);
+            } else {
+                assert_eq!(
+                    damage,
+                    Damage::Region(RECT {
+                        left: 27,
+                        top: 34,
+                        right: 31,
+                        bottom: 56,
+                    })
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warp_static_paths_allow_reuse_and_path_changes_repaint_their_tiles() -> Result<()> {
+        use gpui::{ContentMask, PathBuilder, ScaledPixels, point, px, size};
+        let dx = DirectXDevices::for_warp_test()?;
+        let mut reference = offscreen(&dx, RenderMode::Legacy)?;
+        let mut partial = offscreen(&dx, RenderMode::Incremental)?;
+        let bg = WindowBackgroundAppearance::Opaque;
+        let mut quad = Quad::default();
+        quad.bounds.origin = point(ScaledPixels(4.), ScaledPixels(4.));
+        quad.bounds.size = size(ScaledPixels(16.), ScaledPixels(16.));
+        quad.content_mask.bounds = quad.bounds;
+        quad.background = gpui::blue().into();
+        let mut last = None;
+        for (x, color, in_front) in [
+            (2., gpui::red(), true),
+            (2., gpui::black(), true),
+            (2., gpui::black(), false),
+            (25., gpui::black(), false),
+        ] {
+            let mut path = PathBuilder::fill();
+            path.move_to(point(px(x), px(2.)));
+            path.line_to(point(px(x + 25.), px(2.)));
+            path.line_to(point(px(x), px(27.)));
+            path.close();
+            let mut mask = ContentMask::default();
+            mask.bounds.size = size(px(120.), px(64.));
+            let path = PaintedPath::new(path.build()?, 1., mask, color.into());
+            let mut scene = Scene::default();
+            if in_front {
+                scene.insert_primitive(quad);
+                scene.insert_primitive(path);
+            } else {
+                scene.insert_primitive(path);
+                scene.insert_primitive(quad);
+            }
+            scene.finish();
+            let dirty = match partial.damage(&scene, bg) {
+                Damage::Full if last.is_none() => None,
+                Damage::Region(r) if last.is_some() => Some(r),
+                other => panic!("unexpected path damage {other:?}"),
+            };
+            reference.render(&scene, bg, None)?;
+            partial.render(&scene, bg, dirty)?;
+            let expected = reference.readback()?.2;
+            let actual = partial.readback()?.2;
+            assert_eq!(expected.iter().zip(&actual).position(|(x, y)| x != y), None);
+            assert!(last.as_ref().is_none_or(|old| old != &actual));
+            last = Some(actual);
+            assert_eq!(partial.damage(&scene, bg), Damage::Unchanged);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warp_ordered_runs_match_depth_with_overlaps_and_mixed_fallback() -> Result<()> {
+        use gpui::{ScaledPixels, point, size};
+        let dx = DirectXDevices::for_warp_test()?;
+        let mut depth = offscreen(&dx, RenderMode::IncrementalDepth)?;
+        let mut ordered = offscreen(&dx, RenderMode::Incremental)?;
+        let mut scene = Scene::default();
+        for i in 0..40 {
+            let mut quad = Quad::default();
+            quad.bounds.origin = point(ScaledPixels(2. + i as f32 * 2.), ScaledPixels(8.));
+            quad.bounds.size = size(ScaledPixels(30.), ScaledPixels(25.));
+            quad.content_mask.bounds = quad.bounds;
+            quad.background = match i % 3 {
+                0 => gpui::red().into(),
+                1 => gpui::blue().into(),
+                _ => gpui::hsla(0.4, 0.5, 0.5, 0.5).into(),
+            };
+            scene.insert_primitive(quad);
+        }
+        scene.finish();
+        for renderer in [&mut depth, &mut ordered] {
+            renderer.render(&scene, WindowBackgroundAppearance::Transparent, None)?;
+        }
+        let expected = depth.readback()?.2;
+        let actual = ordered.readback()?.2;
+        assert_eq!(expected.len(), actual.len());
+        assert!(actual.chunks_exact(4).any(|rgba| rgba[3] != 0));
+        assert_eq!(expected.iter().zip(&actual).position(|(x, y)| x != y), None);
+        Ok(())
+    }
+
+    #[test]
+    fn warp_partial_frame_matches_full_with_clipping_overlays_and_resizes() -> Result<()> {
+        use gpui::{AtlasKey, RenderSvgParams, ScaledPixels, point, size};
+        use std::borrow::Cow;
+        let dx = DirectXDevices::for_warp_test()?;
+        let mut old = offscreen(&dx, RenderMode::Legacy)?;
+        let mut new = offscreen(&dx, RenderMode::Incremental)?;
+        let mut scene = Scene::default();
+        let mut bg = Quad::default();
+        bg.bounds.size = size(ScaledPixels(200.), ScaledPixels(200.));
+        bg.content_mask.bounds = bg.bounds;
+        bg.background = gpui::red().into();
+        scene.insert_primitive(bg);
+        scene.finish();
+        new.render(&scene, WindowBackgroundAppearance::Opaque, None)?;
+        assert!(new.pipelines.mono_sprites.state.is_none());
+        assert!(new.pipelines.underline_pipeline.state.is_none());
+        let (_, _, pixels) = new.readback()?;
+        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+        let tile_size = size(DevicePixels(8), DevicePixels(8));
+        let tile = |r: &D3D11Renderer| -> Result<_> {
+            r.atlas
+                .get_or_insert_with(
+                    AtlasKey::Svg(RenderSvgParams {
+                        path: "mask.svg".into(),
+                        size: tile_size,
+                    }),
+                    &mut || Ok(Some((tile_size, Cow::Owned(vec![200; 64])))),
+                )?
+                .context("tile allocation")
+        };
+        let mask = tile(&new)?;
+        assert_eq!(tile(&old)?.texture_id, mask.texture_id);
+        let mut rect = bg;
+        rect.bounds.origin = point(ScaledPixels(11.), ScaledPixels(6.));
+        rect.bounds.size = size(ScaledPixels(90.), ScaledPixels(34.));
+        rect.content_mask.bounds.size.width = ScaledPixels(62.);
+        let glyph = MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: mask,
+            bounds: rect.bounds,
+            content_mask: rect.content_mask,
+            color: gpui::white(),
+            transformation: Default::default(),
+        };
+        let mut underline = Underline {
+            order: 0,
+            pad: 0,
+            bounds: rect.bounds,
+            content_mask: rect.content_mask,
+            color: gpui::black(),
+            thickness: ScaledPixels(1.),
+            wavy: false.into(),
+        };
+        underline.bounds.size.height = ScaledPixels(2.);
+        for (w, h) in [(128, 64), (79, 45), (143, 97)] {
+            scene.clear();
+            scene.insert_primitive(glyph);
+            scene.insert_primitive(underline);
+            scene.insert_primitive(bg);
+            rect.background = gpui::blue().into();
+            scene.insert_primitive(rect);
+            scene.insert_primitive(glyph);
+            let mut overlay = rect;
+            overlay.bounds.origin.x = ScaledPixels(39.);
+            overlay.background = gpui::hsla(0.33, 0.8, 0.5, 0.5).into();
+            overlay.corner_radii.top_left = ScaledPixels(4.);
+            scene.insert_primitive(overlay);
+            scene.insert_primitive(underline);
+            scene.finish();
+            let extent = size(DevicePixels(w), DevicePixels(h));
+            for renderer in [&mut old, &mut new] {
+                renderer.try_resize(extent)?;
+                renderer.render(&scene, WindowBackgroundAppearance::Opaque, None)?;
+            }
+            let a = old.readback()?.2;
+            let b = new.readback()?.2;
+            let i = ((w * 17 + 19) * 4) as usize;
+            // Blue rectangle plus a 200/255 white glyph mask. Verify the
+            // fixture is non-empty as well as comparing the two renderers.
+            assert_eq!(&a[i..i + 4], &[200, 200, 255, 255]);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(
+                a.iter().zip(&b).position(|(x, y)| x != y),
+                None,
+                "first different byte at {w}x{h}"
+            );
+            let bg = WindowBackgroundAppearance::Opaque;
+            assert_eq!(new.damage(&scene, bg), Damage::Full);
+            assert_eq!(new.damage(&scene, bg), Damage::Unchanged);
+            // Move a translucent overlay with fractional bounds, modify a
+            // glyph and remove an underline. Reconstruct the full image
+            // from the old buffer by rendering only the requested area.
+            scene.quads.last_mut().unwrap().bounds.origin.x = ScaledPixels(25.5);
+            scene.monochrome_sprites.last_mut().unwrap().color = gpui::red();
+            scene.underlines.pop();
+            let Damage::Region(dirty) = new.damage(&scene, bg) else {
+                panic!("expected a partial update");
+            };
+            old.render(&scene, bg, None)?;
+            new.render(&scene, bg, Some(dirty))?;
+            let expected = old.readback()?.2;
+            let actual = new.readback()?.2;
+            assert_ne!(a, expected);
+            assert_eq!(expected.iter().zip(&actual).position(|(x, y)| x != y), None);
+            assert_eq!(new.damage(&scene, bg), Damage::Unchanged);
+            assert_eq!(
+                new.damage(&scene, WindowBackgroundAppearance::Transparent),
+                Damage::Full
+            );
+            new.history = None;
+            assert!(new.pipelines.mono_sprites.state.is_some());
+            assert!(new.pipelines.underline_pipeline.state.is_some());
+            assert!(new.pipelines.poly_sprites.state.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn clear_needed_for_clipped_shaped_or_translucent_backgrounds() {

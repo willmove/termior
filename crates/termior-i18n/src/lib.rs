@@ -3,7 +3,7 @@
 //! 设计要点（详见 `docs/adr/0007-i18n-embedded-json-tables.md`）：
 //!
 //! - **编译期内嵌**：每个语言的翻译表是一份 `locales/<id>.json`，经
-//!   `include_str!` 打进二进制。桌面发行不需要携带外部翻译文件，
+//!   `include_str!` 嵌入共享键名和各语言译文。桌面发行不需要携带外部翻译文件，
 //!   也不引入 fluent/gettext 及其 ICU 依赖面。
 //! - **零分配热路径**：表值解析后以 `Arc<str>` 存储，[`text`] 返回
 //!   `Arc<str>` 的引用计数克隆；GPUI 侧 `SharedString: From<Arc<str>>`，
@@ -77,28 +77,37 @@ const DEFAULT_LOCALE: &str = "en";
 /// 当前语言在 [`LOCALES`] 中的下标。AtomicU8 足够：语言数远小于 256。
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
+const KEYS: &str = include_str!(concat!(env!("OUT_DIR"), "/keys"));
 const RAW_TABLES: &[(&str, &str)] = &[
-    ("en", include_str!("../locales/en.json")),
-    ("zh-CN", include_str!("../locales/zh-CN.json")),
-    ("zh-TW", include_str!("../locales/zh-TW.json")),
-    ("ja", include_str!("../locales/ja.json")),
-    ("ko", include_str!("../locales/ko.json")),
-    ("es", include_str!("../locales/es.json")),
-    ("de", include_str!("../locales/de.json")),
+    ("en", include_str!(concat!(env!("OUT_DIR"), "/en.values"))),
+    (
+        "zh-CN",
+        include_str!(concat!(env!("OUT_DIR"), "/zh-CN.values")),
+    ),
+    (
+        "zh-TW",
+        include_str!(concat!(env!("OUT_DIR"), "/zh-TW.values")),
+    ),
+    ("ja", include_str!(concat!(env!("OUT_DIR"), "/ja.values"))),
+    ("ko", include_str!(concat!(env!("OUT_DIR"), "/ko.values"))),
+    ("es", include_str!(concat!(env!("OUT_DIR"), "/es.values"))),
+    ("de", include_str!(concat!(env!("OUT_DIR"), "/de.values"))),
 ];
 
-type Dictionary = HashMap<String, Arc<str>>;
+type Dictionary = HashMap<&'static str, Arc<str>>;
 
 struct Tables {
+    keys: &'static str,
     by_locale: HashMap<&'static str, (&'static str, OnceLock<Dictionary>)>,
 }
 
 impl Tables {
-    fn new(raw: &[(&'static str, &'static str)]) -> Self {
+    fn new(keys: &'static str, raw: &[(&'static str, &'static str)]) -> Self {
         Self {
+            keys,
             by_locale: raw
                 .iter()
-                .map(|&(id, json)| (id, (json, OnceLock::new())))
+                .map(|&(id, values)| (id, (values, OnceLock::new())))
                 .collect(),
         }
     }
@@ -108,10 +117,10 @@ impl Tables {
     fn get(&self, id: &str) -> Option<&Dictionary> {
         let (raw, table) = self.by_locale.get(id)?;
         Some(table.get_or_init(|| {
-            let entries: HashMap<String, String> = serde_json::from_str(raw)
-                .unwrap_or_else(|error| panic!("termior-i18n: invalid locale {id}: {error}"));
-            entries
-                .into_iter()
+            self.keys
+                .split_terminator('\0')
+                .zip(raw.split_terminator('\0'))
+                .filter(|(_, value)| !value.is_empty())
                 .map(|(key, value)| (key, Arc::from(value)))
                 .collect()
         }))
@@ -120,7 +129,7 @@ impl Tables {
 
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| Tables::new(RAW_TABLES))
+    TABLES.get_or_init(|| Tables::new(KEYS, RAW_TABLES))
 }
 
 /// 设置页下拉所需的全部语言。
@@ -370,10 +379,10 @@ mod tests {
     #[test]
     fn resolve_falls_back_through_the_chain() {
         // 合成表直接驱动回退链：目标语言缺键时取英文，英文也缺时返回键名。
-        let tables = Tables::new(&[
-            ("ja", r#"{"only.ja":"日本語"}"#),
-            ("en", r#"{"only.en":"English"}"#),
-        ]);
+        let tables = Tables::new(
+            "only.ja\0only.en\0",
+            &[("ja", "日本語\0\0"), ("en", "\0English\0")],
+        );
         assert_eq!(&*lookup(&tables, "ja", "only.ja"), "日本語");
         assert!(tables.by_locale["en"].1.get().is_none());
         assert_eq!(&*lookup(&tables, "ja", "only.en"), "English");
@@ -455,6 +464,21 @@ mod tests {
         // 显式设置未知语言时回退系统语言；系统语言也未知时回退英文。
         assert_eq!(init(None), system_locale().unwrap_or("en"));
         set_locale(previous);
+    }
+
+    #[test]
+    fn packed_tables_match_json_sources() {
+        for &(id, _) in RAW_TABLES {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{id}.json"));
+            let source: HashMap<String, String> =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let table = tables().get(id).unwrap();
+            assert_eq!(source.len(), table.len());
+            for (key, value) in source {
+                assert_eq!(table[key.as_str()].as_ref(), value, "{id} {key}");
+            }
+        }
     }
 
     #[test]

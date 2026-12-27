@@ -39,6 +39,7 @@ pub(crate) struct DirectXAtlas {
 }
 
 struct DirectXAtlasTextures {
+    changed: bool,
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -61,6 +62,7 @@ struct DirectXAtlasTexture {
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
+            changed: true,
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
@@ -72,6 +74,12 @@ impl DirectXAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
         }
+    }
+
+    // Tile locations can be reused after eviction. Equal sprite records
+    // alone cannot prove that their texels are still the same.
+    pub(crate) fn take_changed(&self) -> bool {
+        std::mem::take(&mut self.state.lock().backend.changed)
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -138,6 +146,7 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        self.changed = true;
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -149,6 +158,7 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.changed = true;
         let id = tile.texture_id;
 
         let textures = match id.kind {

@@ -7546,6 +7546,7 @@ dependencies = [
  "env_logger",
  "gpui-kit",
  "gpui_platform_macos",
+ "gpui_renderer_d3d11",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-metal 0.3.2",
@@ -7556,6 +7557,7 @@ dependencies = [
  "termior-store",
  "termior-ui",
  "termior-ui-kit",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
  "winresource",
 ]
@@ -7729,6 +7731,7 @@ dependencies = [
 name = "termior-preview"
 version = "0.4.2"
 dependencies = [
+ "memchr",
  "pulldown-cmark",
  "regex",
  "serde",
@@ -7831,7 +7834,6 @@ dependencies = [
  "termior-ai",
  "termior-editor",
  "termior-explorer",
- "termior-explorer-core",
  "termior-hooks",
  "termior-i18n",
  "termior-platform",

@@ -22,6 +22,70 @@ pub fn emit(line: &str) {
     let _ = stdout.flush();
 }
 
+// The Windows probe alternates x and DEL in a single terminal. A control
+// sequence may arrive well before the corresponding change to the test cell.
+// Track that second endpoint separately from the historical render marker.
+#[cfg(windows)]
+#[derive(Default)]
+struct Submissions {
+    pending: Option<std::time::Instant>,
+    grid: Vec<f64>,
+    render: Vec<f64>,
+    present: Vec<f64>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static SUBMISSIONS: std::cell::RefCell<Submissions> = std::cell::RefCell::default();
+}
+
+#[cfg(windows)]
+pub(crate) fn echo_cell_drawn(sent: std::time::Instant, ready: std::time::Instant) {
+    SUBMISSIONS.with_borrow_mut(|s| {
+        s.grid.push((ready - sent).as_secs_f64() * 1000.);
+        s.render.push(sent.elapsed().as_secs_f64() * 1000.);
+        s.pending = Some(sent);
+    });
+}
+
+/// Called only in the Windows NFR probe after the frame's DXGI submission.
+/// Includes GPUI paint and Present, excludes DWM composition and scanout.
+#[cfg(windows)]
+pub fn echo_frame_complete(submitted: bool) {
+    SUBMISSIONS.with_borrow_mut(|s| {
+        if let Some(sent) = s.pending.take().filter(|_| submitted) {
+            s.present.push(sent.elapsed().as_secs_f64() * 1000.);
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn echo_submission_report() -> String {
+    SUBMISSIONS.with_borrow(|s| {
+        let mut report = format!(
+            " cell_samples={} present_samples={}",
+            s.render.len(),
+            s.present.len()
+        );
+        if let (Some(p50), Some(p99)) = (percentile(&s.grid, 0.50), percentile(&s.grid, 0.99)) {
+            report.push_str(&format!(" edit_p50_ms={p50:.2} edit_p99_ms={p99:.2}"));
+        }
+        if let Some(cell) = percentile(&s.render, 0.99) {
+            report.push_str(&format!(" cell_p99_ms={cell:.2}"));
+        }
+        if let (Some(p50), Some(p95), Some(p99)) = (
+            percentile(&s.present, 0.5),
+            percentile(&s.present, 0.95),
+            percentile(&s.present, 0.99),
+        ) {
+            report.push_str(&format!(
+                " present_p50_ms={p50:.2} present_p95_ms={p95:.2} present_p99_ms={p99:.2}"
+            ));
+        }
+        report
+    })
+}
+
 const REPLAY_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn bulk_panes() -> usize {

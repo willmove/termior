@@ -58,18 +58,25 @@ fn blur_axis(image: &mut RgbaImage, r: usize, horizontal: bool) {
             let px = sample(image, fix, i, horizontal, width, height);
             *slot = [px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32];
         }
-        // 逐像素重算窗口 [i-r, i+r]（clamp 到 [0,len)）的均值并写回。
-        // len 一般 ≤ 原图边长，逐像素重算稳健且足够快（一次性离屏，非逐帧）。
+        // Slide a clipped window. Each sample enters and leaves at most
+        // once per pass, even at the maximum radius on a 4K image.
+        let mut sum = [0u32; 4];
+        let mut lo = 0;
+        let mut hi = 0;
         for i in 0..len {
-            let lo = i.saturating_sub(r);
-            let hi = (i + r + 1).min(len);
-            let count = (hi - lo) as u32; // 边界处 < 2r+1，按实际采样数归一化
-            let mut sum = [0u32; 4];
-            for slot in row_buf.iter().take(hi).skip(lo) {
-                for c in 0..4 {
-                    sum[c] += slot[c];
+            while lo < i.saturating_sub(r) {
+                for (value, sample) in sum.iter_mut().zip(row_buf[lo]) {
+                    *value -= sample;
                 }
+                lo += 1;
             }
+            while hi < i.saturating_add(r).saturating_add(1).min(len) {
+                for (value, sample) in sum.iter_mut().zip(row_buf[hi]) {
+                    *value += sample;
+                }
+                hi += 1;
+            }
+            let count = (hi - lo) as u32;
             let out = [
                 (sum[0] / count) as u8,
                 (sum[1] / count) as u8,
@@ -178,7 +185,7 @@ impl BackgroundImageCache {
     /// 调用方据此决定是否启动后台解码任务。
     pub fn needs(&self, path: &Path, blur: f32) -> bool {
         let blur = blur.clamp(0.0, 64.0);
-        self.key.as_ref().map(|(p, b)| (p.as_path(), *b)) != Some((path, blur))
+        self.current_key() != Some((path, blur))
     }
 
     /// 标记开始为 `(path, blur)` 重算：清旧纹理，避免渲染用过期模糊度的图。
@@ -192,7 +199,7 @@ impl BackgroundImageCache {
     /// 返回是否更新成功（调用方据此决定是否 `cx.notify`）。
     pub fn store(&mut self, path: &Path, blur: f32, image: Option<Arc<RenderImage>>) -> bool {
         let blur = blur.clamp(0.0, 64.0);
-        if self.key.as_ref().map(|(p, b)| (p.as_path(), *b)) == Some((path, blur)) {
+        if self.current_key() == Some((path, blur)) {
             self.image = image;
             true
         } else {
@@ -214,6 +221,32 @@ mod tests {
 
     fn solid(w: u32, h: u32, c: [u8; 4]) -> RgbaImage {
         ImageBuffer::from_pixel(w, h, Rgba(c))
+    }
+
+    #[test]
+    fn sliding_window_matches_clipped_box_average() {
+        let source = RgbaImage::from_fn(13, 9, |x, y| {
+            Rgba([x as u8 * 17, y as u8 * 25, (x * y) as u8, (x + y) as u8])
+        });
+        for r in [1, 3, 8, 12, 64] {
+            for horizontal in [true, false] {
+                let mut result = source.clone();
+                blur_axis(&mut result, r, horizontal);
+                for (x, y, pixel) in result.enumerate_pixels() {
+                    let (at, fix, len) = if horizontal { (x, y, 13) } else { (y, x, 9) };
+                    let window = at.saturating_sub(r as u32)..(at + r as u32 + 1).min(len);
+                    for c in 0..4 {
+                        let sum: u32 = window
+                            .clone()
+                            .map(|i| {
+                                u32::from(sample(&source, fix, i as usize, horizontal, 13, 9)[c])
+                            })
+                            .sum();
+                        assert_eq!(pixel[c], (sum / window.len() as u32) as u8);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

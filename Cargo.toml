@@ -106,16 +106,17 @@ termior-preview = { path = "crates/termior-preview" }
 termior-platform = { path = "crates/termior-platform" }
 termior-i18n = { path = "crates/termior-i18n" }
 termior-ui-kit = { path = "crates/termior-ui-kit" }
-termior-ui = { path = "crates/termior-ui" }
-termior-ai = { path = "crates/termior-ai" }
-termior-agent-host = { path = "crates/termior-agent-host" }
+# Forward the optional grammar bundle explicitly through both desktop dependency paths.
+termior-ui = { path = "crates/termior-ui", default-features = false }
+termior-ai = { path = "crates/termior-ai", default-features = false }
+termior-agent-host = { path = "crates/termior-agent-host", default-features = false }
 termior-hooks = { path = "crates/termior-hooks" }
 termior-terminal = { path = "crates/termior-terminal" }
-termior-editor = { path = "crates/termior-editor" }
+termior-editor = { path = "crates/termior-editor", default-features = false }
 
 [profile.release]
 # Optimize the desktop binary as a unit; keep unwinding for worker recovery.
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 strip = true
 codegen-units = 1
@@ -130,6 +131,34 @@ opt-level = 3
 # Term<TerminalEventProxy> is monomorphized in this crate, not in vte.
 [profile.release.package.termior-terminal]
 opt-level = 3
+
+# OSC filtering/capture runs on every PTY byte. Keep path ranking quick on
+# large trees without increasing the optimization level of the desktop UI.
+[profile.release.package.termior-terminal-core]
+opt-level = 3
+
+[profile.release.package.nucleo-matcher]
+opt-level = 3
+
+[profile.release.package.termior-explorer-core]
+opt-level = 3
+
+# Keep the byte filters, directory walker and graphics submission hot even
+# when the default release policy favours binary size.
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.termior-preview]
+opt-level = 3
+
+[profile.release.package.termior-explorer]
+opt-level = 3
+
+[profile.release.package.gpui_renderer_d3d11]
+opt-level = 3
+
+[profile.release.package.gpui]
+opt-level = "s"
 
 [profile.release.package.tree-sitter]
 opt-level = 3

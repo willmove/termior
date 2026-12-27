@@ -18,20 +18,13 @@ impl WorkspaceView {
         self.content_matches.clear();
         self.content_searching = true;
         self.command_message = Some(t!("ws.searching_workspace").to_string());
-        let paths = self
-            .explorer
-            .as_ref()
-            .map(|index| {
-                index
-                    .entries()
-                    .iter()
-                    .filter(|entry| !entry.is_dir)
-                    .map(|entry| entry.path.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let index = self.explorer.clone();
         let (sender, mut receiver) = futures::channel::mpsc::unbounded::<ContentMatch>();
         let search = cx.background_executor().spawn(async move {
+            let paths = index
+                .iter()
+                .flat_map(|index| index.files())
+                .map(|entry| &entry.path);
             let mut sent = 0usize;
             ContentSearch::default()
                 .search_paths(&query, paths, |hit| {
@@ -42,12 +35,19 @@ impl WorkspaceView {
         });
         cx.spawn(async move |workspace, cx| {
             while let Some(hit) = receiver.next().await {
+                // Deliver the first result immediately and drain ready matches
+                // in bounded batches rather than invalidating once per line.
+                let mut batch = vec![hit];
+                while batch.len() < 32 {
+                    let Ok(next) = receiver.try_recv() else { break };
+                    batch.push(next);
+                }
                 let accepted = workspace
                     .update(cx, |workspace, cx| {
                         if generation != workspace.content_search_generation {
                             return false;
                         }
-                        workspace.content_matches.push(hit);
+                        workspace.content_matches.extend(batch);
                         workspace.command_message = Some(
                             tn!(workspace.content_matches.len(), "ws.searching_progress")
                                 .to_string(),
@@ -96,7 +96,7 @@ impl WorkspaceView {
             Ok(())
         });
         self.command_message = result.err();
-        self.refresh_workspace_data(cx);
+        self.refresh_vcs_data(cx);
         cx.notify();
     }
     pub(super) fn run_remote(&mut self, operation: RemoteOperation, cx: &mut Context<Self>) {
@@ -118,7 +118,11 @@ impl WorkspaceView {
                     Ok(output) => output.trim().to_owned(),
                     Err(error) => error.to_string(),
                 });
-                workspace.refresh_workspace_data(cx);
+                if operation == RemoteOperation::PullFfOnly {
+                    workspace.refresh_workspace_data(cx);
+                } else {
+                    workspace.refresh_vcs_data(cx);
+                }
                 cx.notify();
             });
         })

@@ -1,6 +1,9 @@
+use crate::WorkspaceChanges;
 use ignore::WalkBuilder;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use termior_explorer_core::fuzzy::{fuzzy_match, FuzzyHit};
+use std::sync::Arc;
+use termior_explorer_core::fuzzy::{fuzzy_match_limit, FuzzyHit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -83,6 +86,18 @@ pub enum IndexError {
 /// (skipped), depth 1 is immediate children.
 pub const SHALLOW_MAX_DEPTH: usize = 1;
 
+#[derive(Default)]
+struct ChangeScope {
+    changed: HashSet<PathBuf>,
+    ancestors: HashSet<PathBuf>,
+}
+
+impl ChangeScope {
+    fn covers(&self, path: &Path) -> bool {
+        path.ancestors().any(|p| self.changed.contains(p))
+    }
+}
+
 impl FileIndex {
     /// Full recursive index (respects gitignore / ignore files).
     pub fn build(root: impl AsRef<Path>, show_dotfiles: bool) -> Result<Self, IndexError> {
@@ -143,6 +158,152 @@ impl FileIndex {
     }
 
     fn refresh_with_max_depth(&mut self, max_depth: Option<usize>) -> Result<(), IndexError> {
+        self.walk(max_depth, None)
+    }
+
+    /// Return a replacement only if the directory structure changed. Run on
+    /// a worker with a shared immutable index. Keep the walk rooted at the
+    /// original workspace so inherited ignore rules and symlink boundaries
+    /// are identical to a full refresh.
+    pub fn updated(&self, changes: WorkspaceChanges) -> Result<Option<Self>, IndexError> {
+        let rebuild = || Self::build(&self.root, self.show_dotfiles).map(Some);
+        let paths = match changes {
+            WorkspaceChanges::None | WorkspaceChanges::Contents => return Ok(None),
+            WorkspaceChanges::Full => return rebuild(),
+            WorkspaceChanges::Paths(paths) => paths,
+        };
+        if !self.skipped.is_empty() {
+            return rebuild();
+        }
+        let mut scope = ChangeScope::default();
+        let mut removed = Vec::new();
+        let mut removed_directories = HashSet::new();
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                return rebuild();
+            };
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return rebuild();
+            }
+            if let Some(i) = self.locate(&path) {
+                removed.push(i);
+                if self.entries[i].is_dir {
+                    removed_directories.insert(path.clone());
+                }
+            }
+            scope.ancestors.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|p| *p != self.root)
+                    .map(Path::to_owned),
+            );
+            scope.changed.insert(path);
+        }
+        if scope.changed.is_empty() {
+            return Ok(None);
+        }
+        let scope = Arc::new(scope);
+        let mut patch = Self {
+            root: self.root.clone(),
+            show_dotfiles: self.show_dotfiles,
+            entries: Vec::new(),
+            skipped: Vec::new(),
+        };
+        patch.walk(None, Some(scope.clone()))?;
+        // A new ancestor without its own event, a permission error, or a
+        // missing parent requires reconciliation outside the named paths.
+        let mut parents: HashSet<_> = scope
+            .ancestors
+            .iter()
+            .filter(|p| !scope.covers(p) && self.locate(p).is_some())
+            .collect();
+        let mut inconsistent = false;
+        patch.entries.retain(|entry| {
+            if scope.covers(&entry.path) {
+                return true;
+            }
+            inconsistent |= !entry.is_dir || !parents.remove(&entry.path);
+            false
+        });
+        if !patch.skipped.is_empty() || inconsistent || !parents.is_empty() {
+            return rebuild();
+        }
+        if !removed_directories.is_empty() {
+            removed.extend(self.entries.iter().enumerate().filter_map(|(i, entry)| {
+                entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .any(|p| removed_directories.contains(p))
+                    .then_some(i)
+            }));
+        }
+        removed.sort_unstable();
+        removed.dedup();
+        // Atomic saves often remove and recreate the exact same file.
+        if removed
+            .iter()
+            .map(|&i| &self.entries[i])
+            .eq(patch.entries.iter())
+        {
+            return Ok(None);
+        }
+
+        // The old slice and patch are already sorted. Copy retained runs
+        // once, avoiding a new lowercase key and a re-sort for every file.
+        let mut entries =
+            Vec::with_capacity(self.entries.len() - removed.len() + patch.entries.len());
+        let mut first = 0;
+        let mut removed = removed.into_iter().peekable();
+        let mut retain_until = |end: usize, entries: &mut Vec<FileEntry>| {
+            while let Some(&i) = removed.peek().filter(|&&i| i < end) {
+                entries.extend_from_slice(&self.entries[first..i]);
+                first = i + 1;
+                removed.next();
+            }
+            entries.extend_from_slice(&self.entries[first..end]);
+            first = end;
+        };
+        let mut offset = 0;
+        for entry in patch.entries.drain(..) {
+            let key = entry.relative.to_lowercase();
+            offset += self.entries[offset..].partition_point(|old| {
+                (old.is_dir && !entry.is_dir)
+                    || (old.is_dir == entry.is_dir && old.relative.to_lowercase() <= key)
+            });
+            retain_until(offset, &mut entries);
+            entries.push(entry);
+        }
+        retain_until(self.entries.len(), &mut entries);
+        patch.entries = entries;
+        Ok(Some(patch))
+    }
+
+    fn locate(&self, path: &Path) -> Option<usize> {
+        let key = normalize_path(path.strip_prefix(&self.root).ok()?).to_lowercase();
+        let split = self.entries.partition_point(|e| e.is_dir);
+        for (start, part) in [(0, &self.entries[..split]), (split, &self.entries[split..])] {
+            let at = part.partition_point(|e| e.relative.to_lowercase() < key);
+            if let Some(n) = part[at..]
+                .iter()
+                .take_while(|e| e.relative.to_lowercase() == key)
+                .position(|entry| entry.path == path)
+            {
+                return Some(start + at + n);
+            }
+        }
+        None
+    }
+
+    fn walk(
+        &mut self,
+        max_depth: Option<usize>,
+        scope: Option<Arc<ChangeScope>>,
+    ) -> Result<(), IndexError> {
         if !self.root.is_dir() {
             return Err(IndexError::NotDirectory(self.root.clone()));
         }
@@ -156,6 +317,11 @@ impl FileIndex {
             .ignore(true)
             .parents(true)
             .max_depth(max_depth);
+        if let Some(scope) = scope {
+            builder.filter_entry(move |entry| {
+                scope.ancestors.contains(entry.path()) || scope.covers(entry.path())
+            });
+        }
         let mut entries = Vec::new();
         let mut skipped = Vec::new();
         for result in builder.build() {
@@ -195,32 +361,25 @@ impl FileIndex {
                 is_dir,
             });
         }
-        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.relative.to_lowercase().cmp(&b.relative.to_lowercase()),
-        });
-        skipped.sort_by(|a, b| {
-            platform_path(&a.path)
-                .to_lowercase()
-                .cmp(&platform_path(&b.path).to_lowercase())
-        });
+        // Compute Unicode case folding once per path, not on both sides
+        // of every sort comparison. Directories are always a contiguous prefix.
+        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.relative.to_lowercase()));
+        skipped.sort_by_cached_key(|entry| platform_path(&entry.path).to_lowercase());
         self.entries = entries;
         self.skipped = skipped;
         Ok(())
     }
 
+    pub fn files(&self) -> &[FileEntry] {
+        &self.entries[self.entries.partition_point(|entry| entry.is_dir)..]
+    }
+
     pub fn fuzzy(&self, query: &str, limit: usize) -> Vec<FuzzyHit> {
-        fuzzy_match(
+        fuzzy_match_limit(
             query,
-            self.entries
-                .iter()
-                .filter(|entry| !entry.is_dir)
-                .map(|entry| entry.relative.as_str()),
+            self.files().iter().map(|entry| entry.relative.as_str()),
+            limit,
         )
-        .into_iter()
-        .take(limit)
-        .collect()
     }
 }
 
@@ -341,6 +500,135 @@ mod tests {
         assert!(!paths.contains(&"ignored.log"));
         assert!(!paths.contains(&".hidden"));
         assert!(index.skipped().is_empty());
+    }
+
+    fn changed(root: &Path, paths: &[&str]) -> WorkspaceChanges {
+        WorkspaceChanges::Paths(paths.iter().map(|p| root.join(p)).collect())
+    }
+
+    #[test]
+    fn scoped_index_matches_fresh_walk_for_create_rename_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for sub in [
+            "src/nested",
+            "src/neighbour",
+            "unrelated/some/path",
+            "ignored",
+        ] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+        fs::write(root.join("src/.ignore"), "*.bak\n").unwrap();
+        for file in [
+            "src/nested/中文.rs",
+            "src/neighbour/a.rs",
+            "unrelated/some/path/test",
+            "z",
+        ] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        let mut index = FileIndex::build(root, false).unwrap();
+        fs::write(root.join("src/neighbour/a.rs"), "contents").unwrap();
+        assert!(index.updated(WorkspaceChanges::Contents).unwrap().is_none());
+        assert!(index
+            .updated(changed(root, &["src/neighbour/a.rs"]))
+            .unwrap()
+            .is_none());
+        for file in [
+            "ignored/a.rs",
+            "src/nested/ignore.log",
+            "src/nested/ignore.bak",
+        ] {
+            fs::write(root.join(file), "x").unwrap();
+            assert!(index.updated(changed(root, &[file])).unwrap().is_none());
+        }
+        fs::write(root.join("src/nested/b.rs"), "new").unwrap();
+        fs::write(root.join("A.md"), "x").unwrap();
+        index = index
+            .updated(changed(root, &["src/nested/b.rs", "A.md"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index.entries(),
+            FileIndex::build(root, false).unwrap().entries()
+        );
+        fs::rename(root.join("src/nested"), root.join("src/moved")).unwrap();
+        index = index
+            .updated(changed(
+                root,
+                &["src/nested", "src/moved", "src/moved/b.rs"],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index.entries(),
+            FileIndex::build(root, false).unwrap().entries()
+        );
+        fs::remove_file(root.join("src/neighbour/a.rs")).unwrap();
+        fs::remove_file(root.join("z")).unwrap();
+        index = index
+            .updated(changed(root, &["src/neighbour/a.rs", "z"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index.entries(),
+            FileIndex::build(root, false).unwrap().entries()
+        );
+        fs::write(root.join(".gitignore"), "").unwrap();
+        index = index.updated(WorkspaceChanges::Full).unwrap().unwrap();
+        assert_eq!(
+            index.entries(),
+            FileIndex::build(root, false).unwrap().entries()
+        );
+    }
+
+    #[test]
+    #[ignore = "local filesystem benchmark"]
+    fn benchmark_workspace_changes() {
+        let directories: usize = std::env::var("TERMIOR_INDEX_BENCH_DIRS")
+            .map_or(100, |n| n.parse().expect("integer directory count"));
+        assert!((7..=1_000).contains(&directories));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..directories {
+            let path = root.join(format!("src-{i}"));
+            fs::create_dir(&path).unwrap();
+            for f in 0..100 {
+                fs::write(path.join(format!("file-{f}.rs")), "text").unwrap();
+            }
+        }
+        let index = FileIndex::build(root, false).unwrap();
+        assert_eq!(index.files().len(), directories * 100);
+        eprintln!("directories={directories} files={}", index.files().len());
+        for i in 0..7 {
+            let file = format!("src-{i}/new.rs");
+            fs::write(root.join(&file), "new").unwrap();
+            let mut base = None;
+            let mut current = None;
+            for full in [i % 2 == 0, i % 2 != 0] {
+                let t = std::time::Instant::now();
+                let result = index
+                    .updated(if full {
+                        WorkspaceChanges::Full
+                    } else {
+                        changed(root, &[&file])
+                    })
+                    .unwrap()
+                    .unwrap();
+                eprintln!(
+                    "round={i} full={full} ms={:.3}",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+                if full {
+                    base = Some(result)
+                } else {
+                    current = Some(result)
+                }
+            }
+            assert_eq!(base.unwrap().entries(), current.unwrap().entries());
+            fs::remove_file(root.join(file)).unwrap();
+        }
     }
 
     #[test]

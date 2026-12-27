@@ -53,17 +53,60 @@ The published crate has SHA-256
 In `src/directx_atlas.rs` the first packed
 glyph or icon page for each unused format starts at 512 × 512, the largest
 non-dedicated tile size. Subsequent pages and image pages retain their
-original size. Dedicated textures, the swap chain and text quality are
-unchanged.
+original size. Dedicated textures and text quality are unchanged.
 
-In `src/directx_renderer.rs` ordinary windows use a D16 depth attachment.
+Termior starts device selection and creation on one worker before GPUI
+starts the Windows platform. The first session on the initiating thread
+joins it and takes ownership before touching the immediate context.
+Set `TERMIOR_D3D11_SYNC_START=1` to diagnose driver initialization.
+On the first draw the renderer allocates targets at the current size,
+after initial client sizing and DPI changes.
+
+In `src/directx_renderer.rs` full-frame windows use D16 depth.
 GPUI assigns discrete depths to quads. The renderer promotes to D32 before
 drawing more than 32,767 quads and falls back to D32 if D16 is unavailable.
 Consecutive sprite batches at the same depth reuse the viewport.
 An opaque solid quad covering every pixel with square corners and no
 borders can supply both clear values. The opaque pass then skips that
-background and all earlier quads, preserving the original depth indices. On Windows
-run `cargo test --locked -p gpui_renderer_d3d11 --lib` after upgrades.
+background and preceding primitives, preserving the original depth indices.
+Unused shadow, underline and sprite pipelines are created on first use.
+The flip-sequential swap chain uses two buffers by default.
+
+Software, remote and recognized virtual adapters use the bounded
+primitive history below. The same mode is selected for D3D11.1 devices
+reporting unified memory via D3D11_OPTIONS2. Unsupported queries on
+other adapters retain the default full-frame depth pass.
+
+The renderer keeps its primitive history in `src/directx_renderer/damage.rs`. The scissor,
+partial color clear and `Present1` share one rectangle. Each changed
+pixel is fully redrawn in paint order with the usual alpha blending.
+When D3D11.1 partial updates are available, these windows skip the
+screen-sized depth texture. A zero depth scale tells both quad vertex
+shaders to use paint order. Opaque runs use their unblended shader.
+After eight runs the regular shader handles the rest of that batch.
+Rebuild both shaders when updating precompiled assets for cross builds.
+
+Compare path paints, curves, tiles and layer boundaries from GPUI's
+batch iterator. Match common suffixes within each corresponding layer
+so an inserted caret does not invalidate stationary paths, and reordered
+items still invalidate their bounds on both sides of a path.
+Resizes, device recreation, atlas updates, external surfaces
+and large scenes invalidate reuse. When upgrading GPUI, check every
+shader input against the field comparisons, verify that the batch
+iterator still preserves overlap order and that no draw resets the scissor.
+`TERMIOR_D3D11_MODE` accepts `incremental`, `incremental-depth` (partial updates
+with the depth prepass), `full` (two buffers, full frame)
+or `depth` (three buffers, full frame). `TERMIOR_D3D11_WARP=1` explicitly
+selects the Windows software rasterizer for tests. It is independent of
+mode selection and has no effect on normal adapter selection when unset.
+
+On Windows run `cargo test --locked -p gpui_renderer_d3d11 --lib` after
+upgrades. This includes a WARP readback comparison at multiple sizes.
+Use `scripts/compare-windows-renderer.ps1` to measure foreground redraws
+and PTY echo on the release executable. Use `-Baseline` to compare
+binaries or `-CompareEcho` to compare the two input scheduling policies
+in one binary. The optional frame callback runs on the UI thread and
+reports successful DXGI submission, excluding composition and scanout.
 
 ## gpui_wgpu (gpui_renderer_wgpu 0.3.0)
 

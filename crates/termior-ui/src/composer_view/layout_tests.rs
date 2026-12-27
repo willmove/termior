@@ -4,6 +4,35 @@ use super::*;
 use gpui::TestAppContext;
 use termior_agent_host::PERMISSIONS_APPROVAL_METHOD;
 
+#[test]
+fn switching_to_remote_context_drops_the_local_output_source() {
+    let mut cx = TestAppContext::single();
+    let (composer, vcx) = cx.add_window_view(|_, cx| ComposerView::new(cx));
+    let terminal = vcx.update(|_, cx| {
+        cx.new(|cx| {
+            crate::terminal_view::TerminalView::new(
+                termior_theme::default_theme().palette().clone(),
+                Default::default(),
+                Default::default(),
+                cx,
+            )
+            .unwrap()
+        })
+    });
+    composer.update(vcx, |view, cx| {
+        view.update_terminal_context("local".into(), Some(terminal.read(cx)));
+        let provider = view.terminal_context.clone();
+        assert_eq!(provider.snapshot().cwd, "local");
+        assert!(provider.source.lock().unwrap().output.is_some());
+        view.update_terminal_context(String::new(), None);
+        let remote = provider.snapshot();
+        assert!(remote.cwd.is_empty());
+        assert!(remote.recent_output.is_empty());
+        assert!(remote.command_reference.is_none());
+        assert!(provider.source.lock().unwrap().output.is_none());
+    });
+}
+
 fn draw(vcx: &mut gpui::VisualTestContext) {
     vcx.update(|window, cx| {
         window.refresh();
@@ -478,9 +507,12 @@ fn tab_accepts_a_suggestion_through_kit_root() {
 fn arrow_keys_move_through_path_suggestions_through_kit_root() {
     let mut cx = TestAppContext::single();
     let (composer, _, cx) = crate::test_kit::in_kit_root(&mut cx, |_, cx| ComposerView::new(cx));
-    composer.update(cx, |view, _| {
-        view.workspace_paths = vec!["src/alpha.rs".into(), "src/beta.rs".into()];
-    });
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha.rs", "beta.rs"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
+    let index = Arc::new(FileIndex::build(dir.path(), false).unwrap());
+    composer.update(cx, |view, _| view.set_workspace_index(Some(index)));
     type_text(&composer, cx, "@a");
     draw(cx);
     cx.update(|window, cx| {

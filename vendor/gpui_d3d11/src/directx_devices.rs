@@ -112,6 +112,11 @@ fn get_adapter(
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
+    // Keep diagnostics local to this process. The default still selects
+    // the first supported adapter, including normal hardware acceleration.
+    if std::env::var_os("TERMIOR_D3D11_WARP").is_some_and(|value| value == "1") {
+        return warp_adapter(dxgi_factory, debug_layer_available);
+    }
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
@@ -190,5 +195,46 @@ fn get_device(
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
         ))
+    }
+}
+
+fn warp_adapter(
+    dxgi_factory: &IDXGIFactory6,
+    debug_layer_available: bool,
+) -> Result<(
+    IDXGIAdapter1,
+    ID3D11Device,
+    ID3D11DeviceContext,
+    D3D_FEATURE_LEVEL,
+)> {
+    let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumWarpAdapter()? };
+    let mut context = None;
+    let mut level = D3D_FEATURE_LEVEL::default();
+    let device = get_device(
+        &adapter,
+        Some(&mut context),
+        Some(&mut level),
+        debug_layer_available,
+    )?;
+    log::info!("Using WARP for D3D11 diagnostics");
+    Ok((
+        adapter,
+        device,
+        context.context("WARP device context")?,
+        level,
+    ))
+}
+
+#[cfg(test)]
+impl DirectXDevices {
+    pub(crate) fn for_warp_test() -> Result<Self> {
+        let dxgi_factory = get_dxgi_factory(false)?;
+        let (adapter, device, device_context, _) = warp_adapter(&dxgi_factory, false)?;
+        Ok(Self {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context,
+        })
     }
 }

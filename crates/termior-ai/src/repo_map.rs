@@ -1093,7 +1093,7 @@ fn extract(
             outline.references,
         );
     }
-    let symbols = if language == SyntaxLanguage::PlainText {
+    let symbols = if !language.has_grammar() {
         lexical_symbols(text)
     } else {
         Vec::new()

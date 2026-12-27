@@ -88,12 +88,18 @@ impl OscCommandTracker {
             self.stripper.feed(bytes, None);
             return;
         };
-        let capture = self.outputs.entry(active.id.clone()).or_default();
+        let Some(capture) = self.outputs.get_mut(&active.id) else {
+            return;
+        };
         self.stripper.feed(bytes, Some(capture));
         if capture.len() > MAX_CAPTURE_BYTES {
             let excess = capture.len() - MAX_CAPTURE_BYTES;
             capture.drain(..excess);
-            *self.discarded.entry(active.id.clone()).or_default() += excess;
+            if let Some(discarded) = self.discarded.get_mut(&active.id) {
+                *discarded += excess;
+            } else {
+                self.discarded.insert(active.id.clone(), excess);
+            }
         }
     }
 
@@ -146,6 +152,13 @@ impl OscCommandTracker {
     }
 
     fn push_record(&mut self, record: TerminalCommandRecord) {
+        // Draining a large batch bounds len, but may leave a 256 KiB
+        // allocation alive for each of 256 completed commands.
+        if let Some(capture) = self.outputs.get_mut(&record.id) {
+            if capture.capacity() > MAX_CAPTURE_BYTES {
+                capture.shrink_to_fit();
+            }
+        }
         self.records.push(record);
         if self.records.len() > MAX_RECORDS {
             let evicted = self.records.remove(0);
@@ -164,6 +177,7 @@ impl OscCommandTracker {
                 }
                 let id = format!("{}-command-{}", self.terminal_id, self.next_id);
                 self.next_id += 1;
+                self.outputs.insert(id.clone(), Vec::new());
                 self.active = Some(TerminalCommandRecord {
                     id,
                     terminal_id: self.terminal_id.clone(),
@@ -315,6 +329,25 @@ impl ControlStripper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_commands_release_batch_capacity_and_retain_tail() {
+        let mut tracker = OscCommandTracker::new("pty", "root");
+        let cursor = OutputCursor { sequence: 1 };
+        tracker.observe(&OscEvent::CommandStart { cmd: "bulk".into() }, cursor);
+        tracker.observe_output(&vec![b'x'; 4 * MAX_CAPTURE_BYTES]);
+        tracker.observe(&OscEvent::CommandExit { code: Some(0) }, cursor);
+        let record = &tracker.records()[0];
+        assert_eq!(
+            tracker.output_range(&record.id),
+            3 * MAX_CAPTURE_BYTES..4 * MAX_CAPTURE_BYTES
+        );
+        assert_eq!(tracker.outputs[&record.id].capacity(), MAX_CAPTURE_BYTES);
+        assert_eq!(
+            tracker.output_of(&record.id).unwrap(),
+            "x".repeat(MAX_CAPTURE_BYTES)
+        );
+    }
 
     #[test]
     fn truncation_range_counts_complete_utf8_bytes() {

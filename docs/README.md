@@ -27,6 +27,9 @@
 
 ## 过程记录 `process/`
 
+- [Termior 完整版启动、内存和回显复测](process/termior-startup-echo-2026-12-27.md)记录 perf3 与 perf2 的同机对照、ConPTY 分包以及实际字符提交计时。
+- [Termior 完整版性能复测](process/termior-full-performance-2026-12-27.md)记录 Windows 虚拟显卡局部重绘、GPUI 内存、工作区增量索引和带全部语法的发行包。
+- [Termior 轻量构建和低配桌面性能复测](process/termior-lite-2026-12-27.md)记录 Arke 源码分析、双逻辑处理器下的响应测试、语法包取舍和构建方式。
 - [桌面可靠性、双 WSL 与升级复验](process/acceptance-2026-12-17.md)
 
 仍在使用的 runbook、路线和阶段验收：

@@ -22,8 +22,8 @@ impl ComposerView {
         self.draft.attach_file(path);
     }
 
-    pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
-        self.workspace_paths = paths;
+    pub(crate) fn set_workspace_index(&mut self, index: Option<Arc<FileIndex>>) {
+        self.workspace_index = index;
         self.update_suggestions();
     }
 
@@ -209,12 +209,12 @@ impl ComposerView {
             self.selected_path_suggestion = 0;
             return;
         };
-        self.path_suggestions =
-            fuzzy_match(&query, self.workspace_paths.iter().map(String::as_str))
-                .into_iter()
-                .take(8)
-                .map(|hit| hit.path)
-                .collect();
+        self.path_suggestions = self
+            .workspace_index
+            .iter()
+            .flat_map(|index| index.fuzzy(&query, 8))
+            .map(|hit| hit.path)
+            .collect();
         self.selected_path_suggestion = self
             .selected_path_suggestion
             .min(self.path_suggestions.len().saturating_sub(1));
@@ -311,25 +311,24 @@ impl ComposerView {
         }
     }
 
-    pub fn update_terminal_context(
+    pub(crate) fn update_terminal_context(
         &mut self,
         cwd: String,
-        recent_output: String,
-        command_reference: Option<termior_terminal::TerminalCommandRecord>,
+        terminal: Option<&crate::terminal_view::TerminalView>,
     ) {
-        let captured_at_unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        *self
+        let output = terminal.and_then(|view| view.local_output_source());
+        let command = output
+            .as_ref()
+            .and_then(|_| terminal?.recent_commands().last().cloned());
+        let mut source = self
             .terminal_context
-            .snapshot
+            .source
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = TerminalContext {
+            .unwrap_or_else(|e| e.into_inner());
+        *source = TerminalSource {
             cwd,
-            recent_output,
-            captured_at_unix_ms,
-            command_reference,
+            output,
+            command,
         };
     }
 

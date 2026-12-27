@@ -27,6 +27,10 @@ fn explorer_row_size() -> Size<Pixels> {
 impl ExplorerRows {
     fn build(entries: &[FileEntry], tree: &TreeState) -> Self {
         let rows = VisibleRows::build(entries, tree.root(), |path| tree.is_expanded(path));
+        Self::from_rows(rows, entries)
+    }
+
+    pub(super) fn from_rows(rows: VisibleRows, entries: &[FileEntry]) -> Self {
         let width =
             explorer_content_width(rows.rows().iter().map(|&entry| &entries[entry as usize]));
         Self {
@@ -463,18 +467,17 @@ impl WorkspaceView {
                         self.explorer
                             .as_ref()
                             .map(|index| {
-                                index
-                                    .fuzzy(&self.command_input, 80)
-                                    .into_iter()
+                                self.file_matches
+                                    .iter()
                                     .map(|hit| {
-                                        let path = index.root().join(&hit.path);
+                                        let path = index.root().join(hit.as_ref());
                                         div()
-                                            .id(SharedString::from(format!("find-{}", hit.path)))
+                                            .id(SharedString::from(format!("find-{hit}")))
                                             .px_2()
                                             .py_1()
                                             .text_xs()
                                             .cursor_pointer()
-                                            .child(SharedString::from(hit.path))
+                                            .child(hit.clone())
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
@@ -929,7 +932,7 @@ impl WorkspaceView {
             )
             .to_string();
             self.composer.update(cx, |composer, _| {
-                composer.update_terminal_context(String::new(), String::new(), None)
+                composer.update_terminal_context(String::new(), None)
             });
             return (label, None);
         }
@@ -940,13 +943,6 @@ impl WorkspaceView {
         let preview = terminal
             .as_ref()
             .and_then(|terminal| terminal.read(cx).localhost_urls().last().cloned());
-        let recent_output = terminal
-            .as_ref()
-            .map(|terminal| terminal.read(cx).recent_text())
-            .unwrap_or_default();
-        let command_reference = terminal
-            .as_ref()
-            .and_then(|terminal| terminal.read(cx).recent_commands().last().cloned());
         if let Some(cwd) = &cwd {
             // 只同步 shell 当前目录；Explorer/Git 跟随的是 project_dir，
             // shell 的 cd 漂移不得拖动项目锚点。
@@ -972,8 +968,11 @@ impl WorkspaceView {
                 .to_string_lossy()
                 .into_owned()
         });
-        self.composer.update(cx, |composer, _| {
-            composer.update_terminal_context(resolved_cwd.clone(), recent_output, command_reference)
+        self.composer.update(cx, |composer, cx| {
+            composer.update_terminal_context(
+                resolved_cwd.clone(),
+                terminal.as_ref().map(|view| view.read(cx)),
+            )
         });
         (resolved_cwd, preview)
     }
@@ -994,8 +993,8 @@ impl WorkspaceView {
             .background
             .image_path
             .as_ref()
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .filter(|path| path.is_file())
         else {
             return BackgroundLayer::None;
         };
@@ -1019,19 +1018,23 @@ impl WorkspaceView {
             .background
             .image_path
             .as_ref()
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .filter(|path| path.is_file())
         {
             Some(path) => path,
             None => {
                 // 无背景图：清空缓存键，下次配置了图才会解码。
-                if self.background_cache.current_key().is_some() {
-                    self.background_cache.begin(PathBuf::new(), 0.0);
-                }
+                self.background_cache = Default::default();
                 return;
             }
         };
         let blur = self.settings.background.blur.clamp(0.0, 64.0);
+        // GPUI owns loading and caching unblurred images. File checks for
+        // blurred images belong to decode_and_blur on the worker.
+        if blur == 0.0 {
+            self.background_cache = Default::default();
+            return;
+        }
         if !self.background_cache.needs(&path, blur) {
             return;
         }
@@ -1047,7 +1050,6 @@ impl WorkspaceView {
             });
             let result = rx.await.ok().flatten();
             this.update(cx, |this, cx| {
-                let blur = this.settings.background.blur.clamp(0.0, 64.0);
                 if this.background_cache.store(&path, blur, result) {
                     cx.notify();
                 }

@@ -20,5 +20,6 @@ pub use search::{ContentMatch, ContentSearch, SearchError};
 pub use tree::{TreeError, TreeState};
 pub use visible::VisibleRows;
 pub use watcher::{
-    debounced_rescan_action, rescan_worthy_kind, DebouncedRescanAction, FsChange, WorkspaceWatcher,
+    debounced_rescan_action, rescan_worthy_kind, DebouncedRescanAction, FsChange, RescanWatcher,
+    WorkspaceChanges, WorkspaceWatcher,
 };

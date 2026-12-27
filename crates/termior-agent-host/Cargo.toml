@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = ["full-grammars"]
+full-grammars = ["termior-ai/full-grammars"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

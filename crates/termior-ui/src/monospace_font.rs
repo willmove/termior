@@ -119,9 +119,25 @@ fn available_families(text_system: &TextSystem) -> &'static HashSet<String> {
     FAMILIES.get_or_init(|| text_system.all_font_names().into_iter().collect())
 }
 
+#[cfg(windows)]
+static SYSTEM_FONT_LOOKUP: OnceLock<fn(&str) -> Option<bool>> = OnceLock::new();
+
+/// Install the Windows entry point's DirectWrite query before GPUI starts.
+/// If unavailable, use the normal GPUI list on this platform as well.
+#[cfg(windows)]
+pub fn set_system_font_lookup(lookup: fn(&str) -> Option<bool>) {
+    let _ = SYSTEM_FONT_LOOKUP.set(lookup);
+}
+
 fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString {
-    let available = available_families(text_system);
-    let picked = pick_family(configured, available, |name| {
+    let installed = |name: &str| {
+        #[cfg(windows)]
+        if let Some(found) = SYSTEM_FONT_LOOKUP.get().and_then(|lookup| lookup(name)) {
+            return found;
+        }
+        available_families(text_system).contains(name)
+    };
+    let picked = pick_family(configured, installed, |name| {
         is_monospace(text_system, name)
     });
     if configured != "monospace" && picked.as_ref() != configured {
@@ -139,13 +155,13 @@ fn resolve_uncached(text_system: &TextSystem, configured: &str) -> SharedString 
 /// 交给 GPUI 自己回退。抽成纯函数是为了不依赖真实字体系统也能测。
 fn pick_family(
     configured: &str,
-    available: &HashSet<String>,
+    installed: impl Fn(&str) -> bool,
     is_monospace: impl Fn(&str) -> bool,
 ) -> SharedString {
     let mut installed_but_not_monospace: Option<&str> = None;
 
     for name in std::iter::once(configured).chain(CANDIDATES.iter().copied()) {
-        if !available.contains(name) {
+        if !installed(name) {
             continue;
         }
         if is_monospace(name) {
@@ -219,7 +235,7 @@ mod tests {
     #[test]
     fn configured_family_wins_when_installed_and_monospace() {
         let available = set(&["Fira Code", "JetBrainsMono Nerd Font"]);
-        let picked = pick_family("Fira Code", &available, |_| true);
+        let picked = pick_family("Fira Code", |name| available.contains(name), |_| true);
         assert_eq!(picked.as_ref(), "Fira Code");
     }
 
@@ -227,34 +243,38 @@ mod tests {
     fn falls_back_to_candidate_when_configured_family_is_missing() {
         // 复现本次 bug：装的是 Nerd Font 变体，配置里写的是不带空格差异的原名。
         let available = set(&["JetBrainsMono Nerd Font", "Adwaita Sans"]);
-        let picked = pick_family("JetBrains Mono", &available, |_| true);
+        let picked = pick_family("JetBrains Mono", |name| available.contains(name), |_| true);
         assert_eq!(picked.as_ref(), "JetBrainsMono Nerd Font");
     }
 
     #[test]
     fn installed_but_proportional_family_is_rejected() {
         let available = set(&["Comic Sans MS", "DejaVu Sans Mono"]);
-        let picked = pick_family("Comic Sans MS", &available, |name| name.contains("Mono"));
+        let picked = pick_family(
+            "Comic Sans MS",
+            |name| available.contains(name),
+            |name| name.contains("Mono"),
+        );
         assert_eq!(picked.as_ref(), "DejaVu Sans Mono");
     }
 
     #[test]
     fn candidate_order_is_respected() {
         let available = set(&["Courier New", "Fira Code", "Noto Sans Mono"]);
-        let picked = pick_family("missing", &available, |_| true);
+        let picked = pick_family("missing", |name| available.contains(name), |_| true);
         assert_eq!(picked.as_ref(), "Fira Code");
     }
 
     #[test]
     fn prefers_installed_proportional_family_over_a_name_that_resolves_to_nothing() {
         let available = set(&["Adwaita Mono"]);
-        let picked = pick_family("missing", &available, |_| false);
+        let picked = pick_family("missing", |name| available.contains(name), |_| false);
         assert_eq!(picked.as_ref(), "Adwaita Mono");
     }
 
     #[test]
     fn keeps_configured_family_when_nothing_is_available() {
-        let picked = pick_family("JetBrains Mono", &set(&[]), |_| true);
+        let picked = pick_family("JetBrains Mono", |_| false, |_| true);
         assert_eq!(picked.as_ref(), "JetBrains Mono");
     }
 }

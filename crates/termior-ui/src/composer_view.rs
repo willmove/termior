@@ -34,7 +34,7 @@ use termior_ai::{
     TaskCommand, TaskConfig, TaskRuntime, TaskState, TaskSummary, TaskSummaryStore,
     TerminalContext, TerminalContextProvider, TodoStore, ToolExecutor, ToolRegistry, WaitingReason,
 };
-use termior_explorer_core::fuzzy::fuzzy_match;
+use termior_explorer::FileIndex;
 use termior_platform::AgentStatus;
 use termior_preview::MarkdownDocument;
 use termior_security::workspace::WorkspaceAuthRegistry;
@@ -174,17 +174,37 @@ pub enum TerminalAgentAction {
     FixAndRerun,
 }
 
+#[derive(Clone, Default)]
+struct TerminalSource {
+    cwd: String,
+    output: Option<crate::terminal_view::TerminalOutputSource>,
+    command: Option<termior_terminal::TerminalCommandRecord>,
+}
+
+#[derive(Default)]
 struct LiveTerminalContext {
-    snapshot: Mutex<TerminalContext>,
+    source: Mutex<TerminalSource>,
 }
 
 impl TerminalContextProvider for LiveTerminalContext {
     fn snapshot(&self) -> TerminalContext {
-        // 锁中毒不 panic：into_inner 取回数据（快照克隆无一致性风险）。
-        self.snapshot
+        // Release the context lock before acquiring the grid lock. Keep the
+        // command and grid from one pane even if the active tab changes.
+        let source = self
+            .source
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let output = source.output.as_ref().and_then(|grid| grid.read());
+        TerminalContext {
+            cwd: source.cwd,
+            captured_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            command_reference: output.as_ref().and(source.command),
+            recent_output: output.unwrap_or_default(),
+        }
     }
 }
 
@@ -220,7 +240,7 @@ pub struct ComposerView {
     data_dir: Option<PathBuf>,
     terminal_context: Arc<LiveTerminalContext>,
     workspace_root: PathBuf,
-    workspace_paths: Vec<String>,
+    workspace_index: Option<Arc<FileIndex>>,
     path_suggestions: Vec<String>,
     selected_path_suggestion: usize,
     /// `/` 命令面板的候选（FR-AGENT-05），输入以 `/` 开头时实时刷新。

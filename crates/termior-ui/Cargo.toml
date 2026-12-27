@@ -8,6 +8,8 @@ authors.workspace = true
 # tabs/panes、sidebar、statusbar、header、settings 窗口、composer 视图（spec §5.2）。
 # 视图层自 `termior` 入口 crate 迁入本 crate；`termior` 只保留进程装配。
 [features]
+default = ["full-grammars"]
+full-grammars = ["termior-editor/full-grammars", "termior-ai/full-grammars", "termior-agent-host/full-grammars"]
 visual-smoke = ["gpui/test-support"]
 
 [dependencies]
@@ -24,7 +26,6 @@ termior-terminal = { workspace = true }
 termior-terminal-core = { workspace = true }
 termior-editor = { workspace = true }
 termior-explorer = { workspace = true }
-termior-explorer-core = { workspace = true }
 termior-vcs = { workspace = true }
 termior-preview = { workspace = true }
 termior-platform = { workspace = true }

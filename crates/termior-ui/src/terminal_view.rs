@@ -10,7 +10,10 @@ use alacritty_terminal::{
     index::{Column, Line, Point as TerminalPoint, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
-    term::{cell::Flags, ClipboardType, Config as TermConfig, RenderableContent, Term, TermMode},
+    term::{
+        cell::Flags, ClipboardType, Config as TermConfig, RenderableContent, Term, TermDamage,
+        TermMode,
+    },
     vte::ansi::{Color as VteColor, CursorShape, NamedColor, Rgb},
 };
 use futures::StreamExt;
@@ -127,6 +130,22 @@ enum ControlBanner {
     UserTookOver,
 }
 
+/// A local Agent request may read the current grid from a worker. Never
+/// retain a closed pane (and its scrollback) just for the Composer.
+#[derive(Clone)]
+pub(crate) struct TerminalOutputSource(std::sync::Weak<FairMutex<Term<TerminalEventProxy>>>);
+
+impl TerminalOutputSource {
+    pub(crate) fn read(&self) -> Option<String> {
+        let grid = self.0.upgrade()?;
+        let term = grid.lock();
+        Some(terminal_buffer_tail_to_text(
+            &term,
+            termior_ai::context::RECENT_LINES_CAP,
+        ))
+    }
+}
+
 /// GPUI 终端视图。
 pub struct TerminalView {
     exited: bool,
@@ -137,7 +156,7 @@ pub struct TerminalView {
     /// 是否为 WSL 会话（影响 cd 注入的路径形式）。
     is_wsl: bool,
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    cached_frame: Option<(usize, Rc<TerminalFrame>)>,
+    cached_frame: Option<Rc<TerminalFrame>>,
     scrollbar_viewport: Rc<Cell<Bounds<Pixels>>>,
     palette: ResolvedPalette,
     focus_handle: FocusHandle,
@@ -164,12 +183,6 @@ pub struct TerminalView {
     search_overlay: SearchOverlay,
     search_input: Option<gpui::Entity<InputState>>,
     search: GridSearch,
-    snapshot_text: String,
-    /// 可视区每行的文本与在 snapshot_text 中的起始字节偏移（网格变化时刷新），
-    /// 用于把鼠标位置换算成 snapshot_text 字节偏移做链接命中。
-    snapshot_rows: std::collections::BTreeMap<i32, SnapshotRow>,
-    /// snapshot_text 中链接的字节区间与 URL（网格变化时刷新）。
-    link_spans: Vec<(std::ops::Range<usize>, String)>,
     /// 指针当前悬停命中的链接；仅悬停期间显示提示条，不再常驻遮挡底部行。
     hovered_link: Option<String>,
     /// 左键按下位置，用于区分"点击打开链接"与"拖拽框选"。
@@ -177,7 +190,7 @@ pub struct TerminalView {
     /// NFR-02 键入回显探针状态（仅 nfr-run 驱动的测量模式使用）。
     nfr_echo: NfrEchoProbe,
     #[cfg(any(windows, target_os = "macos"))]
-    key_pending: Option<std::time::Instant>,
+    key_pending: Option<PendingEcho>,
     text_style: TerminalTextStyle,
     cell_width: f32,
     line_height_px: f32,
@@ -371,7 +384,11 @@ impl TerminalView {
         let input_writer = bridge.writer();
         let input_service = command_service.clone();
         let input_session = command_session_id.clone();
+        let writer_clock = bridge.echo_clock().cloned();
         let input_queue = crate::terminal_input::TerminalInputQueue::spawn(move |bytes| {
+            if let Some(clock) = &writer_clock {
+                clock.writer_started();
+            }
             if let Err(error) =
                 write_user_input(&input_service, input_session.as_ref(), &input_writer, bytes)
             {
@@ -469,17 +486,24 @@ impl TerminalView {
                             bytes.len()
                         );
                     }
-                    view.cached_frame = None;
                     view.output_sequence = view.output_sequence.saturating_add(1);
                     if view.search_overlay.visible && !view.search_overlay.query.is_empty() {
                         view.update_search(cx);
                     }
-                    view.nfr_echo.observe_output();
+                    #[cfg(windows)]
+                    view.check_echo_cell();
+                    if view.nfr_echo.sent_at.is_some() && view.nfr_echo.grid_at.is_none() {
+                        view.nfr_echo.observe_output();
+                        if let Some((write, read)) = view.bridge.echo_clock().and_then(|c| c.take())
+                        {
+                            view.nfr_echo.observe_io(write, read, last_batch);
+                        }
+                    }
                     if let Some(probe) = &mut view.bulk_probe {
                         probe.consumed(bytes.len(), cx);
                     }
                     #[cfg(any(windows, target_os = "macos"))]
-                    view.request_echo_paint(bytes.len(), cx);
+                    view.request_echo_paint(&bytes, cx);
                     let output_cursor = OutputCursor {
                         sequence: view.output_sequence,
                     };
@@ -573,9 +597,6 @@ impl TerminalView {
             search_overlay: SearchOverlay::default(),
             search_input: None,
             search: GridSearch::default(),
-            snapshot_text: String::new(),
-            snapshot_rows: std::collections::BTreeMap::new(),
-            link_spans: Vec::new(),
             hovered_link: None,
             mouse_down_position: None,
             nfr_echo: NfrEchoProbe::default(),
@@ -663,9 +684,8 @@ impl TerminalView {
         &self.forward_notices
     }
 
-    pub fn recent_text(&self) -> String {
-        // 按需从网格取尾部，而不是每帧 render 都预先拼好 300 行（NFR-03 热路径）。
-        terminal_buffer_tail_to_text(&self.term.lock(), 300)
+    pub(crate) fn local_output_source(&self) -> Option<TerminalOutputSource> {
+        (!self.bridge.is_remote()).then(|| TerminalOutputSource(Arc::downgrade(&self.term)))
     }
 
     /// 已收到过 PTY 输出（shell 已起来）。
@@ -675,9 +695,45 @@ impl TerminalView {
 
     /// NFR-02 探针：像用户键入一样写入 `bytes`，并开始计时到回显上屏。
     pub fn nfr_echo_send(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> std::io::Result<()> {
+        if let Some(clock) = self.bridge.echo_clock() {
+            clock.arm();
+        }
+        #[cfg(windows)]
+        {
+            let point = self.term.lock().grid().cursor.point;
+            self.nfr_echo.first_packet =
+                std::env::var_os("TERMIOR_NFR_ECHO_FIRST_PACKET").is_some_and(|v| v == "1");
+            if bytes == b"x" {
+                self.nfr_echo.test_cell = Some(point);
+            }
+        }
         self.write_key(bytes, cx)?;
         self.nfr_echo.start();
+        #[cfg(windows)]
+        {
+            self.nfr_echo.expect_x = bytes == b"x";
+            self.nfr_echo.awaiting_cell = self.nfr_echo.sent_at;
+            self.nfr_echo.cell_ready = None;
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn check_echo_cell(&mut self) {
+        let Some(cell) = self.nfr_echo.test_cell else {
+            return;
+        };
+        if self.nfr_echo.awaiting_cell.is_none() || self.nfr_echo.cell_ready.is_some() {
+            return;
+        }
+        let term = self.term.lock();
+        if cell.line.0 >= 0
+            && (cell.line.0 as usize) < term.screen_lines()
+            && cell.column.0 < term.columns()
+            && (term.grid()[cell.line][cell.column].c == 'x') == self.nfr_echo.expect_x
+        {
+            self.nfr_echo.cell_ready = Some(std::time::Instant::now());
+        }
     }
 
     /// 上一次探针键入是否还在等待回显上屏。
@@ -690,11 +746,25 @@ impl TerminalView {
         &self.nfr_echo.samples
     }
 
-    pub(crate) fn nfr_echo_phases(&self) -> Option<(f64, f64)> {
-        Some((
-            crate::nfr::percentile(&self.nfr_echo.grid_ms, 0.99)?,
-            crate::nfr::percentile(&self.nfr_echo.frame_wait_ms, 0.99)?,
-        ))
+    pub(crate) fn nfr_echo_phases(&self) -> String {
+        let probe = &self.nfr_echo;
+        let p99 = |v: &[f64]| crate::nfr::percentile(v, 0.99).unwrap_or_default();
+        let mut report = format!(
+            "grid_p99_ms={:.2} frame_wait_p99_ms={:.2} echo_p50_ms={:.2} echo_p95_ms={:.2}",
+            p99(&probe.grid_ms),
+            p99(&probe.frame_wait_ms),
+            crate::nfr::percentile(&probe.samples, 0.50).unwrap_or_default(),
+            crate::nfr::percentile(&probe.samples, 0.95).unwrap_or_default(),
+        );
+        if let Some(io) = probe.io.as_ref() {
+            report.push_str(&format!(
+                " io_samples={} writer_p99_ms={:.2} pty_p99_ms={:.2} dispatch_p99_ms={:.2} parse_p99_ms={:.2}",
+                io.pty.len(), p99(&io.writer), p99(&io.pty), p99(&io.dispatch), p99(&io.parse),
+            ));
+        }
+        #[cfg(windows)]
+        report.push_str(&crate::nfr::echo_submission_report());
+        report
     }
 
     pub fn recent_commands(&self) -> &[TerminalCommandRecord] {
@@ -798,20 +868,39 @@ impl TerminalView {
         self.write_input(bytes)?;
         #[cfg(any(windows, target_os = "macos"))]
         {
-            self.key_pending = (1..=64)
-                .contains(&bytes.len())
-                .then(std::time::Instant::now);
+            self.key_pending = (1..=64).contains(&bytes.len()).then(|| PendingEcho {
+                sent: std::time::Instant::now(),
+                #[cfg(windows)]
+                allow_follow_up: !self.nfr_echo.first_packet,
+            });
         }
         Ok(())
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    fn request_echo_paint(&mut self, len: usize, cx: &mut Context<Self>) {
-        let Some(sent) = self.key_pending.take() else {
+    fn request_echo_paint(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let Some(pending) = self.key_pending.take() else {
             return;
         };
-        if !interactive_echo(sent.elapsed(), len) {
+        let elapsed = pending.sent.elapsed();
+        #[cfg(windows)]
+        if bytes.is_empty() && elapsed <= std::time::Duration::from_millis(250) {
+            self.key_pending = Some(pending); // OSC metadata only
             return;
+        }
+        if !interactive_echo(elapsed, bytes.len()) {
+            return;
+        }
+        // ConPTY often hides the cursor, then sends the edit separately.
+        // Keep the first paint fast (cursor movement may be the entire
+        // response), and allow exactly one more for the actual text. Never
+        // generate a local echo or wait for a timer on the input path.
+        #[cfg(windows)]
+        if pending.allow_follow_up && split_echo(bytes) {
+            self.key_pending = Some(PendingEcho {
+                allow_follow_up: false,
+                ..pending
+            });
         }
         self.request_focused_paint(cx);
     }
@@ -1356,46 +1445,14 @@ impl TerminalView {
             )
     }
 
-    /// Static frames (mouse hover, IME, unrelated window animations) reuse
-    /// the visible grid's layout-independent paint plan. GPUI still paints
-    /// every requested frame with the current origin, scale and font.
     fn terminal_frame(&mut self) -> Rc<TerminalFrame> {
-        let term = self.term.lock();
-        let display_offset = term.grid().display_offset();
-        if let Some((cached_offset, frame)) = &self.cached_frame {
-            if *cached_offset == display_offset {
-                return frame.clone();
-            }
-        }
-        let snapshot = collect_snapshot(&term);
-        drop(term);
-        // Only link hit testing needs a second, textual
-        // copy of the viewport. URLs recognized by find_hyperlinks all have
-        // a scheme separator. The quick check must not reject wide cells
-        // or combining marks elsewhere on the same line.
-        let may_link = snapshot.cells.iter().any(|(_, _, cell)| cell.c == ':');
-        if may_link {
-            (self.snapshot_text, self.snapshot_rows) = snapshot_to_text(&snapshot);
-        } else {
-            self.snapshot_text.clear();
-            self.snapshot_rows.clear();
-        }
-        self.link_spans.clear();
-        if may_link {
-            let text = &self.snapshot_text;
-            self.link_spans.extend(
-                find_hyperlinks(text)
-                    .into_iter()
-                    .filter_map(|range| text.get(range.clone()).map(|url| (range, url.to_owned()))),
-            );
-        }
-        let default_bg = theme_color_to_hsla(self.palette.background);
-        let plan = plan_terminal_paint(&snapshot, &self.palette, default_bg);
-        let frame = Rc::new(TerminalFrame {
-            cursor: snapshot.cursor,
-            plan,
-        });
-        self.cached_frame = Some((display_offset, frame.clone()));
+        let frame = terminal_frame_for_grid(
+            &self.term,
+            &self.palette,
+            self.output_sequence,
+            self.cached_frame.as_ref(),
+        );
+        self.cached_frame = Some(frame.clone());
         frame
     }
 
@@ -1558,37 +1615,26 @@ impl TerminalView {
         }
     }
 
-    /// 把窗口坐标映射到 snapshot_text 的字节偏移，命中则返回链接 URL。
-    ///
-    /// 列→字节的换算按"一列一字符"近似：行内 URL 之前若有宽字符（占两列、
-    /// 文本里一个字符）命中会偏移若干列，属可接受的边界。
     fn link_at_position(&self, position: Point<Pixels>) -> Option<String> {
-        if self.link_spans.is_empty() {
+        let (row, column, _) = self.viewport_cell(position);
+        if let Some(frame) = &self.cached_frame {
+            return frame.rows.get(row)?.link_at(column);
+        }
+        // A mouse-down invalidates selection before the next paint. A fast
+        // mouse-up still needs hit testing, but only for the clicked row.
+        let term = self.term.lock();
+        if row >= term.screen_lines() {
             return None;
         }
-        let (point, _) = self.terminal_point_for_position(position);
-        let display_offset = self
-            .term
-            .lock()
-            .grid()
-            .display_offset()
-            .min(i32::MAX as usize) as i32;
-        let viewport_row = point.line.0 + display_offset;
-        let row = self.snapshot_rows.get(&viewport_row)?;
-        let column = point.column.0;
-        if column >= row.text.chars().count() {
-            return None;
-        }
-        let mut byte = row.start + row.text.chars().take(column).collect::<String>().len();
-        // 命中行尾换行符等边界时回退到行内。
-        byte = byte.min(row.start + row.text.len());
-        self.link_spans
-            .iter()
-            .find(|(range, _)| range.contains(&byte))
-            .map(|(_, url)| url.clone())
+        let snapshot = collect_snapshot_rows(&term, std::iter::once(row));
+        drop(term);
+        row_links(&snapshot.cells)
+            .into_iter()
+            .find(|(range, _)| range.contains(&column))
+            .map(|(_, url)| url)
     }
 
-    fn terminal_point_for_position(&self, position: Point<Pixels>) -> (TerminalPoint, Side) {
+    fn viewport_cell(&self, position: Point<Pixels>) -> (usize, usize, Side) {
         let relative_x = (position.x - self.viewport_origin.x).as_f32();
         let relative_y = (position.y - self.viewport_origin.y).as_f32();
         let raw_column = (relative_x.max(0.0) / self.cell_width.max(1.0)).floor() as usize;
@@ -1601,6 +1647,11 @@ impl TerminalView {
         };
         let viewport_line = (relative_y.max(0.0) / self.line_height_px.max(1.0)).floor() as i32;
         let viewport_line = viewport_line.min(self.rows.saturating_sub(1) as i32);
+        (viewport_line as usize, column, side)
+    }
+
+    fn terminal_point_for_position(&self, position: Point<Pixels>) -> (TerminalPoint, Side) {
+        let (row, column, side) = self.viewport_cell(position);
         let display_offset = self
             .term
             .lock()
@@ -1608,7 +1659,7 @@ impl TerminalView {
             .display_offset()
             .min(i32::MAX as usize) as i32;
         (
-            TerminalPoint::new(Line(viewport_line - display_offset), Column(column)),
+            TerminalPoint::new(Line(row as i32 - display_offset), Column(column)),
             side,
         )
     }
@@ -1648,6 +1699,13 @@ impl Render for TerminalView {
             self.bulk_probe = None;
         }
         self.nfr_echo.observe_render();
+        #[cfg(windows)]
+        if let (Some(sent), Some(ready)) =
+            (self.nfr_echo.awaiting_cell, self.nfr_echo.cell_ready.take())
+        {
+            crate::nfr::echo_cell_drawn(sent, ready);
+            self.nfr_echo.awaiting_cell = None;
+        }
         let frame = self.terminal_frame();
         let search = if self.search_overlay.visible {
             self.search
@@ -2134,7 +2192,87 @@ fn write_user_input(
 /// 渲染快照：owned 的 cells + 光标信息，可安全 move 进 'static paint 闭包。
 struct TerminalFrame {
     cursor: CursorSnapshot,
+    rows: Vec<Rc<PaintRow>>,
+    display_offset: usize,
+    sequence: u64,
+    selection: bool,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct PaintRow {
     plan: TerminalPaintPlan,
+    links: Vec<(std::ops::Range<usize>, String)>,
+}
+
+impl PaintRow {
+    fn link_at(&self, column: usize) -> Option<String> {
+        self.links
+            .iter()
+            .find(|(range, _)| range.contains(&column))
+            .map(|(_, url)| url.clone())
+    }
+}
+
+/// Consume damage exactly once per presented grid update. The parser may be
+/// advancing on another thread, so snapshot and reset under the same lock.
+/// A GPUI paint closure can still own the previous frame while we build this one.
+fn terminal_frame_for_grid<T: alacritty_terminal::event::EventListener>(
+    grid: &FairMutex<Term<T>>,
+    palette: &ResolvedPalette,
+    sequence: u64,
+    previous: Option<&Rc<TerminalFrame>>,
+) -> Rc<TerminalFrame> {
+    let mut term = grid.lock();
+    let display_offset = term.grid().display_offset();
+    let previous = previous.filter(|frame| frame.display_offset == display_offset);
+    if let Some(frame) = previous.filter(|frame| frame.sequence == sequence) {
+        return frame.clone();
+    }
+
+    // Selection is managed outside the VTE damage tracker. History can shift
+    // under a fixed viewport when the scrollback limit is reached.
+    let selection = term.selection.is_some();
+    let height = term.screen_lines();
+    let reusable = previous.filter(|frame| {
+        display_offset == 0 && !selection && !frame.selection && frame.rows.len() == height
+    });
+    let damage = match term.damage() {
+        TermDamage::Partial(lines) if reusable.is_some() => {
+            Some(lines.map(|line| line.line).collect::<Vec<_>>())
+        }
+        _ => None,
+    };
+    let snapshot = match &damage {
+        Some(rows) => collect_snapshot_rows(&term, rows.iter().copied()),
+        None => collect_snapshot(&term),
+    };
+    term.reset_damage();
+    drop(term);
+
+    let mut rows = match (damage, reusable) {
+        (Some(_), Some(frame)) => frame.rows.clone(),
+        _ => Vec::with_capacity(height),
+    };
+    let default_bg = theme_color_to_hsla(palette.background);
+    for cells in snapshot.cells.chunk_by(|a, b| a.0 == b.0) {
+        let row = cells[0].0 as usize;
+        let painted = Rc::new(PaintRow {
+            plan: plan_terminal_paint(cells, &snapshot.colors, palette, default_bg),
+            links: row_links(cells),
+        });
+        if row == rows.len() {
+            rows.push(painted);
+        } else {
+            rows[row] = painted;
+        }
+    }
+    Rc::new(TerminalFrame {
+        cursor: snapshot.cursor,
+        rows,
+        display_offset,
+        sequence,
+        selection,
+    })
 }
 
 struct RenderSnapshot {
@@ -2166,6 +2304,22 @@ impl CellSnapshot {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+struct PendingEcho {
+    sent: std::time::Instant,
+    #[cfg(windows)]
+    allow_follow_up: bool,
+}
+
+// A short response containing DECTCEM off but not its matching on.
+// The packet may include SGR, erase or cursor motion alongside it.
+#[cfg(any(windows, test))]
+fn split_echo(bytes: &[u8]) -> bool {
+    bytes.len() <= 32
+        && bytes.windows(6).any(|s| s == b"\x1b[?25l")
+        && !bytes.windows(6).any(|s| s == b"\x1b[?25h")
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 fn interactive_echo(elapsed: std::time::Duration, batch_len: usize) -> bool {
     // One-shot, bounded to a local echo or a short remote response. Large
@@ -2183,6 +2337,25 @@ struct NfrEchoProbe {
     samples: Vec<f64>,
     grid_ms: Vec<f64>,
     frame_wait_ms: Vec<f64>,
+    io: Option<Box<EchoIo>>,
+    #[cfg(windows)]
+    test_cell: Option<TerminalPoint>,
+    #[cfg(windows)]
+    expect_x: bool,
+    #[cfg(windows)]
+    awaiting_cell: Option<std::time::Instant>,
+    #[cfg(windows)]
+    cell_ready: Option<std::time::Instant>,
+    #[cfg(windows)]
+    first_packet: bool,
+}
+
+#[derive(Default)]
+struct EchoIo {
+    writer: Vec<f64>,
+    pty: Vec<f64>,
+    dispatch: Vec<f64>,
+    parse: Vec<f64>,
 }
 
 impl NfrEchoProbe {
@@ -2195,6 +2368,37 @@ impl NfrEchoProbe {
         if self.sent_at.is_some() {
             self.grid_at.get_or_insert_with(std::time::Instant::now);
         }
+    }
+
+    fn observe_io(
+        &mut self,
+        write: std::time::Instant,
+        read: std::time::Instant,
+        dispatch: std::time::Instant,
+    ) {
+        let (Some(sent), Some(grid)) = (self.sent_at, self.grid_at) else {
+            return;
+        };
+        if read > dispatch || dispatch > grid {
+            return; // unrelated output already pending when the probe fired
+        }
+        // Keep the historical enqueue-to-render origin. If the writer
+        // ran before try_send returned, the remaining queue wait is zero.
+        let io = self.io.get_or_insert_with(Box::default);
+        io.writer
+            .push(write.saturating_duration_since(sent).as_secs_f64() * 1000.);
+        io.pty.push(
+            read.saturating_duration_since(write.max(sent))
+                .as_secs_f64()
+                * 1000.,
+        );
+        io.dispatch.push(
+            dispatch
+                .saturating_duration_since(read.max(sent))
+                .as_secs_f64()
+                * 1000.,
+        );
+        io.parse.push((grid - dispatch).as_secs_f64() * 1000.);
     }
 
     fn observe_render(&mut self) {
@@ -2211,6 +2415,7 @@ impl NfrEchoProbe {
 }
 
 /// 光标快照。
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct CursorSnapshot {
     shape: CursorShape,
     col: usize,
@@ -2219,6 +2424,13 @@ struct CursorSnapshot {
 
 /// 从 RenderableContent 收集 owned 快照（消耗 content，在 render 主线程完成）。
 fn collect_snapshot<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> RenderSnapshot {
+    collect_snapshot_rows(term, 0..term.screen_lines())
+}
+
+fn collect_snapshot_rows<T: alacritty_terminal::event::EventListener>(
+    term: &Term<T>,
+    rows: impl ExactSizeIterator<Item = usize>,
+) -> RenderSnapshot {
     let RenderableContent {
         selection,
         cursor,
@@ -2237,8 +2449,8 @@ fn collect_snapshot<T: alacritty_terminal::event::EventListener>(term: &Term<T>)
     // padding, so leave the final decision to the per-cell paint pass there.
     let trim = selection.is_none() && colors[NamedColor::Background as usize].is_none();
     let offset = display_offset.min(i32::MAX as usize) as i32;
-    let mut cells = Vec::with_capacity(term.screen_lines());
-    for row in 0..term.screen_lines() {
+    let mut cells = Vec::with_capacity(rows.len());
+    for row in rows {
         let line = Line(row as i32 - offset);
         let columns = &term.grid()[line][..];
         let width = if trim {
@@ -2297,49 +2509,43 @@ fn collect_snapshot<T: alacritty_terminal::event::EventListener>(term: &Term<T>)
     }
 }
 
-/// 可视区一行的文本与它在 snapshot_text 中的起始字节偏移。
-#[derive(Debug, Clone)]
-struct SnapshotRow {
-    start: usize,
-    text: String,
-}
-
-/// 把可视区 snapshot 拼成多行文本（行间以 `\n` 连接、行尾空白裁剪），
-/// 并返回每行的文本与起始偏移，供鼠标命中测试换算。
-fn snapshot_to_text(
-    snapshot: &RenderSnapshot,
-) -> (String, std::collections::BTreeMap<i32, SnapshotRow>) {
-    // display_iter is ordered. Group once per row, avoiding a tree lookup
-    // per column and a second allocation for every visible line.
-    let mut text = String::with_capacity(snapshot.cells.len());
-    let mut row_map = std::collections::BTreeMap::new();
-    for cells in snapshot.cells.chunk_by(|a, b| a.0 == b.0) {
-        let mut line = String::with_capacity(cells.len());
-        let mut next_column = 0;
-        for (_, column, cell) in cells {
-            if *column < next_column {
-                continue;
-            }
-            if *column > next_column {
-                line.extend(std::iter::repeat_n(' ', *column - next_column));
-            }
-            next_column = *column + 1;
-            if !cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                cell.push_text(&mut line);
-            }
-        }
-        line.truncate(line.trim_end().len());
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        let start = text.len();
-        text.push_str(&line);
-        row_map.insert(cells[0].0, SnapshotRow { start, text: line });
+/// Only HTTP(S) links are recognized. Never allocate a text copy of an
+/// ordinary row (including timestamps, drive letters and shell prompts).
+fn row_links(cells: &[(i32, usize, CellSnapshot)]) -> Vec<(std::ops::Range<usize>, String)> {
+    if !cells
+        .windows(3)
+        .any(|c| c[0].2.c == ':' && c[1].2.c == '/' && c[2].2.c == '/')
+    {
+        return Vec::new();
     }
-    (text, row_map)
+    let mut text = String::with_capacity(cells.len());
+    let mut starts = Vec::with_capacity(cells.len());
+    for (_, _, cell) in cells {
+        starts.push(text.len());
+        if !cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            cell.push_text(&mut text);
+        }
+    }
+    // A wide glyph's spacer has the same byte offset as the *next* glyph.
+    // Use the last cell at the start offset and include both halves at the end.
+    find_hyperlinks(&text)
+        .into_iter()
+        .map(|range| {
+            let first = starts
+                .partition_point(|&byte| byte <= range.start)
+                .saturating_sub(1);
+            let end = starts.partition_point(|&byte| byte < range.end);
+            let end = if end < cells.len() && cells[end].2.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                end + 1
+            } else {
+                end
+            };
+            (first..end, text[range].to_owned())
+        })
+        .collect()
 }
 
 fn terminal_buffer_tail_to_text<T>(term: &Term<T>, max_lines: usize) -> String {
@@ -2349,10 +2555,13 @@ fn terminal_buffer_tail_to_text<T>(term: &Term<T>, max_lines: usize) -> String {
     let bottom = term.bottommost_line().0;
     let requested_top = bottom.saturating_sub(max_lines.saturating_sub(1) as i32);
     let top = requested_top.max(term.topmost_line().0);
-    let mut rows = Vec::with_capacity((bottom - top + 1).max(0) as usize);
+    let mut text = String::new();
     for line_index in top..=bottom {
         let line = &term.grid()[Line(line_index)];
-        let mut text = String::new();
+        if line_index != top {
+            text.push('\n');
+        }
+        let start = text.len();
         for column in 0..term.columns() {
             let cell = &line[Column(column)];
             if cell
@@ -2366,9 +2575,9 @@ fn terminal_buffer_tail_to_text<T>(term: &Term<T>, max_lines: usize) -> String {
                 text.extend(zerowidth);
             }
         }
-        rows.push(text.trim_end().to_owned());
+        text.truncate(start + text[start..].trim_end().len());
     }
-    rows.join("\n")
+    text
 }
 
 impl Focusable for TerminalView {
@@ -2458,10 +2667,9 @@ fn paint_terminal(
     // 溢出的字形。宽字符（CJK）占两格却在自己那格就结束 run，其右半边正好被随后
     // spacer cell 的背景盖住——带背景色的行（选区、Claude Code 输入框）里中文因此只剩
     // 左半边。plan 把背景与文字分成两张表，顺序由结构保证，而不是靠循环里的时机。
-    let plan = &frame.plan;
 
     // 2) 背景层（同行连续同色已合并）
-    for quad in &plan.backgrounds {
+    for quad in frame.rows.iter().flat_map(|row| &row.plan.backgrounds) {
         let bounds = Bounds {
             origin: point(
                 origin.x + px(quad.start_col as f32 * cw),
@@ -2494,7 +2702,7 @@ fn paint_terminal(
     }
 
     // 4) 文字层
-    for run in &plan.text_runs {
+    for run in frame.rows.iter().flat_map(|row| &row.plan.text_runs) {
         paint_text_run(run, origin, lh, cw, text_style, window, cx);
     }
 
@@ -2503,6 +2711,7 @@ fn paint_terminal(
 }
 
 /// 一帧终端内容的绘制计划：背景与文字分表，由 [`paint_terminal`] 先画完全部背景再画文字。
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct TerminalPaintPlan {
     backgrounds: Vec<BackgroundQuad>,
     text_runs: Vec<PendingTextRun>,
@@ -2519,7 +2728,8 @@ struct BackgroundQuad {
 
 /// 纯函数：把快照拆成合并后的背景段与同样式文本 run（不依赖窗口，可单测）。
 fn plan_terminal_paint(
-    snapshot: &RenderSnapshot,
+    cells: &[(i32, usize, CellSnapshot)],
+    colors: &[Option<Rgb>],
     palette: &ResolvedPalette,
     default_bg: Hsla,
 ) -> TerminalPaintPlan {
@@ -2530,18 +2740,17 @@ fn plan_terminal_paint(
     let mut run_style: Option<CellTextStyle> = None;
     let mut run_start_col: usize = 0;
     let mut run_next_col: usize = 0;
-    let mut cur_row: i32 = snapshot.cells.first().map_or(0, |first| first.0);
+    let mut cur_row: i32 = cells.first().map_or(0, |first| first.0);
 
     // Resolve the common case of adjacent cells sharing SGR colours once.
     // Do not cache selection, inversion or dimming: those are per-cell.
     let mut previous_colors = None;
     // Skip only a row's unstyled padding. Keep the original column for
     // every interior space, combining mark, selected or decorated cell.
-    let trim_padding = snapshot
-        .colors
+    let trim_padding = colors
         .get(NamedColor::Background as usize)
         .is_none_or(Option::is_none);
-    let rows = snapshot.cells.chunk_by(|a, b| a.0 == b.0);
+    let rows = cells.chunk_by(|a, b| a.0 == b.0);
     for (row, col, cell) in rows.flat_map(|mut row| {
         if trim_padding {
             while let Some((_, _, last)) = row.last() {
@@ -2573,8 +2782,8 @@ fn plan_terminal_paint(
             Some((bg, fg, resolved)) if bg == cell.bg && fg == cell.fg => resolved,
             _ => {
                 let pair = (
-                    resolve_color(cell.bg, palette, &snapshot.colors),
-                    resolve_color(cell.fg, palette, &snapshot.colors),
+                    resolve_color(cell.bg, palette, colors),
+                    resolve_color(cell.fg, palette, colors),
                 );
                 previous_colors = Some((cell.bg, cell.fg, pair));
                 pair
@@ -2624,7 +2833,7 @@ fn plan_terminal_paint(
                 thickness: px(1.0),
                 color: Some(
                     cell.underline_color
-                        .map(|color| resolve_color(color, palette, &snapshot.colors))
+                        .map(|color| resolve_color(color, palette, colors))
                         .unwrap_or(cell_fg),
                 ),
                 wavy: cell.flags.contains(Flags::UNDERCURL),
@@ -2698,6 +2907,7 @@ fn plan_terminal_paint(
     }
 }
 /// 已合并、待绘制的一段同样式文本。
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PendingTextRun {
     text: SharedString,
     style: CellTextStyle,
@@ -3898,6 +4108,114 @@ mod protocol_tests {
     }
 
     #[test]
+    fn local_output_is_read_on_demand_and_does_not_retain_scrollback() {
+        let grid = Arc::new(FairMutex::new(Term::new(
+            TermConfig::default(),
+            &TermSize {
+                columns: 24,
+                screen_lines: 2,
+            },
+            TerminalEventProxy::disconnected(),
+        )));
+        let source = TerminalOutputSource(Arc::downgrade(&grid));
+        let mut parser = TerminalParser::default();
+        parser.advance_shared(&grid, b"one\r\n");
+        assert_eq!(source.read().as_deref(), Some("one\n"));
+        parser.advance_shared(&grid, "中文e\u{301}".as_bytes());
+        assert_eq!(source.read().as_deref(), Some("one\n中文e\u{301}"));
+        drop(grid);
+        assert!(source.read().is_none());
+    }
+
+    #[test]
+    fn single_line_echo_reuses_clean_rows_and_replaces_links() {
+        let palette = default_theme().palette().clone();
+        let grid = FairMutex::new(parsed_term("https://top\r\nhttps://bottom", 80, 24));
+        let first = terminal_frame_for_grid(&grid, &palette, 1, None);
+        let mut parser = VteProcessor::<StdSyncHandler>::default();
+        parser.advance(&mut *grid.lock(), b"\r\x1b[K12:34:56");
+        let second = terminal_frame_for_grid(&grid, &palette, 2, Some(&first));
+        for (row, (old, new)) in first.rows.iter().zip(&second.rows).enumerate() {
+            assert_eq!(Rc::ptr_eq(old, new), row != 1);
+        }
+        assert_eq!(second.rows[0].link_at(1).as_deref(), Some("https://top"));
+        assert_eq!(first.rows[1].link_at(1).as_deref(), Some("https://bottom"));
+        assert!(second.rows[1].link_at(1).is_none());
+    }
+
+    #[test]
+    fn incremental_frames_match_full_refresh_after_terminal_sequences() {
+        let palette = default_theme().palette().clone();
+        let grid = FairMutex::new(parsed_term("start", 18, 5));
+        let mut parser = VteProcessor::<StdSyncHandler>::default();
+        let mut frame = terminal_frame_for_grid(&grid, &palette, 0, None);
+        for (i, input) in [
+            "e\u{301} 中\r\nhttps://a.cn",
+            "\x1b[1;2H\x1b[43m文字\x1b[m",
+            "\r\n12345678901234567中文",
+            "\x1b[2;4H\x1b[K",
+            "\x1b[3;1Hxy",
+            "\x1b[4;2H\x1b[4m  \x1b[m",
+            "\x1b[2;3H\x1b[L",
+            "\x1b[M",
+            "\x1b[?1049h\x1b[H\x1b[2Jalternate",
+            "\x1b[?1049l",
+            "\x1b[?25l",
+            "\x1b]11;rgb:11/22/33\x07",
+            "\x1b]111\x07",
+            "\x1b[?25h\x1b[5;1H",
+            "last\r\nscroll\r\nagain",
+            "\x1b[2J\x1b[H",
+        ]
+        .iter()
+        .enumerate()
+        {
+            parser.advance(&mut *grid.lock(), input.as_bytes());
+            let sequence = i as u64 + 1;
+            frame = terminal_frame_for_grid(&grid, &palette, sequence, Some(&frame));
+            let full = terminal_frame_for_grid(&grid, &palette, sequence, None);
+            assert_eq!(frame.rows, full.rows, "{input:?}");
+            assert_eq!(frame.cursor, full.cursor, "{input:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "local CPU benchmark, run with optimized termior-ui and --nocapture"]
+    fn benchmark_single_row_frame_preparation() {
+        let palette = default_theme().palette().clone();
+        let text = (0..60)
+            .map(|i| {
+                format!(
+                    "\x1b[32m12:34:56 [{i:02}]\x1b[m {} 中文",
+                    "abcdef".repeat(24)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let grid = FairMutex::new(parsed_term(&text, 180, 60));
+        let mut parser = VteProcessor::<StdSyncHandler>::default();
+        let mut frame = terminal_frame_for_grid(&grid, &palette, 0, None);
+        for round in 0..6 {
+            for incremental in [round % 2 == 0, round % 2 != 0] {
+                let start = std::time::Instant::now();
+                for i in 1..=500 {
+                    parser.advance(&mut *grid.lock(), if i % 2 == 0 { b"\rx" } else { b"\ry" });
+                    frame = std::hint::black_box(terminal_frame_for_grid(
+                        &grid,
+                        &palette,
+                        i,
+                        incremental.then_some(&frame),
+                    ));
+                }
+                eprintln!(
+                    "round={round} incremental={incremental} us_per_frame={:.3}",
+                    start.elapsed().as_secs_f64() * 2_000.
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sgr_mouse_reports_are_one_based_and_preserve_release() {
         let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
         let point = TerminalPoint::new(Line(2), Column(4));
@@ -4010,7 +4328,12 @@ mod protocol_tests {
             .cells
             .iter()
             .any(|(_, _, cell)| cell.flags.contains(Flags::INVERSE)));
-        let text = snapshot_to_text(&snapshot).0;
+        let mut text = String::new();
+        for (_, _, cell) in &snapshot.cells {
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                cell.push_text(&mut text);
+            }
+        }
         assert!(text.starts_with("中e\u{301}IUR"), "snapshot text: {text:?}");
     }
 
@@ -4019,7 +4342,7 @@ mod protocol_tests {
         let snapshot = collect_snapshot(&term);
         let palette = termior_theme::builtin_themes()[0].palette().clone();
         let default_bg = theme_color_to_hsla(palette.background);
-        plan_terminal_paint(&snapshot, &palette, default_bg)
+        plan_terminal_paint(&snapshot.cells, &snapshot.colors, &palette, default_bg)
     }
 
     /// 回归：带背景色的行里 CJK 只剩左半边（Claude Code 输入框、选区）。宽字符和
@@ -4104,9 +4427,8 @@ mod protocol_tests {
         let term = parsed_term("a  中e\u{301}\r\n\r\nhttps://x\x1b[4m  \x1b[0m", 160, 48);
         let snapshot = collect_snapshot(&term);
         assert_eq!(snapshot.cells.len(), 6 + 1 + 11 + 45);
-        assert!(snapshot_to_text(&snapshot)
-            .0
-            .starts_with("a  中e\u{301}\n\nhttps://x"));
+        let row = snapshot.cells.chunk_by(|a, b| a.0 == b.0).nth(2).unwrap();
+        assert_eq!(row_links(row), vec![(0..9, "https://x".to_owned())]);
         let (_, col, cell) = snapshot.cells.iter().rev().find(|c| c.0 == 2).unwrap();
         assert_eq!(*col, 10);
         assert!(cell.flags.contains(Flags::UNDERLINE));
@@ -4123,7 +4445,7 @@ mod protocol_tests {
         assert!(snap.cells[8].2.selected);
         let palette = termior_theme::builtin_themes()[0].palette().clone();
         let bg = theme_color_to_hsla(palette.background);
-        let plan = plan_terminal_paint(&snap, &palette, bg);
+        let plan = plan_terminal_paint(&snap.cells, &snap.colors, &palette, bg);
         let spans: Vec<_> = plan
             .backgrounds
             .iter()
@@ -4134,7 +4456,7 @@ mod protocol_tests {
             && run.style.underline.is_some()
             && run.text.as_ref() == "  "));
         snap.colors[NamedColor::Background as usize] = Some(Rgb { r: 1, g: 2, b: 3 });
-        let plan = plan_terminal_paint(&snap, &palette, bg);
+        let plan = plan_terminal_paint(&snap.cells, &snap.colors, &palette, bg);
         assert!(plan
             .backgrounds
             .iter()
@@ -4165,25 +4487,25 @@ mod protocol_tests {
             .cells
             .iter()
             .all(|(row, _, _)| (0..2).contains(row)));
-        assert!(snapshot_to_text(&snapshot).0.starts_with("one\ntwo"));
+        let rows: Vec<String> = snapshot
+            .cells
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|row| row.iter().map(|(_, _, cell)| cell.c).collect())
+            .collect();
+        assert_eq!(rows, ["one", "two"]);
     }
 
     #[test]
-    fn snapshot_rows_map_viewport_rows_to_byte_offsets() {
-        let term = parsed_term("see https://example.com/x now\r\nplain", 40, 3);
-        let snapshot = collect_snapshot(&term);
-        let (text, rows) = snapshot_to_text(&snapshot);
-
-        let row0 = &rows[&0];
-        assert_eq!(row0.text, "see https://example.com/x now");
-        assert_eq!(row0.start, 0);
-        // 列 4 恰好是 URL 起始；换算出的字节偏移应落在 URL 上。
-        let byte = row0.start + row0.text.chars().take(4).collect::<String>().len();
-        assert!(&text[byte..].starts_with("https://example.com/x"));
-
-        let row1 = &rows[&1];
-        assert_eq!(row1.text, "plain");
-        assert_eq!(row1.start, "see https://example.com/x now".len() + 1);
+    fn links_use_grid_columns_after_wide_and_combining_glyphs() {
+        let term = parsed_term("中e\u{301} https://x中 a http://b!", 40, 2);
+        let snapshot = collect_snapshot_rows(&term, std::iter::once(0));
+        assert_eq!(
+            row_links(&snapshot.cells),
+            vec![
+                (4..15, "https://x中".to_owned()),
+                (18..27, "http://b!".to_owned())
+            ]
+        );
     }
 
     #[test]
@@ -4277,13 +4599,14 @@ mod find_bar_tests {
                     let mut parser = TerminalParser::default();
                     parser.advance_shared(&view.term, b"\x1b[2J\x1b[Hhttps://example.com/");
                     view.cached_frame = None;
-                    view.terminal_frame();
-                    assert_eq!(view.link_spans.len(), 1);
+                    assert_eq!(view.terminal_frame().rows[0].links.len(), 1);
                     parser.advance_shared(&view.term, b"\x1b[2J\x1b[Hplain text");
                     view.cached_frame = None;
-                    view.terminal_frame();
-                    assert!(view.link_spans.is_empty());
-                    assert!(view.snapshot_rows.is_empty());
+                    assert!(view
+                        .terminal_frame()
+                        .rows
+                        .iter()
+                        .all(|row| row.links.is_empty()));
                     view.open_search_for_ui_shot("plain", cx);
                     view.terminal_frame();
                     assert!(view.search_overlay.visible);
@@ -4445,6 +4768,17 @@ mod echo_tests {
         assert!(!interactive_echo(Duration::from_millis(10), 0));
         assert!(!interactive_echo(Duration::from_millis(10), 4097));
         assert!(!interactive_echo(Duration::from_millis(251), 4));
+    }
+
+    #[test]
+    fn split_response_gets_an_extra_paint_only_for_a_short_cursor_hide() {
+        assert!(split_echo(b"\x1b[?25l"));
+        assert!(split_echo(b"\x1b[m\x1b[?25l"));
+        assert!(split_echo(b"\x1b[?25l\x1b[D"));
+        assert!(!split_echo(b""));
+        assert!(!split_echo(b"x"));
+        assert!(!split_echo(b"\x1b[?25lx\x1b[?25h"));
+        assert!(!split_echo(b"\x1b[?25l012345678901234567890123456789"));
     }
 
     #[test]

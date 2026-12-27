@@ -525,7 +525,7 @@ impl WorkspaceView {
                         workspace.explorer_tree.clear_selection();
                         workspace.command_message =
                             Some(tf!("ws.deleted", "path" => path.display()).to_string());
-                        workspace.refresh_workspace_data(cx);
+                        workspace.refresh_local_paths(WorkspaceChanges::structural([path]), cx);
                     }
                     Err(error) => {
                         workspace.command_message =

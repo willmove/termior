@@ -503,7 +503,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.sidebar_panel = SidebarPanel::SourceControl;
-        self.refresh_workspace_data(cx);
+        self.refresh_vcs_data(cx);
         let resource = format!("worktree-review:{}", request.worktree_path.display());
         if let Some(id) = self
             .model

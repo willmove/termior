@@ -231,7 +231,6 @@ struct FakeEntry {
     session: CommandSession,
     chunks: VecDeque<OutputChunk>,
     retained_bytes: usize,
-    inputs: Vec<Vec<u8>>,
 }
 
 pub struct FakeTerminalService {
@@ -294,7 +293,6 @@ impl FakeTerminalService {
                 session,
                 chunks: VecDeque::new(),
                 retained_bytes: 0,
-                inputs: Vec::new(),
             },
         );
         Ok(id)
@@ -541,22 +539,24 @@ impl TerminalService for FakeTerminalService {
         &self,
         id: &CommandSessionId,
         controller: &Controller,
-        bytes: &[u8],
+        _bytes: &[u8],
     ) -> Result<(), TerminalServiceError> {
-        if !self.capabilities(id)?.stdin {
+        // LocalTerminalService owns the actual PTY write. Validate both
+        // conditions under one lock, without cloning the session or keeping
+        // an unbounded copy of every key, paste and password in memory.
+        let entries = self.entries.lock().map_err(|_| lock_error())?;
+        let entry = entries
+            .get(id)
+            .ok_or_else(|| TerminalServiceError::NotFound(id.clone()))?;
+        if !entry.session.capabilities.stdin {
             return Err(TerminalServiceError::Unsupported("stdin"));
         }
-        let mut entries = self.entries.lock().map_err(|_| lock_error())?;
-        let entry = entries
-            .get_mut(id)
-            .ok_or_else(|| TerminalServiceError::NotFound(id.clone()))?;
         if &entry.session.controller != controller {
             return Err(TerminalServiceError::ControllerMismatch {
                 expected: entry.session.controller.clone(),
                 actual: controller.clone(),
             });
         }
-        entry.inputs.push(bytes.to_vec());
         Ok(())
     }
 

@@ -8,6 +8,9 @@
 // 视图层已实现于 `termior-ui` crate（spec §5.2）；入口只保留进程装配、
 // smoke/NFR 探针与崩溃日志。
 
+#[cfg(windows)]
+mod windows_fonts;
+
 use gpui::{
     px, size, App, AppContext, Bounds, Entity, KeyBinding, Window, WindowAppearance, WindowBounds,
 };
@@ -82,6 +85,8 @@ fn request_interactive_paint(window: &Window, cx: &mut App) {
 
 fn main() {
     let process_start = std::time::Instant::now();
+    #[cfg(windows)]
+    termior_ui::monospace_font::set_system_font_lookup(windows_fonts::installed);
     if std::env::var_os("TERMIOR_SSH_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let prefer_software = workspace_view::load_settings().0.prefer_software_rendering;
         termior_ui::gpu::prepare(prefer_software);
@@ -102,6 +107,10 @@ fn main() {
             });
     }
     let _ = env_logger::try_init();
+    #[cfg(windows)]
+    if std::env::var_os("ZED_HEADLESS").is_none() {
+        gpui_renderer_d3d11::D3D11Session::prewarm();
+    }
     let smoke_test = std::env::var_os("TERMIOR_SMOKE_TEST").is_some();
     let nfr_measure = std::env::var_os("TERMIOR_NFR_MEASURE").is_some();
     // NFR-01 分阶段计时：从 main 入口起算（不含进程加载/动态链接，那部分由
@@ -123,6 +132,10 @@ fn main() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|samples| *samples > 0);
+    #[cfg(windows)]
+    if nfr_measure && nfr_echo_samples.is_some() {
+        gpui_renderer_d3d11::D3D11Session::set_frame_probe(termior_ui::nfr::echo_frame_complete);
+    }
     let shell_picker_smoke = std::env::var_os("TERMIOR_SHELL_PICKER_SMOKE").is_some();
     let idle_redraw_probe_secs = std::env::var("TERMIOR_IDLE_REDRAW_PROBE")
         .ok()
@@ -160,7 +173,9 @@ fn main() {
     let prepared = {
         let prepare = move || {
             let (file, startup) = load_workspace();
-            (file, startup.begin())
+            let startup = startup.begin();
+            phase("profile_ready");
+            (file, startup)
         };
         let worker = std::thread::Builder::new()
             .name("termior-profile".into())
@@ -181,6 +196,7 @@ fn main() {
     };
     phase("platform_start");
     termior_ui::gpu::run_desktop(move |cx: &mut App| {
+        phase("platform_connected");
         let (file, (startup, hand_off_terminal)) = prepared();
         phase("event_loop");
         hand_off_terminal();

@@ -28,16 +28,9 @@ impl ComposerView {
             base_system_prompt: String::new(),
             full_tools: None,
             data_dir: None,
-            terminal_context: Arc::new(LiveTerminalContext {
-                snapshot: Mutex::new(TerminalContext {
-                    cwd: String::new(),
-                    recent_output: String::new(),
-                    captured_at_unix_ms: 0,
-                    command_reference: None,
-                }),
-            }),
+            terminal_context: Arc::default(),
             workspace_root: PathBuf::new(),
-            workspace_paths: Vec::new(),
+            workspace_index: None,
             path_suggestions: Vec::new(),
             selected_path_suggestion: 0,
             slash_suggestions: Vec::new(),

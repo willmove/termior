@@ -33,11 +33,58 @@ pub struct D3D11Session {
     invalidate_devices: Arc<AtomicBool>,
 }
 
+// Only the first session on the initiating UI thread may consume this
+// result. No global device pool, and recovery always gets a fresh device.
+thread_local! {
+    static FRAME_PROBE: std::cell::Cell<Option<fn(bool)>> = const { std::cell::Cell::new(None) };
+    static STARTUP_DEVICE: std::cell::Cell<Option<std::thread::JoinHandle<Result<DirectXDevices>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl D3D11Session {
+    /// Opt-in diagnostics for single-window runs. Called on the UI thread
+    /// after draw, with true only for a successfully submitted frame.
+    pub fn set_frame_probe(callback: fn(bool)) {
+        FRAME_PROBE.set(Some(callback));
+    }
+
+    /// Overlap DXGI adapter selection and device creation with platform
+    /// initialization. Never touch the HWND, swap chain or immediate context
+    /// on this worker. Joining transfers sole ownership to the UI thread.
+    pub fn prewarm() {
+        if std::env::var_os("TERMIOR_D3D11_SYNC_START").is_some_and(|v| v == "1") {
+            return;
+        }
+        STARTUP_DEVICE.with(|slot| {
+            let worker = slot.take().or_else(|| {
+                std::thread::Builder::new()
+                    .name("termior-d3d11".into())
+                    .spawn(DirectXDevices::new)
+                    .ok()
+            });
+            slot.set(worker);
+        });
+    }
+
+    fn initial_devices() -> Result<DirectXDevices> {
+        let wait = std::time::Instant::now();
+        if let Some(worker) = STARTUP_DEVICE.take() {
+            match worker.join() {
+                Ok(Ok(devices)) => {
+                    log::info!("D3D11 device ready after {:?} wait", wait.elapsed());
+                    return Ok(devices);
+                }
+                Ok(Err(e)) => log::warn!("D3D11 prewarm failed ({e:#}), retrying on UI thread"),
+                Err(_) => log::warn!("D3D11 worker stopped, retrying on UI thread"),
+            }
+        }
+        DirectXDevices::new()
+    }
+
     /// Creates the device set shared by the windows of a platform instance.
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices: Self::initial_devices().context("Creating DirectX devices")?,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })

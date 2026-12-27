@@ -76,6 +76,17 @@ pub fn conflicts(paths: &[PathBuf], dir: &Path) -> bool {
 }
 
 impl Transfer {
+    /// Move endpoints and copy destinations change both on paste and undo.
+    pub fn changes(&self) -> crate::WorkspaceChanges {
+        crate::WorkspaceChanges::structural(
+            self.moved
+                .iter()
+                .flat_map(|(from, to)| [from, to])
+                .chain(self.copies.iter().map(|(path, _)| path))
+                .cloned(),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.moved.is_empty() && self.copies.is_empty()
     }

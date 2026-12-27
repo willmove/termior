@@ -76,10 +76,11 @@ pub struct FileOutline {
 impl SyntaxLanguage {
     /// Whether [`OutlineExtractor`] has a definition table for this language.
     pub fn has_outline(self) -> bool {
-        !matches!(
-            self,
-            Self::Html | Self::Css | Self::Json | Self::Markdown | Self::PlainText
-        )
+        self.has_grammar()
+            && !matches!(
+                self,
+                Self::Html | Self::Css | Self::Json | Self::Markdown | Self::PlainText
+            )
     }
 }
 
@@ -521,14 +522,18 @@ mod tests {
     }
 
     #[test]
-    fn javascript_and_typescript_definitions() {
+    fn javascript_definitions() {
         let js = "export function render(view) { return draw(view); }\nclass Panel { open() {} }\nconst onClick = (event) => handle(event);\n";
         let names_js = names(&outline(SyntaxLanguage::JavaScript, js));
         assert!(has(&names_js, "render", SymbolKind::Function));
         assert!(has(&names_js, "Panel", SymbolKind::Class));
         assert!(has(&names_js, "open", SymbolKind::Method));
         assert!(has(&names_js, "onClick", SymbolKind::Function));
+    }
 
+    #[cfg(feature = "full-grammars")]
+    #[test]
+    fn typescript_definitions() {
         let ts = "interface Shape { area(): number }\ntype Id = string;\nenum Color { Red }\nexport abstract class Base { abstract run(): void }\n";
         let outline_ts = outline(SyntaxLanguage::TypeScript, ts);
         let names_ts = names(&outline_ts);
@@ -544,6 +549,7 @@ mod tests {
         assert_eq!(names(&tsx), vec![("App".to_owned(), SymbolKind::Function)]);
     }
 
+    #[cfg(feature = "full-grammars")]
     #[test]
     fn go_c_cpp_and_java_definitions() {
         let go = "package main\ntype Server struct { addr string }\ntype Handler interface { Serve() }\nfunc (s *Server) Start() error { return listen(s.addr) }\nfunc listen(a string) error { return nil }\nconst Port = 80\n";

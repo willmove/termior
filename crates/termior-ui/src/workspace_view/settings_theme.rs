@@ -224,6 +224,7 @@ impl WorkspaceView {
         // 测试二进制跳过，与 `WorkspaceView::new` 的门控保持一致。
         #[cfg(not(test))]
         termior_i18n::init(settings.language.as_deref());
+        let dotfiles_changed = self.settings.show_dotfiles != settings.show_dotfiles;
         self.settings = settings;
         if let Some(library) = self.data_dir.as_ref().and_then(|dir| {
             termior_store::DataFiles::new(dir)
@@ -237,7 +238,9 @@ impl WorkspaceView {
             .set_enabled(self.settings.agent_notifications);
         self.sync_theme_index();
         self.recompute_palette(cx);
-        self.schedule_explorer_scan(self.explorer_requested_root.clone(), cx);
+        if dotfiles_changed {
+            self.schedule_explorer_scan(self.explorer_requested_root.clone(), cx);
+        }
         let (completer, completion_enabled) = self.completion_config();
         for tab in &self.tabs {
             for pane in tab.panes.values() {

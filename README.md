@@ -158,6 +158,10 @@ cargo run -p termior
 
 The [release workflow](.github/workflows/release.yml) builds both architectures natively on each OS. Linux links on Ubuntu 20.04 and checks the glibc 2.31 baseline. Release checks cover program size (60 MiB), packaged downloads (100 MiB each), notices, sources and checksums. See the [release process](docs/process/release-process.md) for packaging and optional macOS signing.
 
+Use `cargo build --release --locked -p termior` for the full app. On Windows the D3D11 renderer uses two swap buffers. Recognized software, remote and virtual adapters also redraw only changed regions when possible. If a driver shows stale pixels, launch with `TERMIOR_D3D11_MODE=full` to force full frames or `TERMIOR_D3D11_MODE=depth` to restore three buffers and full frames. See the [performance report](docs/process/termior-full-performance-2026-12-27.md) for measurements and diagnostics.
+
+For a smaller terminal-focused build, use `cargo build --release --locked -p termior --no-default-features`. Build this package on its own because other workspace members can enable `full-grammars` again. The default build keeps every parser. Lite includes Rust, Python, JavaScript and JSON. TypeScript/TSX, Go, C, C++, Java, HTML, CSS and Markdown remain editable as plain text without grammar-based highlighting, folding or symbol extraction. Markdown preview, SSH/SFTP, Git, AI and all UI languages remain available.
+
 Release size comes mainly from GPUI Kit components, the GPUI native rendering stack, the terminal/VTE layer, per-language tree-sitter grammars, and TLS, keychain, and provider clients. Web preview hands off to the system browser instead of embedding a WebView (ADR 0002), which keeps the dependency surface identical across platforms; PNG decoding and tree-sitter languages use explicit minimal features, so new UI, preview, or grammar capabilities must be evaluated against the CI dependency-tree and size reports.
 
 Provider endpoints, models, and enablement live in `Termior-settings.json`; API keys are written to the OS keychain through the settings window only, and are never serialized into settings or session files.
@@ -345,6 +349,10 @@ cargo run -p termior
 #### 发布
 
 [发布工作流](.github/workflows/release.yml)在三个系统上分别原生构建两种架构。Linux 在 Ubuntu 20.04 中链接并检查 glibc 2.31 基线。程序大小上限为 60 MiB，每个应用下载包上限为 100 MiB。许可清单、对应源码、校验和及 macOS 可选签名详见[发布流程](docs/process/release-process.md)。
+
+完整版运行 `cargo build --release --locked -p termior`。Windows 的 D3D11 渲染器默认使用双缓冲，在识别出的软件、远程和虚拟显卡上按需重绘变化区域。若特定驱动出现残影，启动前设置 `TERMIOR_D3D11_MODE=full` 可强制整帧重绘，`TERMIOR_D3D11_MODE=depth` 可恢复三缓冲和整帧重绘。实测与验证方式见[完整版性能报告](docs/process/termior-full-performance-2026-12-27.md)。
+
+轻量版请单独运行 `cargo build --release --locked -p termior --no-default-features`。一起编译其他工作区成员可能会重新启用 `full-grammars`。默认构建保留全部解析器。轻量版保留 Rust、Python、JavaScript 和 JSON 的语法解析。TypeScript/TSX、Go、C、C++、Java、HTML、CSS、Markdown 仍可按纯文本编辑，缺少基于语法树的高亮、折叠和符号提取。Markdown 预览、SSH/SFTP、Git、AI 和全部界面语言均保留。
 
 Release 体积主要来自 GPUI Kit 组件、GPUI 原生渲染栈、终端/VTE、按语言引入的 tree-sitter grammar，以及 TLS、钥匙串和 Provider 客户端。Web 预览统一交系统浏览器打开、不内嵌 WebView（ADR 0002），三平台依赖面一致；PNG 解码和 tree-sitter 语言均采用显式最小 feature，新增 UI、预览或语法能力时须结合 CI 的依赖树和体积报告评估增量。
 

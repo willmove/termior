@@ -49,10 +49,9 @@ pub fn normalize_preview_url(input: &str) -> Result<String, PreviewUrlError> {
     Ok(url.into())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LocalhostDetector {
-    regex: Regex,
-    tail: String,
+    tail: Vec<u8>,
     seen: HashSet<String>,
 }
 
@@ -63,39 +62,63 @@ fn localhost_regex() -> Regex {
         .expect("static preview regex")
 }
 
-impl Default for LocalhostDetector {
-    fn default() -> Self {
-        Self {
-            regex: localhost_regex(),
-            tail: String::new(),
-            seen: HashSet::new(),
+/// Only an incomplete URL or a prefix of "http" can continue in the next
+/// read. Most PTY packets need no UTF-8 conversion, allocation or regex.
+fn partial_scheme(bytes: &[u8]) -> &[u8] {
+    for n in (1..=3).rev() {
+        if bytes.ends_with(&b"http"[..n]) {
+            return &bytes[bytes.len() - n..];
         }
     }
+    &[]
 }
 
 impl LocalhostDetector {
-    /// Feed the raw PTY output stream. Keeping a small tail handles URLs split across reads without
-    /// consulting the terminal grid, so redrawing TUIs do not retrigger detections.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Url> {
-        self.tail.push_str(&String::from_utf8_lossy(bytes));
-        if self.tail.len() > 8192 {
-            let split = self.tail.len() - 8192;
-            let boundary = (split..=self.tail.len())
-                .find(|index| self.tail.is_char_boundary(*index))
-                .unwrap_or(self.tail.len());
-            self.tail.drain(..boundary);
-        }
+        use memchr::memmem::Finder;
+        use std::sync::LazyLock;
+        static SCHEME: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"http"));
+        static LOCALHOST: LazyLock<Regex> = LazyLock::new(localhost_regex);
+        const MAX_TAIL: usize = 8192;
+
         let mut found = Vec::new();
-        for matched in self.regex.find_iter(&self.tail) {
-            let candidate = matched
-                .as_str()
-                .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
-            if self.seen.insert(candidate.to_owned()) {
-                if let Ok(url) = Url::parse(candidate) {
-                    found.push(url);
+        if self.tail.is_empty() {
+            let Some(start) = SCHEME.find(bytes) else {
+                self.tail.extend_from_slice(partial_scheme(bytes));
+                return found;
+            };
+            self.tail.extend_from_slice(&bytes[start..]);
+        } else {
+            self.tail.extend_from_slice(bytes);
+        }
+
+        // Check the whole packet before trimming. A URL at the boundary of
+        // two full 8 KiB reads would otherwise disappear before matching.
+        if SCHEME.find(&self.tail).is_some() {
+            let text = String::from_utf8_lossy(&self.tail);
+            for matched in LOCALHOST.find_iter(&text) {
+                let candidate = matched
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+                if !self.seen.contains(candidate) {
+                    if let Ok(url) = Url::parse(candidate) {
+                        self.seen.insert(candidate.to_owned());
+                        found.push(url);
+                    }
                 }
             }
         }
+        let start = self
+            .tail
+            .iter()
+            .rposition(|b| b.is_ascii_whitespace() || matches!(*b, b'<' | b'>' | b'"' | b'\''))
+            .map_or(0, |i| i + 1)
+            .max(self.tail.len().saturating_sub(MAX_TAIL));
+        let rest = &self.tail[start..];
+        let keep = SCHEME
+            .find(rest)
+            .map_or_else(|| partial_scheme(rest).len(), |i| rest.len() - i);
+        self.tail.drain(..self.tail.len() - keep);
         found
     }
 
@@ -163,6 +186,27 @@ mod tests {
         let urls = detector.feed(b"host:5173/app\n");
         assert_eq!(urls[0].as_str(), "http://localhost:5173/app");
         assert!(detector.feed(b"http://localhost:5173/app\n").is_empty());
+    }
+
+    #[test]
+    fn ignores_plain_output_and_keeps_split_schemes_at_read_boundaries() {
+        let mut detector = LocalhostDetector::default();
+        for _ in 0..10 {
+            assert!(detector.feed(&[b'x'; 8192]).is_empty());
+        }
+        assert_eq!(detector.tail.capacity(), 0);
+        for split in 1..=4 {
+            detector.clear_seen();
+            let url = b"https://127.0.0.1:8080/log\n";
+            assert!(detector.feed(&url[..split]).is_empty());
+            let mut rest = url[split..].to_vec();
+            rest.resize(8192, b'x');
+            assert_eq!(
+                detector.feed(&rest)[0].as_str(),
+                "https://127.0.0.1:8080/log"
+            );
+            assert!(detector.tail.is_empty());
+        }
     }
 
     #[test]

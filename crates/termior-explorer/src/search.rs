@@ -58,19 +58,19 @@ impl ContentSearch {
             .map_err(|error| SearchError::Pattern(error.to_string()))?;
         let mut count = 0usize;
         let mut keep_going = true;
+        let mut searcher = SearcherBuilder::new()
+            .line_number(true)
+            .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+            .build();
         for path in paths {
             if !keep_going {
                 break;
             }
-            let path = path.as_ref().to_path_buf();
-            let mut searcher = SearcherBuilder::new()
-                .line_number(true)
-                .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
-                .build();
+            let path = path.as_ref();
             let matcher_ref = &matcher;
             searcher.search_path(
                 &matcher,
-                &path,
+                path,
                 sinks::UTF8(|line_number, line: &str| {
                     use grep_matcher::Matcher;
                     let mut ranges = Vec::new();
@@ -80,7 +80,7 @@ impl ContentSearch {
                     });
                     count += 1;
                     keep_going = on_match(ContentMatch {
-                        path: path.clone(),
+                        path: path.to_owned(),
                         line_number,
                         line: line.trim_end_matches(['\r', '\n']).to_owned(),
                         match_byte_ranges: ranges,
