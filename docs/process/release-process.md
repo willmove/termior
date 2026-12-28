@@ -75,6 +75,20 @@ gh release view vX.Y.Z   # expected to return not-found for a new version
     ancestor on the runner's profile/temp tree whose traversal grant `grant_ancestors_to`
     silently skips by design — and does not reproduce on other Windows machines. Open; does not
     affect the release publication gate.
+  - Recorded at v0.4.3 (2026-12-28): CI run 52050948617 on commit 15885a0 concluded `failure`
+    with no failing job. `Desktop (macos)`, `Context latency (macos)` and `Residual (macos)` were
+    `cancelled` with an empty step list and no runner assigned; the job annotations read
+    "The job was not acquired by Runner of type hosted even after multiple attempts" and "Due to
+    capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+    All 17 other jobs — including `Core (macos-latest)` and `Agent IO (macos)` — succeeded. This
+    is GitHub-hosted macOS arm64 runner capacity, not a code failure, and it does not affect the
+    release publication gate. Rerun the cancelled jobs before tagging when the runner pool has
+    capacity; the same cancellation already occurred at v0.4.2 and passed on rerun.
+  - Recorded at v0.4.3 (2026-12-28): the Nightly run 52089951511 on the same commit failed in
+    `Ignored integration (ubuntu)` while installing the toolchain —
+    `error: failed to install component: 'rustfmt-preview-x86_64-unknown-linux-gnu', detected
+    conflict: 'bin/cargo-fmt'`. This is a rustup component conflict in the runner image, not a
+    Termior regression; Nightly is not part of the release publication gate.
 
   Historical: the v0.2.3-era `Core (ubuntu-latest)` Clippy and `Core coverage ≥ 80%` failures
   (those jobs lacked the `fontconfig` development package that `yeslogic-fontconfig-sys` locates

@@ -26,7 +26,7 @@ Wähle im [aktuellen Release](https://github.com/willmove/termior/releases/lates
 
 Prüfe den Download mit der gleichnamigen `.sha256`-Datei. Das AppImage enthält die benötigten Bibliotheken und verwendet den Grafiktreiber des Systems. Aktualisiere portable Versionen, AppImages und RPMs manuell. Prüfe vor dem Öffnen unsignierter Apps die Quelle und die Warnhinweise des Systems.
 
-**Neu in 0.4.0** · Durchsuche frühere Terminalausgaben und lass fehlgeschlagene Befehle vom Agenten korrigieren und erneut testen. Nach dem Neustart erscheinen Terminal und Editor wieder in ihren geteilten Bereichen. Bei externen Änderungen kannst du eine Kopie speichern.
+**Neu in 0.4.3** · Beendet sich eine Shell und schließt ihren Tab, übernimmt der verbleibende Bereich den Tastaturfokus; tippst du in einem zurückgescrollten Terminal, springt die Ansicht zurück auf die aktuelle Zeile. Der Dateiindex des Arbeitsbereichs wird über Dateiereignisse inkrementell aktualisiert, Software- und virtuelle GPUs zeichnen nur geänderte Bereiche neu, und es gibt einen optionalen Light-Build.
 
 ### Kernwerte
 

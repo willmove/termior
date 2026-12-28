@@ -28,7 +28,7 @@ Download the [latest release](https://github.com/willmove/termior/releases/lates
 
 Use the matching `.sha256` file to check the download. The AppImage bundles shared libraries and needs a working graphics driver. Update portable copies, AppImages and RPMs manually. For unsigned builds, review any Windows or macOS warning before opening the app.
 
-**New in 0.4.0** · Search terminal scrollback, send a failed command to the agent for review, and restore layouts with both editors and terminals. Save conflicts now give you a chance to keep both files.
+**New in 0.4.3** · A shell that exits and closes its tab now hands keyboard focus to the surviving pane, and typing in a scrolled-back terminal pulls the viewport back to the live bottom. Workspace file indexes update from file events instead of full rescans, software and virtual GPUs redraw only the changed regions, and an optional lightweight build drops most grammar tables.
 
 ### Core values
 
@@ -210,7 +210,7 @@ Termior 在单一原生窗口中组合真 PTY 终端、轻量代码编辑器、�
 
 下载同名的 `.sha256` 文件核对完整性。AppImage 内含共享库，仍需系统提供图形驱动。便携版、AppImage 和 RPM 请手动更新。打开未签名的应用前，请核实来源并阅读系统提示。
 
-**0.4.0 新功能** · 搜索终端回滚记录，把失败命令交给 Agent 修复并复测，重启后恢复终端和编辑器的混合分栏。保存时发现文件已被外部修改，可用“另存为”保留两份内容。
+**0.4.3 新功能** · shell 退出并关闭标签后，键盘焦点交给保留的窗格；在回滚历史中输入会自动回到最新底部。工作区文件索引改为按文件事件增量更新，软件与虚拟显卡只重绘变化区域，并提供可选的轻量构建。
 
 ### 核心价值
 

@@ -26,7 +26,7 @@ Elige el archivo para tu sistema y procesador en la [última versión](https://g
 
 Comprueba la descarga con el archivo `.sha256` del mismo nombre. AppImage incluye las bibliotecas compartidas y usa el controlador gráfico del sistema. Actualiza a mano las versiones portátiles, AppImage y RPM. Revisa el origen y los avisos del sistema antes de abrir una aplicación sin firmar.
 
-**Novedades de 0.4.0** · Busca en la salida anterior del terminal, pide al agente que corrija y vuelva a probar un comando fallido y recupera los paneles del terminal y del editor al reiniciar. Si el archivo cambió en disco, puedes guardar una copia.
+**Novedades de 0.4.3** · Cuando un shell termina y cierra su pestaña, el foco del teclado pasa al panel que sigue abierto, y al escribir en un terminal con historial desplazado la vista vuelve a la última línea. El índice de archivos del espacio de trabajo se actualiza a partir de eventos de archivo en lugar de exploraciones completas, las GPU por software y virtuales solo redibujan las zonas modificadas y existe una compilación ligera opcional.
 
 ### Valores fundamentales
 
