@@ -89,6 +89,22 @@ gh release view vX.Y.Z   # expected to return not-found for a new version
     `error: failed to install component: 'rustfmt-preview-x86_64-unknown-linux-gnu', detected
     conflict: 'bin/cargo-fmt'`. This is a rustup component conflict in the runner image, not a
     Termior regression; Nightly is not part of the release publication gate.
+  - Recorded at v0.4.3 (2026-12-28): Audit run 52242191651 on commit 43aba36 failed on
+    `cargo-deny (x86_64-unknown-linux-gnu)` and `cargo-deny (aarch64-unknown-linux-gnu)` with
+    [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724) (zbus: a message with an
+    unknown header field can cut a program off from D-Bus; CVSS 5.5, local, availability only).
+    The advisory was issued on 2026-12-27, after the previous green Audit run, and flags both zbus
+    lines in the lockfile. `zbus 6.6.0` was upgraded to the patched `6.9.0` (pulling in `zoter
+    0.3.0`, MIT). `zbus 5.19.0` cannot be fixed: the advisory's patched version is `>=6.9.0` only,
+    the 5.x line has no patch, and the reachable `5.19.1` is still affected. It arrives through
+    `gpui-kit =1.1.0` (`atspi-common` / `atspi-proxies`) and `keyring 4.2`
+    (`zbus-secret-service-keyring-store`), so removing it requires upstream changes. The advisory
+    is therefore recorded in `deny.toml`'s `advisories.ignore` with that reason; the entry must be
+    dropped once gpui-kit and keyring no longer depend on zbus 5.x. Termior is a desktop client,
+    not a D-Bus service, so the practical effect is that another local process can cut its D-Bus
+    connection (notifications, keychain, accessibility). The four macOS and Windows targets passed.
+    A local `cargo deny` check could not verify this in the maintainer's sandbox; the Audit
+    workflow is the verification of record.
 
   Historical: the v0.2.3-era `Core (ubuntu-latest)` Clippy and `Core coverage ≥ 80%` failures
   (those jobs lacked the `fontconfig` development package that `yeslogic-fontconfig-sys` locates

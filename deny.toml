@@ -12,7 +12,17 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # 已废弃/无维护 crate：仅在 workspace 直接依赖里 warn（不阻断 CI，避免 transitive 误伤）。
 unmaintained = "workspace"
 # 显式忽略的 advisory id（留空；发现无法立即修的告警时在此记录并写明原因）。
-ignore = []
+ignore = [
+    # RUSTSEC-2026-0724（zbus：未知 header 字段可切断程序与 D-Bus 的连接，CVSS 5.5，本地、仅可用性）。
+    # 2026-12-27 披露，仅影响两个 Linux 目标。锁文件中同时存在两条 zbus 主版本线：
+    #   - zbus 6.6.0 → 已升级到 6.9.0（修复版本），本条对其不再适用；
+    #   - zbus 5.19.0 无法修复：advisory 的 patched 仅为 >=6.9.0，5.x 线没有补丁，可升到的
+    #     5.19.1 仍在受影响范围内。它由 gpui-kit =1.1.0（atspi-common / atspi-proxies）与
+    #     keyring 4.2（zbus-secret-service-keyring-store）间接引入，升级需上游先移除 5.x 依赖。
+    # Termior 是桌面客户端而非 D-Bus 服务，实际影响是本机其他进程可切断其 D-Bus 连接
+    # （通知、钥匙串、无障碍失效）。移除条件：gpui-kit 与 keyring 不再依赖 zbus 5.x。
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 无法修复：patched 仅为 >=6.9.0，5.x 线无补丁；由 gpui-kit =1.1.0 与 keyring 4.2 间接引入，需上游移除 5.x 依赖" },
+]
 
 # ─────────────────────────────  licenses  ─────────────────────────────
 [licenses]
