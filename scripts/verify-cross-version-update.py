@@ -24,8 +24,17 @@ def asset_name(version, platform, arch):
 
 def download(url, dest):
     request = urllib.request.Request(url, headers={"User-Agent": "Termior-update-verification"})
-    with urllib.request.urlopen(request, timeout=300) as response, dest.open("wb") as out:
-        shutil.copyfileobj(response, out)
+    print(f"downloading {url}", flush=True)
+    with urllib.request.urlopen(request, timeout=120) as response, dest.open("wb") as out:
+        total = 0
+        while True:
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            total += len(chunk)
+            if total % (8 * 1024 * 1024) < 256 * 1024:
+                print(f"  {dest.name}: {total} bytes", flush=True)
 
 
 def verify_sha256(path, sidecar):
@@ -68,6 +77,7 @@ def main():
             download(f"{base}/{tag}/{name}", archive)
             download(f"{base}/{tag}/{name}.sha256", sidecar)
             verify_sha256(archive, sidecar)
+            print(f"extracting {name}", flush=True)
             out = scratch / f"unpacked-{version}"
             out.mkdir()
             extract(archive, out)
@@ -75,6 +85,7 @@ def main():
             if len(candidates) != 1 or not candidates[0].is_dir():
                 raise RuntimeError(f"unexpected archive layout in {name}")
             unpacked[version] = candidates[0]
+        print("running cross-version upgrade smoke", flush=True)
         cmd = [
             sys.executable,
             "scripts/verify-upgrade.py",
