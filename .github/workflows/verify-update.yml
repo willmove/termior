@@ -81,7 +81,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth openbox mesa-vulkan-drivers \
-            libegl1 libgl1-mesa-dri libx11-xcb1 fonts-dejavu-core
+            libegl1 libgl1-mesa-dri libx11-xcb1 fonts-dejavu-core \
+            libxkbcommon-x11-0 libxkbcommon0 libxcb1
       - name: Check and download the published update (in-app updater path)
         env:
           TERMIOR_UPDATE_FROM: ${{ inputs.from_version }}
