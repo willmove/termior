@@ -377,7 +377,25 @@ Confirm that:
 - Every installer needs its exact-name `.sha256` sidecar (`<hex SHA-256>  <asset filename>`).
   The in-app updater refuses missing, malformed, mismatched, or oversized assets, and only
   consumes stable releases newer than the running application. Test an update from the
-  preceding version on each supported platform before declaring in-app updates verified.
+  preceding version on each supported platform before declaring in-app updates verified:
+
+  ```bash
+  gh workflow run verify-update.yml --ref main \
+    -f from_version=<PRECEDING> -f to_version=X.Y.Z
+  gh run list --workflow verify-update.yml --limit 3 --json databaseId,status,conclusion,url
+  ```
+
+  The [verify-update workflow](../../.github/workflows/verify-update.yml) runs two layers on
+  all six published platform/arch combinations: (1) `update_from_preceding_release` in
+  `crates/termior-platform/src/update.rs` exercises `check_for("<PRECEDING>")` and `download()`
+  against the live GitHub release, asserting the exact installer and `.sha256` sidecar for the
+  current OS/arch and verifying the SHA-256; (2)
+  [verify-cross-version-update.py](../../scripts/verify-cross-version-update.py) downloads the
+  preceding and current portable archives, verifies their checksums, and runs
+  `verify-upgrade.py --previous ... --prove-rollback` to prove startup with preserved
+  preferences and rollback. Record the workflow run link in the release notes' Verification
+  section. Note that this checks the updater contract and the unpacked upgrade path, not the
+  interactive native installer UI on a live desktop.
 - The tag workflow succeeded on all six targets and in the publish job.
 - Local `main`, `origin/main`, the release commit, and the annotated tag resolve to the
   intended release state, and the local worktree is clean.

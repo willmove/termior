@@ -18,6 +18,7 @@ cargo test -p termior-platform live_release_download -- --ignored --nocapture
 
 - `ssh_and_sftp_real_roundtrip`、`ssh_port_forwards_real_roundtrip`（`crates/termior-terminal/tests/ssh_roundtrip.rs`）。fixture 只监听 loopback，密钥和文件都在临时目录。系统需要 PATH 上的 `ssh` 与 `sftp`。
 - `live_release_download`（`crates/termior-platform/src/update.rs`）。从 GitHub 拉取当前平台已发布的稳定安装包并校验 SHA-256，不启动安装程序。Ubuntu runner 需要仓库里已有 `linux-x86_64` 的 `.deb` 与 `.sha256`。
+- `update_from_preceding_release`（`crates/termior-platform/src/update.rs`）。以「上一稳定版本」客户端身份调用 `check_for` 与 `download`，断言选中当前版本在本 OS/arch 下的准确安装包与 `.sha256` 并校验 SHA-256，不启动安装程序。默认 `TERMIOR_UPDATE_FROM` 为当前 PATCH 减一，可用环境变量覆盖。三平台六架构的完整应用内更新验收（含跨版本便携包升级与回滚证明）由 [verify-update.yml](../../.github/workflows/verify-update.yml) 在发布后执行，详见[发布流程 §8](release-process.md#8-final-verification)。
 
 nightly **不**设置 `TERMIOR_SSH_ASKPASS_EXE`。`ssh_roundtrip` 里那段路径会把密码和私钥口令写入系统凭据库，留在下面的手动步骤。
 
