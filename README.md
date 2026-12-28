@@ -45,7 +45,7 @@ The workspace has moved from a pure-logic prototype to a buildable GPUI Kit desk
 - A real terminal built on portable-pty and alacritty_terminal: shell integration (bash/zsh/fish/PowerShell), OSC 7/133/777, IME, search, scrollback, URL and localhost detection, and Windows Job Objects; a Settings default-shell picker (system default / detected shells incl. Git Bash and WSL distros / manual path) plus an optional ask-on-new-terminal shell menu; a copy/paste/select-all context menu;
 - [SSH sessions and SFTP](docs/user/ssh.md): connection profiles with sidebar quick-connect, OS credential store, password/MFA/key/agent authentication, jump hosts, host key verification, and file/directory transfer with resume; a dual-pane SFTP browser plus a File Explorer that follows the active remote tab;
 - Rope edit buffers, a virtualized viewport, incremental tree-sitter highlighting, search, undo/redo, inline completion ghost text, 10 editor themes, and a Vim interaction layer;
-- File indexing with shallow indexing and debounced watching, gitignore awareness, fuzzy find, streaming background grep, keyboard tree navigation, and full context menus; per-tab project folders with `cd` injection and sidebar follow;
+- File indexing with shallow indexing, debounced watching and incremental updates from file events, gitignore awareness, fuzzy find, streaming background grep, keyboard tree navigation, and full context menus; per-tab project folders with `cd` injection and sidebar follow;
 - Dedicated Git diff / history / commit-file tabs, file- and hunk-level stage/unstage, confirmed discard, commit, branch, fetch/pull/push, and a commit graph, with status refresh moved off the UI thread;
 - Web preview: localhost URL detection, URL validation, and hand-off to the system browser (no embedded WebView — see [ADR 0002](docs/adr/0002-remove-embedded-webview.md)); a native Markdown preview kept in sync with the shared edit buffer;
 - 12 application themes with a custom theme model, plus a GPU-rendered blurred window background;
@@ -227,7 +227,7 @@ Termior 在单一原生窗口中组合真 PTY 终端、轻量代码编辑器、�
 - portable-pty + alacritty_terminal 真终端，shell integration（bash/zsh/fish/PowerShell）、OSC 7/133/777、IME、搜索、回滚滚动、URL/localhost 检测和 Windows Job Object；设置页可选默认 Shell（系统默认 / 探测到的 shell，含 Git Bash 与 WSL 发行版 / 手动路径），并可开启「新建终端时选择 Shell」；提供复制/粘贴/全选的上下文菜单；
 - [SSH 会话与 SFTP](docs/user/ssh.md)：连接配置与侧栏快捷连接、系统凭据库、密码/MFA/密钥/agent 认证、跳板机、主机指纹校验、文件/目录上传下载与续传，并提供双栏 SFTP 浏览器与跟随活动远程 tab 的 File Explorer；
 - Rope 编辑缓冲、虚拟可视区、tree-sitter 增量高亮、搜索、撤销重做、行内补全 ghost text、10 套编辑器主题和 Vim 交互层；
-- 文件索引（浅层索引与防抖监听）、gitignore、模糊查找、后台流式 grep、键盘树导航与完整上下文菜单；按 tab 记忆项目文件夹并注入 `cd`，侧栏跟随该锚点；
+- 文件索引（浅层索引、防抖监听与按文件事件增量更新）、gitignore、模糊查找、后台流式 grep、键盘树导航与完整上下文菜单；按 tab 记忆项目文件夹并注入 `cd`，侧栏跟随该锚点；
 - Git 专用 diff/history/commit-file 页签、文件/hunk stage/unstage、确认 discard、commit、branch、fetch/pull/push 与 commit graph，状态刷新已移出 UI 线程；
 - Web 预览：localhost URL 检测 + URL 校验 + 系统浏览器打开（不内嵌 WebView，见 [ADR 0002](docs/adr/0002-remove-embedded-webview.md)）；Markdown 原生渲染预览与共享编辑缓冲实时同步；
 - 12 套应用主题、自定义主题模型和 GPU 渲染的窗口背景虚化；
