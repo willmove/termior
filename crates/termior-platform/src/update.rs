@@ -391,6 +391,52 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Exercise the in-app updater as a client running the preceding stable version:
+    /// discover this version's installer for the current OS/arch, verify its checksum
+    /// sidecar and SHA-256, then clean up the staged file. Never launches an installer.
+    #[test]
+    #[ignore = "requires GitHub access and a published installer for this platform"]
+    fn update_from_preceding_release() {
+        let current = env!("CARGO_PKG_VERSION");
+        let current_version = Version::parse(current).unwrap();
+        let preceding = std::env::var("TERMIOR_UPDATE_FROM").unwrap_or_else(|_| {
+            assert!(
+                current_version.patch > 0,
+                "set TERMIOR_UPDATE_FROM explicitly"
+            );
+            format!(
+                "{}.{}.{}",
+                current_version.major,
+                current_version.minor,
+                current_version.patch - 1
+            )
+        });
+        let update = check_for(&preceding)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no stable release newer than {preceding}"));
+        assert_eq!(update.version, current, "unexpected latest stable release");
+        assert_eq!(
+            update.name,
+            asset_name(
+                &current_version,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .unwrap(),
+            "updater selected the wrong installer"
+        );
+        let progress = AtomicU64::new(0);
+        let prepared = download(update, &progress).unwrap();
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            prepared.path.metadata().unwrap().len()
+        );
+        assert!(prepared.path.is_file());
+        let path = prepared.path.clone();
+        drop(prepared);
+        assert!(!path.exists());
+    }
+
     fn release(tag: &str) -> Release {
         let version = tag.trim_start_matches('v');
         let name = format!("termior-{version}-windows-x86_64-setup.exe");

@@ -1,0 +1,103 @@
+# Verify in-app update — cross-platform, from the preceding stable release.
+
+# Exercises the real updater contract (check_for + checksum + SHA-256 download)
+# and the unpacked cross-version upgrade with rollback proof on all three OSes.
+name: Verify in-app update
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: "Preceding stable version (without v)"
+        required: true
+        type: string
+      to_version:
+        description: "Target stable version (without v, must match Cargo.toml)"
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/verify-update.yml
+      - scripts/verify-cross-version-update.py
+      - crates/termior-platform/src/update.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-update-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.platform }}-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            arch: x86_64
+            os: ubuntu-latest
+          - platform: linux
+            arch: aarch64
+            os: ubuntu-24.04-arm
+          - platform: windows
+            arch: x86_64
+            os: windows-latest
+          - platform: windows
+            arch: aarch64
+            os: windows-11-arm
+          - platform: macos
+            arch: x86_64
+            os: macos-15-intel
+          - platform: macos
+            arch: aarch64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate target version matches Cargo.toml
+        shell: bash
+        run: |
+          manifest=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          requested="${{ inputs.to_version }}"
+          if [[ -n "$requested" && "$manifest" != "$requested" ]]; then
+            echo "Requested $requested does not match Cargo.toml $manifest" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux smoke dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth openbox mesa-vulkan-drivers \
+            libegl1 libgl1-mesa-dri libx11-xcb1 fonts-dejavu-core
+      - name: Check and download the published update (in-app updater path)
+        env:
+          TERMIOR_UPDATE_FROM: ${{ inputs.from_version }}
+        run: cargo test -p termior-platform update_from_preceding_release -- --ignored --nocapture
+      - name: Cross-version upgrade and rollback smoke
+        shell: bash
+        env:
+          FROM: ${{ inputs.from_version }}
+          TO: ${{ inputs.to_version }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ "$PLATFORM" == linux ]]; then
+            env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 1920x1080x24" \
+              bash -ec 'openbox & exec python scripts/verify-cross-version-update.py --from "$1" --to "$2" --platform "$3" --arch "$4"' \
+              _ "$FROM" "$TO" "$PLATFORM" "$ARCH"
+          else
+            python scripts/verify-cross-version-update.py --from "$FROM" --to "$TO" --platform "$PLATFORM" --arch "$ARCH"
+          fi
